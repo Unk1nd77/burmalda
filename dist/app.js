@@ -2,7 +2,6 @@ const canvas = document.querySelector('#jarCanvas');
 const ctx = canvas.getContext('2d');
 const stage = document.querySelector('.jar-stage');
 const throwButton = document.querySelector('#throwButton');
-const grainFlight = document.querySelector('#grainFlight');
 const potValue = document.querySelector('#potValue');
 const grainCountEl = document.querySelector('#grainCount');
 const dangerFill = document.querySelector('#dangerFill');
@@ -23,8 +22,12 @@ const toast = document.querySelector('#toast');
 
 const palette = ['#f6b83f', '#ffd269', '#e89a29', '#f0c165', '#d98522', '#ffe29a'];
 const names = ['0x7A…E42', 'mango.eth', '0xF1…9C0', 'sandman', '0x3B…812', 'pixel.eth', '0xA8…11D', 'kozmo', '0xD4…76A'];
+const WORLD = { width: 520, height: 430, centerX: 260, floorY: 368 };
 let grains = [];
 let myGrains = [];
+let jarAngle = 0;
+let tipStartedAt = 0;
+let lastFrame = performance.now();
 let state = {
   round: 42,
   count: 1842,
@@ -44,18 +47,27 @@ function seededRandom(seed) {
 
 function buildInitialGrains() {
   grains = [];
-  const visualCount = 430;
-  for (let i = 0; i < visualCount; i += 1) {
-    const row = Math.floor(i / 31);
-    const col = i % 31;
-    const jitter = seededRandom(i + state.round * 17);
-    grains.push({
-      x: 0.205 + col * 0.0197 + (jitter - 0.5) * 0.012,
-      y: 0.825 - row * 0.0172 - seededRandom(i * 2.31) * 0.011,
-      r: 2.2 + seededRandom(i * 4.7) * 1.5,
-      color: palette[Math.floor(seededRandom(i * 8.3) * palette.length)],
-      mine: false,
-    });
+  const visualCount = Math.round(140 + state.danger * 680);
+  const radius = 4.05;
+  let index = 0;
+  for (let row = 0; index < visualCount; row += 1) {
+    const y = WORLD.floorY - 7 - row * 7.2;
+    const bounds = jarBoundsAt(y);
+    const offset = row % 2 ? radius : 0;
+    for (let x = bounds.left + radius + offset; x < bounds.right - radius && index < visualCount; x += radius * 1.84) {
+      const jitter = seededRandom(index + state.round * 17);
+      grains.push({
+        x: x + (jitter - .5) * 1.2,
+        y: y - seededRandom(index * 2.31) * .8,
+        vx: 0,
+        vy: 0,
+        r: radius - .55 + seededRandom(index * 4.7) * .85,
+        color: palette[Math.floor(seededRandom(index * 8.3) * palette.length)],
+        mine: false,
+        sleeping: true,
+      });
+      index += 1;
+    }
   }
 }
 
@@ -65,103 +77,302 @@ function resizeCanvas() {
   canvas.width = Math.round(rect.width * dpr);
   canvas.height = Math.round(rect.height * dpr);
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  drawJar();
+  drawScene();
 }
 
-function roundedPath(x, y, w, h, radius) {
+function jarBoundsAt(y) {
+  if (y < 48) return { left: -1000, right: 1000 };
+  if (y < 72) return { left: 205, right: 315 };
+  if (y < 126) {
+    const t = (y - 72) / 54;
+    const eased = t * t * (3 - 2 * t);
+    return { left: 205 - 68 * eased, right: 315 + 68 * eased };
+  }
+  if (y > 335) {
+    const t = Math.min(1, (y - 335) / 38);
+    return { left: 137 + 28 * t * t, right: 383 - 28 * t * t };
+  }
+  return { left: 137, right: 383 };
+}
+
+function floorAt(x) {
+  const distance = Math.abs(x - WORLD.centerX);
+  return WORLD.floorY - Math.max(0, distance - 74) * .12;
+}
+
+function makeJarPath() {
   ctx.beginPath();
-  ctx.roundRect(x, y, w, h, radius);
+  ctx.moveTo(205, 57);
+  ctx.lineTo(205, 70);
+  ctx.bezierCurveTo(205, 91, 152, 88, 140, 124);
+  ctx.bezierCurveTo(136, 137, 137, 164, 137, 187);
+  ctx.lineTo(137, 315);
+  ctx.bezierCurveTo(137, 352, 157, 375, 194, 379);
+  ctx.quadraticCurveTo(260, 386, 326, 379);
+  ctx.bezierCurveTo(363, 375, 383, 352, 383, 315);
+  ctx.lineTo(383, 187);
+  ctx.bezierCurveTo(383, 164, 384, 137, 380, 124);
+  ctx.bezierCurveTo(368, 88, 315, 91, 315, 70);
+  ctx.lineTo(315, 57);
+  ctx.closePath();
 }
 
-function drawJar() {
-  const w = canvas.clientWidth;
-  const h = canvas.clientHeight;
-  ctx.clearRect(0, 0, w, h);
-  const jarW = Math.min(w * 0.64, 330);
-  const jarH = Math.min(h * 0.69, 365);
-  const x = (w - jarW) / 2;
-  const y = h * 0.15;
-
+function drawJarBack() {
   ctx.save();
-  ctx.shadowColor = 'rgba(246,184,63,.09)';
-  ctx.shadowBlur = 38;
-  const glass = ctx.createLinearGradient(x, y, x + jarW, y);
-  glass.addColorStop(0, 'rgba(255,255,255,.12)');
-  glass.addColorStop(.13, 'rgba(255,255,255,.025)');
-  glass.addColorStop(.83, 'rgba(255,255,255,.02)');
-  glass.addColorStop(1, 'rgba(255,255,255,.13)');
-  roundedPath(x, y + 30, jarW, jarH - 30, 54);
+  ctx.shadowColor = 'rgba(0,0,0,.58)';
+  ctx.shadowBlur = 34;
+  ctx.shadowOffsetY = 20;
+  makeJarPath();
+  const glass = ctx.createLinearGradient(137, 0, 383, 0);
+  glass.addColorStop(0, 'rgba(187,204,198,.12)');
+  glass.addColorStop(.16, 'rgba(255,255,255,.025)');
+  glass.addColorStop(.52, 'rgba(255,248,220,.018)');
+  glass.addColorStop(.84, 'rgba(255,255,255,.038)');
+  glass.addColorStop(1, 'rgba(195,214,209,.15)');
   ctx.fillStyle = glass;
   ctx.fill();
-  ctx.strokeStyle = 'rgba(232,235,224,.38)';
-  ctx.lineWidth = 2;
-  ctx.stroke();
   ctx.restore();
 
   ctx.save();
-  roundedPath(x + 38, y + 18, jarW - 76, 36, 14);
-  ctx.fillStyle = 'rgba(9,10,9,.92)';
-  ctx.fill();
-  ctx.strokeStyle = 'rgba(235,237,227,.42)';
-  ctx.lineWidth = 2;
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.ellipse(w / 2, y + 35, (jarW - 90) / 2, 9, 0, 0, Math.PI * 2);
-  ctx.strokeStyle = 'rgba(246,184,63,.26)';
-  ctx.stroke();
-  ctx.restore();
-
-  ctx.save();
-  roundedPath(x + 4, y + 34, jarW - 8, jarH - 39, 51);
+  makeJarPath();
   ctx.clip();
-  const fillTop = y + 48 + (jarH - 72) * (1 - state.danger * .82);
-  const sandGradient = ctx.createLinearGradient(0, fillTop, 0, y + jarH);
-  sandGradient.addColorStop(0, 'rgba(246,184,63,.13)');
-  sandGradient.addColorStop(1, 'rgba(195,111,17,.32)');
-  ctx.beginPath();
-  ctx.moveTo(x + 10, fillTop + 9);
-  ctx.quadraticCurveTo(w / 2, fillTop - 9, x + jarW - 10, fillTop + 5);
-  ctx.lineTo(x + jarW - 6, y + jarH);
-  ctx.lineTo(x + 6, y + jarH);
-  ctx.closePath();
-  ctx.fillStyle = sandGradient;
-  ctx.fill();
+  const warmth = ctx.createRadialGradient(260, 290, 20, 260, 290, 170);
+  warmth.addColorStop(0, 'rgba(246,184,63,.09)');
+  warmth.addColorStop(.65, 'rgba(160,105,30,.025)');
+  warmth.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = warmth;
+  ctx.fillRect(130, 60, 260, 325);
+  ctx.restore();
+}
 
+function drawJarFront() {
+  ctx.save();
+  makeJarPath();
+  ctx.strokeStyle = 'rgba(222,233,228,.44)';
+  ctx.lineWidth = 2.2;
+  ctx.stroke();
+
+  makeJarPath();
+  ctx.strokeStyle = 'rgba(255,255,255,.08)';
+  ctx.lineWidth = 8;
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.ellipse(260, 56, 59, 13, 0, 0, Math.PI * 2);
+  const rim = ctx.createLinearGradient(200, 0, 320, 0);
+  rim.addColorStop(0, 'rgba(220,231,227,.55)');
+  rim.addColorStop(.25, 'rgba(70,76,72,.5)');
+  rim.addColorStop(.72, 'rgba(255,255,255,.28)');
+  rim.addColorStop(1, 'rgba(184,202,196,.62)');
+  ctx.strokeStyle = rim;
+  ctx.lineWidth = 5;
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.ellipse(260, 56, 52, 8, 0, 0, Math.PI * 2);
+  ctx.strokeStyle = 'rgba(8,9,8,.8)';
+  ctx.lineWidth = 3;
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.moveTo(158, 134);
+  ctx.bezierCurveTo(143, 190, 148, 292, 169, 335);
+  ctx.strokeStyle = 'rgba(255,255,255,.26)';
+  ctx.lineWidth = 6;
+  ctx.lineCap = 'round';
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(174, 119);
+  ctx.bezierCurveTo(164, 151, 165, 176, 165, 201);
+  ctx.strokeStyle = 'rgba(255,255,255,.08)';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.moveTo(350, 143);
+  ctx.bezierCurveTo(366, 205, 362, 292, 345, 332);
+  ctx.strokeStyle = 'rgba(193,215,208,.12)';
+  ctx.lineWidth = 5;
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.moveTo(172, 354);
+  ctx.quadraticCurveTo(260, 381, 348, 354);
+  ctx.strokeStyle = 'rgba(255,255,255,.22)';
+  ctx.lineWidth = 7;
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(178, 360);
+  ctx.quadraticCurveTo(260, 382, 342, 360);
+  ctx.strokeStyle = 'rgba(49,55,52,.46)';
+  ctx.lineWidth = 3;
+  ctx.stroke();
+
+  ctx.font = '700 10px Manrope';
+  ctx.fillStyle = 'rgba(255,255,255,.31)';
+  ctx.textAlign = 'center';
+  ctx.fillText('SAND JAR', 260, 200);
+  ctx.font = '600 7px Manrope';
+  ctx.letterSpacing = '2px';
+  ctx.fillStyle = 'rgba(255,255,255,.16)';
+  ctx.fillText('LIVE ROUND', 260, 213);
+  ctx.restore();
+}
+
+function drawGrains() {
   grains.forEach((grain) => {
-    const gx = x + grain.x * jarW;
-    const scaledY = y + 30 + grain.y * (jarH - 30);
-    const dangerLift = Math.max(0, state.danger - .62) * 155;
-    const gy = scaledY - dangerLift * (1 - grain.y * .25);
-    if (gy < fillTop - 8) return;
     ctx.beginPath();
-    ctx.arc(gx, gy, grain.mine ? grain.r + 1.2 : grain.r, 0, Math.PI * 2);
+    ctx.arc(grain.x, grain.y, grain.mine ? grain.r + .65 : grain.r, 0, Math.PI * 2);
     ctx.fillStyle = grain.color;
     if (grain.mine) {
-      ctx.shadowColor = '#fff0b0';
-      ctx.shadowBlur = 12;
+      ctx.shadowColor = '#fff2b0';
+      ctx.shadowBlur = 9;
     }
     ctx.fill();
     ctx.shadowBlur = 0;
+    ctx.beginPath();
+    ctx.arc(grain.x - grain.r * .3, grain.y - grain.r * .35, Math.max(.45, grain.r * .24), 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(255,255,255,.42)';
+    ctx.fill();
   });
-  ctx.restore();
+}
 
+function drawScene() {
+  const w = canvas.clientWidth;
+  const h = canvas.clientHeight;
+  ctx.clearRect(0, 0, w, h);
+  const scale = Math.min(w / WORLD.width, h / WORLD.height);
+  const offsetX = (w - WORLD.width * scale) / 2 - (state.tipped ? 76 * scale : 0);
+  const offsetY = (h - WORLD.height * scale) / 2;
   ctx.save();
-  ctx.beginPath();
-  ctx.moveTo(x + 32, y + 90);
-  ctx.bezierCurveTo(x + 8, y + 180, x + 24, y + 280, x + 55, y + jarH - 28);
-  ctx.strokeStyle = 'rgba(255,255,255,.18)';
-  ctx.lineWidth = 5;
-  ctx.lineCap = 'round';
-  ctx.stroke();
+  ctx.translate(offsetX, offsetY);
+  ctx.scale(scale, scale);
+  ctx.translate(WORLD.centerX, WORLD.floorY);
+  ctx.rotate(jarAngle);
+  ctx.translate(-WORLD.centerX, -WORLD.floorY);
+  drawJarBack();
+  drawGrains();
+  drawJarFront();
   ctx.restore();
+}
 
-  ctx.save();
-  ctx.font = '700 11px Manrope';
-  ctx.fillStyle = 'rgba(255,255,255,.34)';
-  ctx.textAlign = 'center';
-  ctx.letterSpacing = '2px';
-  ctx.fillText('SAND JAR', w / 2, y + jarH * .48);
-  ctx.restore();
+function spawnPhysicalGrain(mine = false) {
+  const color = mine ? '#fff0a6' : palette[Math.floor(Math.random() * palette.length)];
+  grains.push({
+    x: WORLD.centerX + (Math.random() - .5) * 42,
+    y: 22 - Math.random() * 12,
+    vx: (Math.random() - .5) * .65,
+    vy: .25 + Math.random() * .35,
+    r: 3.55 + Math.random() * .9,
+    color,
+    mine,
+    sleeping: false,
+  });
+  if (grains.length > 900) grains.splice(0, grains.length - 900);
+  return color;
+}
+
+function solveParticleCollisions() {
+  const cellSize = 11;
+  const grid = new Map();
+  for (let i = 0; i < grains.length; i += 1) {
+    const particle = grains[i];
+    const key = `${Math.floor(particle.x / cellSize)},${Math.floor(particle.y / cellSize)}`;
+    if (!grid.has(key)) grid.set(key, []);
+    grid.get(key).push(i);
+  }
+
+  for (let i = 0; i < grains.length; i += 1) {
+    const a = grains[i];
+    const cellX = Math.floor(a.x / cellSize);
+    const cellY = Math.floor(a.y / cellSize);
+    for (let dx = -1; dx <= 1; dx += 1) {
+      for (let dy = -1; dy <= 1; dy += 1) {
+        const nearby = grid.get(`${cellX + dx},${cellY + dy}`) || [];
+        for (const j of nearby) {
+          if (j <= i) continue;
+          const b = grains[j];
+          if (!state.tipped && a.sleeping && b.sleeping) continue;
+          const x = b.x - a.x;
+          const y = b.y - a.y;
+          const minDistance = a.r + b.r;
+          const distanceSquared = x * x + y * y;
+          if (distanceSquared <= .001 || distanceSquared >= minDistance * minDistance) continue;
+          const distance = Math.sqrt(distanceSquared);
+          const nx = x / distance;
+          const ny = y / distance;
+          const overlap = (minDistance - distance) * .52;
+          a.x -= nx * overlap;
+          a.y -= ny * overlap;
+          b.x += nx * overlap;
+          b.y += ny * overlap;
+          const relative = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
+          if (relative < 0) {
+            const impulse = relative * .18;
+            a.vx += impulse * nx;
+            a.vy += impulse * ny;
+            b.vx -= impulse * nx;
+            b.vy -= impulse * ny;
+          }
+          if (!a.sleeping || !b.sleeping) {
+            a.sleeping = false;
+            b.sleeping = false;
+          }
+        }
+      }
+    }
+  }
+}
+
+function stepPhysics(multiplier) {
+  const gravity = .12 * multiplier;
+  const gravityX = Math.sin(jarAngle) * gravity;
+  const gravityY = Math.cos(jarAngle) * gravity;
+
+  for (const particle of grains) {
+    if (particle.sleeping && !state.tipped) continue;
+    particle.vx = (particle.vx + gravityX) * .992;
+    particle.vy = (particle.vy + gravityY) * .992;
+    particle.x += particle.vx * multiplier;
+    particle.y += particle.vy * multiplier;
+
+    if (particle.y > 48) {
+      const bounds = jarBoundsAt(particle.y);
+      if (particle.x - particle.r < bounds.left) {
+        particle.x = bounds.left + particle.r;
+        particle.vx = Math.abs(particle.vx) * .18;
+        particle.vy *= .86;
+      } else if (particle.x + particle.r > bounds.right) {
+        particle.x = bounds.right - particle.r;
+        particle.vx = -Math.abs(particle.vx) * .18;
+        particle.vy *= .86;
+      }
+    }
+
+    const floor = floorAt(particle.x);
+    if (particle.y + particle.r > floor && particle.y < floor + 20) {
+      particle.y = floor - particle.r;
+      particle.vy = -Math.abs(particle.vy) * .08;
+      particle.vx *= .84;
+      if (!state.tipped && Math.abs(particle.vy) + Math.abs(particle.vx) < .075) particle.sleeping = true;
+    }
+  }
+
+  solveParticleCollisions();
+}
+
+function animate(now) {
+  const elapsed = Math.min(32, now - lastFrame);
+  lastFrame = now;
+  if (state.tipped && tipStartedAt) {
+    const progress = Math.min(1, (now - tipStartedAt) / 2050);
+    const eased = 1 - Math.pow(1 - progress, 3);
+    jarAngle = eased * 2.08;
+    grains.forEach((particle) => { particle.sleeping = false; });
+  }
+  const steps = Math.max(1, Math.ceil(elapsed / 10));
+  for (let i = 0; i < steps; i += 1) stepPhysics((elapsed / 16.67) / steps);
+  drawScene();
+  requestAnimationFrame(animate);
 }
 
 function formatMoney(value) {
@@ -186,7 +397,7 @@ function updateUI() {
   statusLabel.style.color = state.danger > .72 ? '#ff845f' : '#ffd46a';
   myCountBadge.textContent = myGrains.length;
   document.querySelector('#onlineCount').textContent = Math.round(260 + Math.random() * 48);
-  drawJar();
+  drawScene();
 }
 
 function addActivity(name, number, mine = false) {
@@ -218,16 +429,7 @@ function showToast(message) {
 }
 
 function addVisualGrain(mine = false) {
-  const color = mine ? '#fff0a6' : palette[Math.floor(Math.random() * palette.length)];
-  grains.push({
-    x: .28 + Math.random() * .44,
-    y: .34 + Math.random() * .04,
-    r: 3 + Math.random() * 1.2,
-    color,
-    mine,
-  });
-  if (grains.length > 560) grains.shift();
-  return color;
+  return spawnPhysicalGrain(mine);
 }
 
 function tipProbability() {
@@ -264,15 +466,13 @@ function throwMine() {
   if (state.throwing || state.tipped) return;
   state.throwing = true;
   throwButton.disabled = true;
-  grainFlight.classList.remove('fly');
-  void grainFlight.offsetWidth;
-  grainFlight.classList.add('fly');
   setTimeout(() => {
-    grainFlight.classList.remove('fly');
     completeThrow(true);
+  }, 90);
+  setTimeout(() => {
     state.throwing = false;
     throwButton.disabled = false;
-  }, 700);
+  }, 620);
 }
 
 function foreignThrow() {
@@ -291,6 +491,7 @@ function tipRound() {
   clearTimeout(foreignTimer);
   throwButton.disabled = true;
   stage.classList.add('tipping');
+  tipStartedAt = performance.now();
   const userWins = myGrains.length > 0 && Math.random() < Math.min(.55, myGrains.length / Math.max(6, state.count * .002));
   const chosen = userWins
     ? myGrains[Math.floor(Math.random() * myGrains.length)].number
@@ -302,7 +503,7 @@ function tipRound() {
     winnerPot.textContent = formatMoney(state.pot);
     winnerOverlay.classList.add('show');
     startCountdown();
-  }, 1450);
+  }, 2550);
 }
 
 function startCountdown() {
@@ -324,6 +525,8 @@ function startNextRound() {
   state.danger = .2 + Math.random() * .08;
   state.tipped = false;
   state.throwing = false;
+  jarAngle = 0;
+  tipStartedAt = 0;
   myGrains = [];
   myList.innerHTML = '';
   emptyMy.style.display = '';
@@ -386,6 +589,7 @@ buildInitialGrains();
 seedActivity();
 updateUI();
 scheduleForeignThrow();
+requestAnimationFrame(animate);
 
 function registerWebMCP() {
   const context = document.modelContext;

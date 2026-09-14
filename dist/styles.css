@@ -161,23 +161,9 @@ button { color: inherit; }
 }
 .danger-badge span { width: 6px; height: 6px; border-radius: 50%; background: currentColor; box-shadow: 0 0 10px currentColor; }
 
-#jarCanvas { width: min(100%, 620px); height: 510px; position: relative; z-index: 2; }
-.jar-stage.tipping #jarCanvas { animation: tipJar 1.45s cubic-bezier(.65,-.1,.25,1) forwards; transform-origin: 52% 83%; }
+#jarCanvas { width: min(100%, 620px); height: 510px; position: relative; z-index: 2; filter: drop-shadow(0 24px 30px rgba(0,0,0,.36)); }
+.jar-stage.tipping #jarCanvas { filter: drop-shadow(0 30px 44px rgba(0,0,0,.5)); }
 .jar-stage.shake #jarCanvas { animation: jarShake .48s ease; }
-
-.grain-flight {
-  display: none;
-  position: absolute;
-  z-index: 5;
-  top: 97px;
-  left: calc(50% - 5px);
-  width: 11px;
-  height: 11px;
-  border-radius: 50%;
-  background: var(--sand-bright);
-  box-shadow: 0 0 16px var(--sand);
-}
-.grain-flight.fly { display: block; animation: grainDrop .72s cubic-bezier(.4,0,.9,.6) forwards; }
 
 .primary-action { position: relative; z-index: 4; width: min(390px, 88%); margin-top: -8px; text-align: center; }
 .throw-button {
@@ -272,9 +258,7 @@ footer button { font-size: .69rem; color: #777970; }
 
 @keyframes pulse { 50% { opacity: .45; box-shadow: 0 0 12px var(--danger); } }
 @keyframes itemIn { from { opacity: 0; transform: translateY(-8px); } }
-@keyframes grainDrop { 0% { transform: translateY(-25px) scale(.7); opacity: 0; } 15% { opacity: 1; } 100% { transform: translateY(308px) scale(1); opacity: 1; } }
 @keyframes jarShake { 20% { transform: rotate(-1.4deg); } 45% { transform: rotate(1.8deg); } 70% { transform: rotate(-1deg); } }
-@keyframes tipJar { 0% { transform: rotate(0); } 22% { transform: rotate(-4deg); } 100% { transform: rotate(82deg) translate(40px, 60px); } }
 @keyframes fadeIn { from { opacity: 0; } }
 
 @media (max-width: 1050px) {
