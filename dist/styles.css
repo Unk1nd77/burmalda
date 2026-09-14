@@ -163,7 +163,11 @@ button { color: inherit; }
 
 #jarCanvas { width: min(100%, 620px); height: 510px; position: relative; z-index: 2; filter: drop-shadow(0 24px 30px rgba(0,0,0,.36)); cursor: grab; touch-action: none; }
 #jarCanvas:active { cursor: grabbing; }
-.jar-stage.tipping #jarCanvas { filter: drop-shadow(0 30px 44px rgba(0,0,0,.5)); }
+.jar-stage.tipping #jarCanvas { filter: drop-shadow(0 15px 25px rgba(0,0,0,.3)); }
+.tip-demo-button { background: transparent; color: #a8cbc8; border: 1px solid #46605f; border-radius: 9px; padding: 8px 14px; font: inherit; font-size: 13px; cursor: pointer; }
+.tip-demo-button:hover { background: #1d3230; color: #e5fffc; }
+.tip-demo-button:disabled { opacity: .4; cursor: default; }
+.jar-stage.tipping .orbit-hint { opacity: 0; }
 .jar-stage.shake #jarCanvas { animation: jarShake .48s ease; }
 .jar-stage.impact #jarCanvas { animation: jarImpact .62s cubic-bezier(.2,.85,.3,1); }
 
