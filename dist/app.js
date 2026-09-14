@@ -1,5 +1,5 @@
 import { SandScene } from './sand-scene.js';
-import { NOMINAL_CAPACITY } from './sand-physics.mjs';
+import { CAPACITY as NOMINAL_CAPACITY } from './cellular-sand.mjs';
 
 const canvas = document.querySelector('#jarCanvas');
 const stage = document.querySelector('.jar-stage');
@@ -57,7 +57,7 @@ const sandScene = new SandScene(canvas, {
 function addParticle({ mine = false } = {}) { return sandScene.add(mine); }
 function buildInitialGrains() {
   throwButton.disabled = true;
-  sandScene.reset(state.round === 42 ? .78 : .28);
+  sandScene.reset(state.round === 42 ? .36 : .24);
 }
 
 function formatMoney(value) {

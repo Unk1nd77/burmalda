@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { PROFILE, FLOOR, RADIUS, MAX_PARTICLES, jarPose } from './sand-physics.mjs';
+import { PROFILE, FLOOR, jarPose } from './sand-physics.mjs';
+import { CELL, MAX_GRAINS } from './cellular-sand.mjs';
 
 const palette=[0xe0b971,0xe9c27b,0xd0a258,0xe5bb70,0xf0cb86,0xd9af66];
 export class SandScene {
@@ -15,7 +16,7 @@ export class SandScene {
     this.renderer.toneMappingExposure=1.1;
     this.scene=new THREE.Scene();
     this.camera=new THREE.PerspectiveCamera(38,1,.1,40);
-    this.camera.position.set(3.2,1.8,7.6);
+    this.camera.position.set(.8,1.25,7.4);
     this.controls=new OrbitControls(this.camera,canvas);
     this.controls.target.set(0,-.05,0);
     this.controls.enablePan=false; this.controls.enableDamping=true;
@@ -56,12 +57,15 @@ export class SandScene {
       const rim=new THREE.Mesh(new THREE.TorusGeometry(radius,tube,12,96),rimMaterial);
       rim.rotation.x=Math.PI/2; rim.position.y=y; rim.renderOrder=11; this.jar.add(rim);
     }
-    // No cylinder, filled mesh, bitmap, or preset resting positions represent sand.
-    this.grains=new THREE.InstancedMesh(new THREE.IcosahedronGeometry(RADIUS,1),
-      new THREE.MeshStandardMaterial({color:0xffffff,roughness:.95,metalness:0}),MAX_PARTICLES);
-    this.grains.count=0; this.grains.frustumCulled=false;
-    this.grains.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-    this.scene.add(this.grains); this.dummy=new THREE.Object3D();
+    // Each point is one occupied simulation cell: dense pixels, no sphere meshes.
+    const geometry=new THREE.BufferGeometry();
+    geometry.setAttribute('position',new THREE.BufferAttribute(new Float32Array(MAX_GRAINS*3),3).setUsage(THREE.DynamicDrawUsage));
+    geometry.setAttribute('color',new THREE.BufferAttribute(new Float32Array(MAX_GRAINS*3),3));
+    geometry.setDrawRange(0,0);
+    this.grains=new THREE.Points(geometry,new THREE.PointsMaterial({
+      size:CELL*1.2,sizeAttenuation:true,vertexColors:true,toneMapped:false,
+    }));
+    this.grains.frustumCulled=false;this.scene.add(this.grains);this.coloredCount=0;this.visibleCount=0;
     this.worker=new Worker(new URL('./sand-worker.js',import.meta.url),{type:'module'});
     this.worker.onmessage=({data})=>this.receive(data);
     this.worker.onerror=()=>{this.failed=true;callbacks.error?.('Не удалось запустить физику. Обновите страницу.');};
@@ -73,18 +77,18 @@ export class SandScene {
     this.frame=this.frame.bind(this); requestAnimationFrame(this.frame);
   }
 
-  reset(fill=.72) {
+  reset(fill=.36) {
     this.generation++; this.time=0; this.elapsed=0; this.falling=false; this.finished=false;
-    this.failed=false; this.count=0; this.positions=null; this.before=null; this.grains.count=0;
+    this.failed=false; this.count=0; this.positions=null; this.before=null; this.visibleCount=0;this.coloredCount=0;this.grains.geometry.setDrawRange(0,0);
     this.colors.clear(); this.busy=true; this.controls.enabled=true;
-    this.camera.position.set(3.2,1.8,7.6); this.controls.target.set(0,-.05,0);
+    this.camera.position.set(.8,1.25,7.4); this.controls.target.set(0,-.05,0);
     this.worker.postMessage({type:'reset',generation:this.generation,fill});
   }
 
   add(mine=false) {
     if(this.failed||this.falling)return null;
     const index=this.count++;
-    const color=mine?0x9ceee9:palette[index%palette.length];
+    const color=mine?0xf3d48d:palette[index%palette.length];
     this.colors.set(index,color);
     this.worker.postMessage({type:'add',generation:this.generation});
     return '#'+color.toString(16).padStart(6,'0');
@@ -102,13 +106,14 @@ export class SandScene {
     if(data.type==='reset')this.busy=false;
     this.before=this.positions; this.positions=data.positions;
     this.receivedAt=performance.now(); this.count=Math.max(this.count,data.count);
-    this.grains.count=data.count;
-    const color=new THREE.Color();
-    for(let i=0;i<data.count;i++) {
+    this.visibleCount=data.count;this.grains.geometry.setDrawRange(0,data.count);
+    const color=new THREE.Color(),colors=this.grains.geometry.attributes.color;
+    for(let i=this.coloredCount;i<data.count;i++) {
       color.setHex(this.colors.get(i)??palette[(i*13+Math.floor(i/173))%palette.length]);
-      this.grains.setColorAt(i,color);
+      colors.setXYZ(i,color.r,color.g,color.b);
     }
-    this.grains.instanceColor.needsUpdate=true;
+    if(data.count!==this.coloredCount)colors.needsUpdate=true;
+    this.coloredCount=data.count;
     const pose=jarPose(data.angle);
     this.jar.rotation.z=data.angle; this.jar.position.set(pose.x,pose.y,0);
     this.callbacks.state?.({count:data.count,escaped:data.escaped,ready:true,reset:data.type==='reset'});
@@ -126,22 +131,18 @@ export class SandScene {
       this.sentSteps=steps; this.busy=true;
       const t=this.falling?this.time+steps/45:0;
       const progress=THREE.MathUtils.clamp((t-.35)/2.3,0,1);
-      const angle=this.falling?(progress*progress*(3-2*progress)*1.85+
+      const angle=this.falling?(progress*progress*(3-2*progress)*2.3+
         (t<.35?Math.sin(t*28)*.023:0)+(t>2.65?Math.sin((t-2.65)*17)*.035*Math.exp(-(t-2.65)*3):0)):0;
       this.worker.postMessage({type:'step',generation:this.generation,steps,angle});
     }
     if(this.positions) {
       const mix=Math.min(1,(now-this.receivedAt)/32);
-      for(let i=0;i<this.grains.count;i++) {
-        const k=i*3;
-        for(let a=0;a<3;a++) {
-          const value=this.before&&k+a<this.before.length?
-            this.before[k+a]+(this.positions[k+a]-this.before[k+a])*mix:this.positions[k+a];
-          this.dummy.position.setComponent(a,value);
-        }
-        this.dummy.updateMatrix();this.grains.setMatrixAt(i,this.dummy.matrix);
+      const positions=this.grains.geometry.attributes.position;
+      for(let k=0;k<this.visibleCount*3;k++) {
+        positions.array[k]=this.before&&k<this.before.length?
+          this.before[k]+(this.positions[k]-this.before[k])*mix:this.positions[k];
       }
-      this.grains.instanceMatrix.needsUpdate=true;
+      positions.needsUpdate=true;
     }
     if(this.falling) {
       const blend=Math.min(1,this.time/2.2);

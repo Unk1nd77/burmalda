@@ -1,5 +1,5 @@
-import { SandPhysics } from './sand-physics.mjs';
-const simulation=new SandPhysics();
+import { CellularSand } from './cellular-sand.mjs';
+const simulation=new CellularSand();
 let generation=0;
 self.onmessage=({data})=>{
   if(data.type==='reset') { generation=data.generation; simulation.reset(data.fill); }
@@ -7,7 +7,7 @@ self.onmessage=({data})=>{
   if(data.type==='add') simulation.add();
   if(data.type==='step') {
     const start=simulation.pose.angle;
-    for(let n=0;n<data.steps;n++) simulation.step(1/45,start+(data.angle-start)*(n+1)/data.steps);
+    for(let n=0;n<data.steps;n++) simulation.step(start+(data.angle-start)*(n+1)/data.steps);
   }
   const positions=simulation.positions.slice(0,simulation.count*3);
   self.postMessage({generation,positions,count:simulation.count,escaped:simulation.escaped,
