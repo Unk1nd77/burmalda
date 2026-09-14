@@ -23,7 +23,7 @@ const roundCountdown = document.querySelector('#roundCountdown');
 const toast = document.querySelector('#toast');
 
 const names = ['0x7A…E42', 'mango.eth', '0xF1…9C0', 'sandman', '0x3B…812', 'pixel.eth', '0xA8…11D', 'kozmo', '0xD4…76A'];
-const grainColors = [0xf6b83f, 0xffd269, 0xe89a29, 0xf0c165, 0xd98522, 0xffe29a];
+const grainColors = [0xffcb45, 0xff7a4f, 0xec5f9b, 0x7968ff, 0x35d1aa, 0xff9d3d];
 const MAX_GRAINS = 900;
 let particles = [];
 let myGrains = [];
@@ -31,6 +31,7 @@ let foreignTimer;
 let countdownTimer;
 let toastTimer;
 let tipStartedAt = 0;
+let tipImpactTriggered = false;
 let lastFrame = performance.now();
 let state = {
   round: 42,
@@ -183,38 +184,40 @@ function createSandTexture() {
   textureCanvas.width = 512;
   textureCanvas.height = 512;
   const context = textureCanvas.getContext('2d');
-  context.fillStyle = '#c68b34';
+  context.imageSmoothingEnabled = false;
+  context.fillStyle = '#171316';
   context.fillRect(0, 0, 512, 512);
-  const palette = ['#f1c568', '#dfa547', '#c98931', '#efb954', '#b87529', '#f5d27b'];
-  let row = 0;
-  for (let y = -5; y < 518; y += 6.2) {
-    const offset = row % 2 ? 3.1 : 0;
-    for (let x = -5; x < 518; x += 6.2) {
-      const jitterX = (Math.random() - .5) * 1.3;
-      const jitterY = (Math.random() - .5) * 1.1;
-      const width = 2.45 + Math.random() * .75;
-      const height = 1.8 + Math.random() * .55;
-      const angle = (Math.random() - .5) * .8;
-      context.beginPath();
-      context.ellipse(x + offset + jitterX + .45, y + jitterY + .55, width, height, angle, 0, Math.PI * 2);
-      context.fillStyle = 'rgba(92, 50, 13, .46)';
-      context.fill();
-      context.beginPath();
-      context.ellipse(x + offset + jitterX, y + jitterY, width, height, angle, 0, Math.PI * 2);
-      context.fillStyle = palette[Math.floor(Math.random() * palette.length)];
-      context.fill();
-      context.beginPath();
-      context.ellipse(x + offset + jitterX - .65, y + jitterY - .55, width * .34, height * .25, angle, 0, Math.PI * 2);
-      context.fillStyle = 'rgba(255, 240, 180, .48)';
-      context.fill();
+  const palette = [
+    [255, 199, 54],
+    [255, 112, 70],
+    [230, 75, 143],
+    [112, 92, 242],
+    [35, 194, 153],
+    [255, 146, 48],
+  ];
+  const pixel = 4;
+  for (let y = 0; y < 512; y += pixel) {
+    for (let x = 0; x < 512; x += pixel) {
+      const wave = Math.sin(x * .035) * 13 + Math.sin(x * .083 + y * .018) * 6;
+      const layer = Math.floor((y + wave) / 42);
+      const bleed = seededRandom(x * 5.17 + y * 2.31) > .92 ? 1 : 0;
+      const base = palette[((layer + bleed) % palette.length + palette.length) % palette.length];
+      const shade = .82 + seededRandom(x * 1.71 + y * 4.13) * .27;
+      context.fillStyle = `rgb(${Math.min(255, base[0] * shade)}, ${Math.min(255, base[1] * shade)}, ${Math.min(255, base[2] * shade)})`;
+      context.fillRect(x, y, pixel, pixel);
+      if (seededRandom(x * 8.7 + y * 7.9) > .78) {
+        context.fillStyle = 'rgba(255,255,255,.16)';
+        context.fillRect(x, y, pixel, 1);
+      }
     }
-    row += 1;
   }
   const texture = new THREE.CanvasTexture(textureCanvas);
   texture.colorSpace = THREE.SRGBColorSpace;
   texture.wrapS = THREE.RepeatWrapping;
   texture.wrapT = THREE.RepeatWrapping;
-  texture.repeat.set(1.45, 1.45);
+  texture.repeat.set(.92, .92);
+  texture.magFilter = THREE.NearestFilter;
+  texture.minFilter = THREE.NearestMipmapNearestFilter;
   texture.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
   return texture;
 }
@@ -224,11 +227,9 @@ const sandBottom = -1.47;
 const sandBody = new THREE.Mesh(
   new THREE.CylinderGeometry(1.31, 1.28, 1, 128, 1, false),
   new THREE.MeshStandardMaterial({
-    color: 0xe2ac43,
+    color: 0xffffff,
     map: sandTexture,
-    bumpMap: sandTexture,
-    bumpScale: .018,
-    roughness: 1,
+    roughness: .88,
     metalness: 0,
   }),
 );
@@ -249,11 +250,9 @@ sandTopGeometry.computeVertexNormals();
 const sandTop = new THREE.Mesh(
   sandTopGeometry,
   new THREE.MeshStandardMaterial({
-    color: 0xefbd55,
+    color: 0xffffff,
     map: sandTexture,
-    bumpMap: sandTexture,
-    bumpScale: .026,
-    roughness: 1,
+    roughness: .9,
     metalness: 0,
     side: THREE.DoubleSide,
   }),
@@ -262,9 +261,9 @@ sandTop.rotation.x = -Math.PI / 2;
 sandTop.renderOrder = 2;
 jarGroup.add(sandTop);
 
-const surfacePalette = [0xf5cf72, 0xe4aa3f, 0xca8730, 0xffdc86, 0xb97727];
-const surfaceGrainCount = 1850;
-const surfaceGrainGeometry = new THREE.IcosahedronGeometry(.029, 0);
+const surfacePalette = [0xffcb45, 0xff7a4f, 0xec5f9b, 0x7968ff, 0x35d1aa, 0xff9d3d];
+const surfaceGrainCount = 2500;
+const surfaceGrainGeometry = new THREE.BoxGeometry(.044, .022, .044);
 const surfaceGrains = new THREE.InstancedMesh(
   surfaceGrainGeometry,
   new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: .94, metalness: 0 }),
@@ -272,20 +271,17 @@ const surfaceGrains = new THREE.InstancedMesh(
 );
 const surfaceDummy = new THREE.Object3D();
 for (let i = 0; i < surfaceGrainCount; i += 1) {
-  const angle = i * 2.399963 + seededRandom(i * 1.17) * .13;
+  const angle = i * 2.399963 + seededRandom(i * 1.17) * .06;
   const radius = Math.sqrt((i + .35) / surfaceGrainCount) * 1.27;
   const mound = .065 * (1 - Math.pow(radius / 1.31, 1.55));
   surfaceDummy.position.set(Math.cos(angle) * radius, mound + .008, Math.sin(angle) * radius);
-  surfaceDummy.rotation.set(
-    seededRandom(i * 2.9) * Math.PI,
-    seededRandom(i * 4.3) * Math.PI,
-    seededRandom(i * 7.1) * Math.PI,
-  );
-  const width = .84 + seededRandom(i * 3.6) * .28;
-  surfaceDummy.scale.set(width, .62 + seededRandom(i * 6.4) * .24, 1.02 + seededRandom(i * 8.7) * .18);
+  surfaceDummy.rotation.set(0, Math.round(seededRandom(i * 4.3) * 3) * Math.PI / 2, 0);
+  const width = .88 + seededRandom(i * 3.6) * .2;
+  surfaceDummy.scale.set(width, .72 + seededRandom(i * 6.4) * .28, .88 + seededRandom(i * 8.7) * .2);
   surfaceDummy.updateMatrix();
   surfaceGrains.setMatrixAt(i, surfaceDummy.matrix);
-  const color = new THREE.Color(surfacePalette[Math.floor(Math.random() * surfacePalette.length)]);
+  const patch = Math.floor((radius * 4.6 + Math.sin(angle * 3) * .55 + 6) % surfacePalette.length);
+  const color = new THREE.Color(surfacePalette[patch]);
   surfaceGrains.setColorAt(i, color);
 }
 surfaceGrains.instanceMatrix.needsUpdate = true;
@@ -293,7 +289,7 @@ surfaceGrains.instanceColor.needsUpdate = true;
 surfaceGrains.renderOrder = 3;
 jarGroup.add(surfaceGrains);
 
-const grainGeometry = new THREE.IcosahedronGeometry(0.034, 1);
+const grainGeometry = new THREE.BoxGeometry(.046, .046, .046);
 const grainMaterial = new THREE.MeshStandardMaterial({
   color: 0xffffff,
   roughness: 1,
@@ -465,13 +461,30 @@ function animate(now) {
   const dt = Math.min(.033, (now - lastFrame) / 1000);
   lastFrame = now;
   if (state.tipped && tipStartedAt) {
-    const progress = Math.min(1, (now - tipStartedAt) / 1900);
-    const eased = 1 - Math.pow(1 - progress, 3);
-    tipPivot.rotation.z = eased * 1.28;
+    const progress = Math.min(1, (now - tipStartedAt) / 2250);
+    const fall = THREE.MathUtils.clamp((progress - .08) / .7, 0, 1);
+    const eased = fall * fall * (3 - 2 * fall);
+    const wobble = fall < .16 ? Math.sin(progress * 58) * .026 * (1 - fall / .16) : 0;
+    const rebound = progress > .78
+      ? Math.sin((progress - .78) * Math.PI * 7) * Math.exp(-(progress - .78) * 12) * .035
+      : 0;
+    tipPivot.rotation.z = eased * 1.5 + wobble - rebound;
+    tipPivot.rotation.x = eased * -.075;
+    tipPivot.position.x = eased * .26;
+    tipPivot.position.y = -1.62 - eased * .12 + Math.max(0, rebound) * .7;
+    shadow.position.x = eased * .28;
+    shadow.scale.x = 1 + eased * .24;
+    shadow.material.opacity = .38 - eased * .12;
+    if (fall > .9 && !tipImpactTriggered) {
+      tipImpactTriggered = true;
+      stage.classList.add('impact');
+      setTimeout(() => stage.classList.remove('impact'), 620);
+    }
     particles.forEach((particle, index) => {
-      if (progress > .32) {
-        particle.position.x += dt * progress * (.28 + index % 7 * .008);
-        particle.rotation.z += dt * progress * .5;
+      if (fall > .34) {
+        particle.position.x += dt * fall * (.32 + index % 7 * .009);
+        particle.position.y -= dt * fall * .08;
+        particle.rotation.z += dt * fall * .7;
       }
     });
   }
@@ -626,12 +639,17 @@ function startNextRound() {
   state.tipped = false;
   state.throwing = false;
   tipStartedAt = 0;
-  tipPivot.rotation.z = 0;
+  tipImpactTriggered = false;
+  tipPivot.position.set(0, -1.62, 0);
+  tipPivot.rotation.set(0, 0, 0);
+  shadow.position.x = 0;
+  shadow.scale.x = 1;
+  shadow.material.opacity = .38;
   myGrains = [];
   myList.innerHTML = '';
   emptyMy.style.display = '';
   winnerOverlay.classList.remove('show');
-  stage.classList.remove('tipping', 'shake');
+  stage.classList.remove('tipping', 'shake', 'impact');
   throwButton.disabled = false;
   buildInitialGrains();
   seedActivity();
