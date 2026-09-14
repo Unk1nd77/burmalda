@@ -1,4 +1,5 @@
 import { SandScene } from './sand-scene.js';
+import { NOMINAL_CAPACITY } from './sand-physics.mjs';
 
 const canvas = document.querySelector('#jarCanvas');
 const stage = document.querySelector('.jar-stage');
@@ -43,7 +44,7 @@ const sandScene = new SandScene(canvas, {
     if (state.tipped) {
       dangerBadgeText.textContent = `ВЫСЫПАЛОСЬ ${escaped.toLocaleString('ru-RU')}`;
     } else {
-      state.danger = Math.min(.999, count / 6500);
+      state.danger = Math.min(.999, count / NOMINAL_CAPACITY);
       dangerFill.style.width = `${state.danger * 100}%`;
     }
     if (ready && !state.throwing && !state.tipped) throwButton.disabled = false;
@@ -114,7 +115,7 @@ function showToast(message) {
 function completeThrow(mine) {
   state.count += 1;
   state.pot += .25;
-  state.danger = Math.min(.999, state.count / 6500);
+  state.danger = Math.min(.999, state.count / NOMINAL_CAPACITY);
   const number = state.count;
   const color = addParticle({ mine });
   addActivity(mine ? 'Вы' : names[Math.floor(Math.random() * names.length)], number, mine);

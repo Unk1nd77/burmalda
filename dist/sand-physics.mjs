@@ -1,8 +1,9 @@
 // Position-based granular dynamics. Every rendered grain has a persistent body.
 // World-space gravity stays vertical while the open jar collider rotates.
-export const RADIUS = 0.076;
+export const RADIUS = 0.056;
 export const DIAMETER = RADIUS * 2;
-export const MAX_PARTICLES = 14000;
+export const MAX_PARTICLES = 26000;
+export const NOMINAL_CAPACITY = Math.round(6500 * (.076 / RADIUS) ** 3);
 export const FLOOR = -1.72;
 export const PROFILE = [[1.19,-1.63],[1.38,-1.57],[1.5,-1.38],[1.52,-1.12],
   [1.52,.72],[1.45,.98],[1.1,1.28],[.83,1.45],[.8,1.68]];
@@ -26,7 +27,8 @@ export function innerRadius(y) {
 }
 
 // A bounded linked-cell grid avoids O(n²) grain/grain collision checks.
-const CELL=DIAMETER*1.03, NX=104, NY=72, NZ=72;
+const CELL=DIAMETER*1.03;
+const NX=Math.ceil(12.6/CELL)+3, NY=Math.ceil(8.5/CELL)+3, NZ=Math.ceil(8.8/CELL)+3;
 const OX=6.3, OY=2.1, OZ=4.4;
 export class SandPhysics {
   constructor() {
@@ -50,10 +52,12 @@ export class SandPhysics {
     // Close-packed staggered layers seed thousands of distinct contacting grains.
     const dy=DIAMETER*Math.sqrt(2/3), dz=DIAMETER*Math.sqrt(3)/2;
     const top=-1.48+3.08*fill;
+    const columns=Math.ceil(1.52/DIAMETER)+1;
+    const rows=Math.ceil(1.52/dz)+1;
     let layer=0;
     for(let y=-1.49+RADIUS; y<top; y+=dy,layer++) {
       const limit=innerRadius(y).radius-RADIUS-.006;
-      for(let row=-14;row<=14;row++) for(let col=-14;col<=14;col++) {
+      for(let row=-rows;row<=rows;row++) for(let col=-columns;col<=columns;col++) {
         const x=(col+((row&1)*.5)+(layer&1)*.5)*DIAMETER;
         const z=row*dz+(layer&1)*dz/3;
         if(x*x+z*z>limit*limit) continue;
@@ -135,7 +139,7 @@ export class SandPhysics {
       if(this.phase[i]===0 && this.age[i]>2 && Math.abs(angle)<.15 &&
         a[k+1]>this.pose.y+1.6 && Math.abs(v[k+1])<.4) this.overflow=true;
     }
-    for(let iteration=0;iteration<2;iteration++) {
+    for(let iteration=0;iteration<3;iteration++) {
       this.head.fill(-1);
       for(let i=0;i<this.count;i++) {
         const k=i*3;
@@ -171,7 +175,7 @@ export class SandPhysics {
     }
     for(let i=0;i<this.count;i++) {
       const k=i*3;
-      const friction=a[k+1]<FLOOR+RADIUS+.003 ? .78 : .985;
+      const friction=a[k+1]<FLOOR+RADIUS+.003 ? .78 : .97;
       for(let c=0;c<3;c++) v[k+c]=Math.max(-5,Math.min(5,(a[k+c]-old[k+c])/dt))*friction;
     }
     this.tick++;

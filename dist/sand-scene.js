@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { PROFILE, FLOOR, RADIUS, MAX_PARTICLES, jarPose } from './sand-physics.mjs';
 
-const palette=[0xe2b45f,0xf3ce80,0xc68e40,0xeab965,0xffdfa0,0xd6a351];
+const palette=[0xe0b971,0xe9c27b,0xd0a258,0xe5bb70,0xf0cb86,0xd9af66];
 export class SandScene {
   constructor(canvas, callbacks={}) {
     this.callbacks=callbacks; this.generation=0; this.busy=false;
@@ -57,7 +57,7 @@ export class SandScene {
       rim.rotation.x=Math.PI/2; rim.position.y=y; rim.renderOrder=11; this.jar.add(rim);
     }
     // No cylinder, filled mesh, bitmap, or preset resting positions represent sand.
-    this.grains=new THREE.InstancedMesh(new THREE.BoxGeometry(RADIUS*1.94,RADIUS*1.94,RADIUS*1.94),
+    this.grains=new THREE.InstancedMesh(new THREE.IcosahedronGeometry(RADIUS,1),
       new THREE.MeshStandardMaterial({color:0xffffff,roughness:.95,metalness:0}),MAX_PARTICLES);
     this.grains.count=0; this.grains.frustumCulled=false;
     this.grains.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
