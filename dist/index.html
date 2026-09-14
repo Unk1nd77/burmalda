@@ -76,6 +76,7 @@
           <strong id="dangerBadgeText">БАНКА КАЧАЕТСЯ</strong>
         </div>
         <canvas id="jarCanvas" role="img" aria-label="Прозрачная банка с песчинками"></canvas>
+        <div class="orbit-hint" aria-hidden="true"><span>↔</span> Потяните, чтобы повернуть</div>
         <div class="primary-action">
           <button class="throw-button" id="throwButton" type="button">
             <span class="button-copy">
@@ -146,6 +147,14 @@
     </div>
 
     <div class="toast" id="toast" role="status"></div>
-    <script src="./app.js"></script>
+    <script type="importmap">
+      {
+        "imports": {
+          "three": "https://cdn.jsdelivr.net/npm/three@0.186.0/build/three.module.js",
+          "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.0/examples/jsm/"
+        }
+      }
+    </script>
+    <script type="module" src="./app.js"></script>
   </body>
 </html>

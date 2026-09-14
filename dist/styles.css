@@ -161,9 +161,28 @@ button { color: inherit; }
 }
 .danger-badge span { width: 6px; height: 6px; border-radius: 50%; background: currentColor; box-shadow: 0 0 10px currentColor; }
 
-#jarCanvas { width: min(100%, 620px); height: 510px; position: relative; z-index: 2; filter: drop-shadow(0 24px 30px rgba(0,0,0,.36)); }
+#jarCanvas { width: min(100%, 620px); height: 510px; position: relative; z-index: 2; filter: drop-shadow(0 24px 30px rgba(0,0,0,.36)); cursor: grab; touch-action: none; }
+#jarCanvas:active { cursor: grabbing; }
 .jar-stage.tipping #jarCanvas { filter: drop-shadow(0 30px 44px rgba(0,0,0,.5)); }
 .jar-stage.shake #jarCanvas { animation: jarShake .48s ease; }
+
+.orbit-hint {
+  position: absolute;
+  z-index: 4;
+  top: 66px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: rgba(255,255,255,.42);
+  font-size: .68rem;
+  white-space: nowrap;
+  pointer-events: none;
+  transition: opacity .35s ease;
+}
+.orbit-hint span { color: var(--sand); font-size: 1rem; }
+.jar-stage.interacted .orbit-hint { opacity: 0; }
 
 .primary-action { position: relative; z-index: 4; width: min(390px, 88%); margin-top: -8px; text-align: center; }
 .throw-button {

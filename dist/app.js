@@ -1,5 +1,7 @@
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
 const canvas = document.querySelector('#jarCanvas');
-const ctx = canvas.getContext('2d');
 const stage = document.querySelector('.jar-stage');
 const throwButton = document.querySelector('#throwButton');
 const potValue = document.querySelector('#potValue');
@@ -20,12 +22,14 @@ const winnerPot = document.querySelector('#winnerPot');
 const roundCountdown = document.querySelector('#roundCountdown');
 const toast = document.querySelector('#toast');
 
-const palette = ['#f6b83f', '#ffd269', '#e89a29', '#f0c165', '#d98522', '#ffe29a'];
 const names = ['0x7A…E42', 'mango.eth', '0xF1…9C0', 'sandman', '0x3B…812', 'pixel.eth', '0xA8…11D', 'kozmo', '0xD4…76A'];
-const WORLD = { width: 520, height: 430, centerX: 260, floorY: 368 };
-let grains = [];
+const grainColors = [0xf6b83f, 0xffd269, 0xe89a29, 0xf0c165, 0xd98522, 0xffe29a];
+const MAX_GRAINS = 900;
+let particles = [];
 let myGrains = [];
-let jarAngle = 0;
+let foreignTimer;
+let countdownTimer;
+let toastTimer;
 let tipStartedAt = 0;
 let lastFrame = performance.now();
 let state = {
@@ -36,342 +40,325 @@ let state = {
   tipped: false,
   throwing: false,
 };
-let foreignTimer;
-let countdownTimer;
-let toastTimer;
+
+const renderer = new THREE.WebGLRenderer({
+  canvas,
+  antialias: true,
+  alpha: true,
+  powerPreference: 'high-performance',
+});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.18;
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(0x080908, 0.055);
+const camera = new THREE.PerspectiveCamera(34, 1, 0.1, 30);
+camera.position.set(0.2, 0.15, 6.8);
+
+const controls = new OrbitControls(camera, canvas);
+controls.target.set(0, -0.05, 0);
+controls.enablePan = false;
+controls.enableDamping = true;
+controls.dampingFactor = 0.06;
+controls.minDistance = 5.2;
+controls.maxDistance = 8.2;
+controls.minPolarAngle = Math.PI * 0.32;
+controls.maxPolarAngle = Math.PI * 0.68;
+controls.autoRotate = true;
+controls.autoRotateSpeed = 0.42;
+controls.addEventListener('start', () => {
+  controls.autoRotate = false;
+  stage.classList.add('interacted');
+});
+
+const tipPivot = new THREE.Group();
+tipPivot.position.y = -1.62;
+scene.add(tipPivot);
+const jarGroup = new THREE.Group();
+jarGroup.position.y = 1.62;
+tipPivot.add(jarGroup);
+
+function createJar() {
+  const profile = [
+    new THREE.Vector2(1.19, -1.63),
+    new THREE.Vector2(1.38, -1.57),
+    new THREE.Vector2(1.5, -1.38),
+    new THREE.Vector2(1.52, -1.12),
+    new THREE.Vector2(1.52, 0.72),
+    new THREE.Vector2(1.45, 0.98),
+    new THREE.Vector2(1.1, 1.28),
+    new THREE.Vector2(0.83, 1.45),
+    new THREE.Vector2(0.8, 1.68),
+  ];
+  const glassGeometry = new THREE.LatheGeometry(profile, 96);
+  const glassMaterial = new THREE.MeshPhysicalMaterial({
+    color: 0xbfd6d0,
+    roughness: 0.08,
+    metalness: 0,
+    transmission: 0.94,
+    transparent: true,
+    opacity: 0.32,
+    thickness: 0.24,
+    ior: 1.46,
+    clearcoat: 1,
+    clearcoatRoughness: 0.05,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+  const glass = new THREE.Mesh(glassGeometry, glassMaterial);
+  glass.renderOrder = 4;
+  jarGroup.add(glass);
+
+  const rimMaterial = new THREE.MeshPhysicalMaterial({
+    color: 0xdbe8e3,
+    roughness: 0.12,
+    transmission: 0.72,
+    transparent: true,
+    opacity: 0.68,
+    thickness: 0.32,
+  });
+  const rim = new THREE.Mesh(new THREE.TorusGeometry(0.82, 0.055, 18, 96), rimMaterial);
+  rim.rotation.x = Math.PI / 2;
+  rim.position.y = 1.68;
+  rim.renderOrder = 5;
+  jarGroup.add(rim);
+
+  const innerRim = new THREE.Mesh(
+    new THREE.TorusGeometry(0.73, 0.018, 10, 80),
+    new THREE.MeshStandardMaterial({ color: 0x7e8d87, roughness: 0.25, transparent: true, opacity: 0.45 }),
+  );
+  innerRim.rotation.x = Math.PI / 2;
+  innerRim.position.y = 1.68;
+  jarGroup.add(innerRim);
+
+  const base = new THREE.Mesh(
+    new THREE.TorusGeometry(1.2, 0.065, 16, 96),
+    new THREE.MeshPhysicalMaterial({
+      color: 0xc7d7d2,
+      roughness: 0.12,
+      transmission: 0.55,
+      transparent: true,
+      opacity: 0.42,
+      thickness: 0.3,
+    }),
+  );
+  base.rotation.x = Math.PI / 2;
+  base.position.y = -1.59;
+  base.scale.z = 0.92;
+  jarGroup.add(base);
+
+  const labelCanvas = document.createElement('canvas');
+  labelCanvas.width = 512;
+  labelCanvas.height = 170;
+  const labelCtx = labelCanvas.getContext('2d');
+  labelCtx.fillStyle = 'rgba(10,11,10,.2)';
+  labelCtx.roundRect(16, 16, 480, 138, 28);
+  labelCtx.fill();
+  labelCtx.strokeStyle = 'rgba(255,255,255,.25)';
+  labelCtx.lineWidth = 2;
+  labelCtx.stroke();
+  labelCtx.textAlign = 'center';
+  labelCtx.fillStyle = 'rgba(255,255,255,.78)';
+  labelCtx.font = '700 40px Manrope, sans-serif';
+  labelCtx.fillText('SAND JAR', 256, 82);
+  labelCtx.fillStyle = 'rgba(255,255,255,.38)';
+  labelCtx.font = '600 18px Manrope, sans-serif';
+  labelCtx.fillText('LIVE ROUND', 256, 116);
+  const texture = new THREE.CanvasTexture(labelCanvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  const label = new THREE.Mesh(
+    new THREE.PlaneGeometry(1.72, 0.57),
+    new THREE.MeshBasicMaterial({ map: texture, transparent: true, depthWrite: false }),
+  );
+  label.position.set(0, -0.08, 1.505);
+  label.renderOrder = 6;
+  jarGroup.add(label);
+}
+
+createJar();
+
+const grainGeometry = new THREE.IcosahedronGeometry(0.054, 1);
+const grainMaterial = new THREE.MeshStandardMaterial({
+  color: 0xffffff,
+  roughness: 0.72,
+  metalness: 0.02,
+});
+const grainMesh = new THREE.InstancedMesh(grainGeometry, grainMaterial, MAX_GRAINS);
+grainMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+grainMesh.castShadow = false;
+grainMesh.receiveShadow = true;
+grainMesh.count = 0;
+grainMesh.renderOrder = 2;
+jarGroup.add(grainMesh);
+
+const ambient = new THREE.HemisphereLight(0xffedc2, 0x101412, 1.65);
+scene.add(ambient);
+const keyLight = new THREE.DirectionalLight(0xffdf9c, 3.8);
+keyLight.position.set(-3.5, 5, 4.5);
+scene.add(keyLight);
+const edgeLight = new THREE.PointLight(0x8adac6, 13, 10, 2);
+edgeLight.position.set(3.4, 1.2, 2.8);
+scene.add(edgeLight);
+const sandLight = new THREE.PointLight(0xf4a92b, 8, 6, 2);
+sandLight.position.set(-1.2, -1, 2.2);
+scene.add(sandLight);
+
+const backdrop = new THREE.Mesh(
+  new THREE.CircleGeometry(2.35, 64),
+  new THREE.MeshBasicMaterial({ color: 0x3a2b12, transparent: true, opacity: 0.11, depthWrite: false }),
+);
+backdrop.position.set(0, -0.1, -1.6);
+scene.add(backdrop);
+
+const shadow = new THREE.Mesh(
+  new THREE.CircleGeometry(1.75, 64),
+  new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.38, depthWrite: false }),
+);
+shadow.rotation.x = -Math.PI / 2;
+shadow.scale.y = 0.35;
+shadow.position.set(0, -1.7, 0.08);
+scene.add(shadow);
+
+const dustGeometry = new THREE.BufferGeometry();
+const dustPositions = [];
+for (let i = 0; i < 80; i += 1) {
+  dustPositions.push((Math.random() - .5) * 6, (Math.random() - .5) * 4.5, -1.5 - Math.random() * 2);
+}
+dustGeometry.setAttribute('position', new THREE.Float32BufferAttribute(dustPositions, 3));
+const dust = new THREE.Points(
+  dustGeometry,
+  new THREE.PointsMaterial({ color: 0xf6b83f, size: 0.014, transparent: true, opacity: 0.28, depthWrite: false }),
+);
+scene.add(dust);
+
+const dummy = new THREE.Object3D();
 
 function seededRandom(seed) {
-  const x = Math.sin(seed * 1298.31) * 43758.5453;
-  return x - Math.floor(x);
+  const value = Math.sin(seed * 1298.31) * 43758.5453;
+  return value - Math.floor(value);
+}
+
+function packedTarget(index) {
+  const perLayer = 54;
+  const layer = Math.floor(index / perLayer);
+  const slot = index % perLayer;
+  const angle = slot * 2.399963 + layer * 0.38;
+  const radius = Math.sqrt((slot + .65) / perLayer) * 1.34;
+  const jitter = seededRandom(index * 4.13 + state.round * 9.7);
+  return new THREE.Vector3(
+    Math.cos(angle) * radius + (jitter - .5) * .035,
+    -1.45 + layer * .108 + seededRandom(index * 6.7) * .025,
+    Math.sin(angle) * radius + (seededRandom(index * 8.1) - .5) * .035,
+  );
+}
+
+function addParticle({ mine = false, settled = false } = {}) {
+  if (particles.length >= MAX_GRAINS) return '#f6b83f';
+  const index = particles.length;
+  const target = packedTarget(index);
+  const colorHex = mine ? 0xfff0a6 : grainColors[Math.floor(seededRandom(index * 7.9 + state.round) * grainColors.length)];
+  const color = new THREE.Color(colorHex);
+  const particle = {
+    position: settled
+      ? target.clone()
+      : new THREE.Vector3((Math.random() - .5) * .18, 2.28 + Math.random() * .2, (Math.random() - .5) * .16),
+    target,
+    velocityY: settled ? 0 : -.2,
+    settled,
+    bounce: 0,
+    mine,
+    color,
+    rotation: new THREE.Euler(
+      seededRandom(index * 2.1) * Math.PI,
+      seededRandom(index * 3.7) * Math.PI,
+      seededRandom(index * 5.4) * Math.PI,
+    ),
+  };
+  particles.push(particle);
+  grainMesh.setColorAt(index, color);
+  grainMesh.instanceColor.needsUpdate = true;
+  grainMesh.count = particles.length;
+  return `#${color.getHexString()}`;
 }
 
 function buildInitialGrains() {
-  grains = [];
-  const visualCount = Math.round(140 + state.danger * 680);
-  const radius = 4.05;
-  let index = 0;
-  for (let row = 0; index < visualCount; row += 1) {
-    const y = WORLD.floorY - 7 - row * 7.2;
-    const bounds = jarBoundsAt(y);
-    const offset = row % 2 ? radius : 0;
-    for (let x = bounds.left + radius + offset; x < bounds.right - radius && index < visualCount; x += radius * 1.84) {
-      const jitter = seededRandom(index + state.round * 17);
-      grains.push({
-        x: x + (jitter - .5) * 1.2,
-        y: y - seededRandom(index * 2.31) * .8,
-        vx: 0,
-        vy: 0,
-        r: radius - .55 + seededRandom(index * 4.7) * .85,
-        color: palette[Math.floor(seededRandom(index * 8.3) * palette.length)],
-        mine: false,
-        sleeping: true,
-      });
-      index += 1;
-    }
+  particles = [];
+  grainMesh.count = 0;
+  const visualCount = Math.min(MAX_GRAINS - 80, Math.round(170 + state.danger * 540));
+  for (let i = 0; i < visualCount; i += 1) addParticle({ settled: true });
+  updateGrainInstances();
+}
+
+function updateGrainInstances() {
+  for (let i = 0; i < particles.length; i += 1) {
+    const particle = particles[i];
+    dummy.position.copy(particle.position);
+    dummy.rotation.copy(particle.rotation);
+    const scale = particle.mine ? 1.14 : .88 + seededRandom(i * 11.4) * .22;
+    dummy.scale.setScalar(scale);
+    dummy.updateMatrix();
+    grainMesh.setMatrixAt(i, dummy.matrix);
   }
+  grainMesh.instanceMatrix.needsUpdate = true;
 }
 
-function resizeCanvas() {
-  const rect = canvas.getBoundingClientRect();
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  canvas.width = Math.round(rect.width * dpr);
-  canvas.height = Math.round(rect.height * dpr);
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  drawScene();
-}
-
-function jarBoundsAt(y) {
-  if (y < 48) return { left: -1000, right: 1000 };
-  if (y < 72) return { left: 205, right: 315 };
-  if (y < 126) {
-    const t = (y - 72) / 54;
-    const eased = t * t * (3 - 2 * t);
-    return { left: 205 - 68 * eased, right: 315 + 68 * eased };
-  }
-  if (y > 335) {
-    const t = Math.min(1, (y - 335) / 38);
-    return { left: 137 + 28 * t * t, right: 383 - 28 * t * t };
-  }
-  return { left: 137, right: 383 };
-}
-
-function floorAt(x) {
-  const distance = Math.abs(x - WORLD.centerX);
-  return WORLD.floorY - Math.max(0, distance - 74) * .12;
-}
-
-function makeJarPath() {
-  ctx.beginPath();
-  ctx.moveTo(205, 57);
-  ctx.lineTo(205, 70);
-  ctx.bezierCurveTo(205, 91, 152, 88, 140, 124);
-  ctx.bezierCurveTo(136, 137, 137, 164, 137, 187);
-  ctx.lineTo(137, 315);
-  ctx.bezierCurveTo(137, 352, 157, 375, 194, 379);
-  ctx.quadraticCurveTo(260, 386, 326, 379);
-  ctx.bezierCurveTo(363, 375, 383, 352, 383, 315);
-  ctx.lineTo(383, 187);
-  ctx.bezierCurveTo(383, 164, 384, 137, 380, 124);
-  ctx.bezierCurveTo(368, 88, 315, 91, 315, 70);
-  ctx.lineTo(315, 57);
-  ctx.closePath();
-}
-
-function drawJarBack() {
-  ctx.save();
-  ctx.shadowColor = 'rgba(0,0,0,.58)';
-  ctx.shadowBlur = 34;
-  ctx.shadowOffsetY = 20;
-  makeJarPath();
-  const glass = ctx.createLinearGradient(137, 0, 383, 0);
-  glass.addColorStop(0, 'rgba(187,204,198,.12)');
-  glass.addColorStop(.16, 'rgba(255,255,255,.025)');
-  glass.addColorStop(.52, 'rgba(255,248,220,.018)');
-  glass.addColorStop(.84, 'rgba(255,255,255,.038)');
-  glass.addColorStop(1, 'rgba(195,214,209,.15)');
-  ctx.fillStyle = glass;
-  ctx.fill();
-  ctx.restore();
-
-  ctx.save();
-  makeJarPath();
-  ctx.clip();
-  const warmth = ctx.createRadialGradient(260, 290, 20, 260, 290, 170);
-  warmth.addColorStop(0, 'rgba(246,184,63,.09)');
-  warmth.addColorStop(.65, 'rgba(160,105,30,.025)');
-  warmth.addColorStop(1, 'rgba(0,0,0,0)');
-  ctx.fillStyle = warmth;
-  ctx.fillRect(130, 60, 260, 325);
-  ctx.restore();
-}
-
-function drawJarFront() {
-  ctx.save();
-  makeJarPath();
-  ctx.strokeStyle = 'rgba(222,233,228,.44)';
-  ctx.lineWidth = 2.2;
-  ctx.stroke();
-
-  makeJarPath();
-  ctx.strokeStyle = 'rgba(255,255,255,.08)';
-  ctx.lineWidth = 8;
-  ctx.stroke();
-
-  ctx.beginPath();
-  ctx.ellipse(260, 56, 59, 13, 0, 0, Math.PI * 2);
-  const rim = ctx.createLinearGradient(200, 0, 320, 0);
-  rim.addColorStop(0, 'rgba(220,231,227,.55)');
-  rim.addColorStop(.25, 'rgba(70,76,72,.5)');
-  rim.addColorStop(.72, 'rgba(255,255,255,.28)');
-  rim.addColorStop(1, 'rgba(184,202,196,.62)');
-  ctx.strokeStyle = rim;
-  ctx.lineWidth = 5;
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.ellipse(260, 56, 52, 8, 0, 0, Math.PI * 2);
-  ctx.strokeStyle = 'rgba(8,9,8,.8)';
-  ctx.lineWidth = 3;
-  ctx.stroke();
-
-  ctx.beginPath();
-  ctx.moveTo(158, 134);
-  ctx.bezierCurveTo(143, 190, 148, 292, 169, 335);
-  ctx.strokeStyle = 'rgba(255,255,255,.26)';
-  ctx.lineWidth = 6;
-  ctx.lineCap = 'round';
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.moveTo(174, 119);
-  ctx.bezierCurveTo(164, 151, 165, 176, 165, 201);
-  ctx.strokeStyle = 'rgba(255,255,255,.08)';
-  ctx.lineWidth = 2;
-  ctx.stroke();
-
-  ctx.beginPath();
-  ctx.moveTo(350, 143);
-  ctx.bezierCurveTo(366, 205, 362, 292, 345, 332);
-  ctx.strokeStyle = 'rgba(193,215,208,.12)';
-  ctx.lineWidth = 5;
-  ctx.stroke();
-
-  ctx.beginPath();
-  ctx.moveTo(172, 354);
-  ctx.quadraticCurveTo(260, 381, 348, 354);
-  ctx.strokeStyle = 'rgba(255,255,255,.22)';
-  ctx.lineWidth = 7;
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.moveTo(178, 360);
-  ctx.quadraticCurveTo(260, 382, 342, 360);
-  ctx.strokeStyle = 'rgba(49,55,52,.46)';
-  ctx.lineWidth = 3;
-  ctx.stroke();
-
-  ctx.font = '700 10px Manrope';
-  ctx.fillStyle = 'rgba(255,255,255,.31)';
-  ctx.textAlign = 'center';
-  ctx.fillText('SAND JAR', 260, 200);
-  ctx.font = '600 7px Manrope';
-  ctx.letterSpacing = '2px';
-  ctx.fillStyle = 'rgba(255,255,255,.16)';
-  ctx.fillText('LIVE ROUND', 260, 213);
-  ctx.restore();
-}
-
-function drawGrains() {
-  grains.forEach((grain) => {
-    ctx.beginPath();
-    ctx.arc(grain.x, grain.y, grain.mine ? grain.r + .65 : grain.r, 0, Math.PI * 2);
-    ctx.fillStyle = grain.color;
-    if (grain.mine) {
-      ctx.shadowColor = '#fff2b0';
-      ctx.shadowBlur = 9;
-    }
-    ctx.fill();
-    ctx.shadowBlur = 0;
-    ctx.beginPath();
-    ctx.arc(grain.x - grain.r * .3, grain.y - grain.r * .35, Math.max(.45, grain.r * .24), 0, Math.PI * 2);
-    ctx.fillStyle = 'rgba(255,255,255,.42)';
-    ctx.fill();
-  });
-}
-
-function drawScene() {
-  const w = canvas.clientWidth;
-  const h = canvas.clientHeight;
-  ctx.clearRect(0, 0, w, h);
-  const scale = Math.min(w / WORLD.width, h / WORLD.height);
-  const offsetX = (w - WORLD.width * scale) / 2 - (state.tipped ? 76 * scale : 0);
-  const offsetY = (h - WORLD.height * scale) / 2;
-  ctx.save();
-  ctx.translate(offsetX, offsetY);
-  ctx.scale(scale, scale);
-  ctx.translate(WORLD.centerX, WORLD.floorY);
-  ctx.rotate(jarAngle);
-  ctx.translate(-WORLD.centerX, -WORLD.floorY);
-  drawJarBack();
-  drawGrains();
-  drawJarFront();
-  ctx.restore();
-}
-
-function spawnPhysicalGrain(mine = false) {
-  const color = mine ? '#fff0a6' : palette[Math.floor(Math.random() * palette.length)];
-  grains.push({
-    x: WORLD.centerX + (Math.random() - .5) * 42,
-    y: 22 - Math.random() * 12,
-    vx: (Math.random() - .5) * .65,
-    vy: .25 + Math.random() * .35,
-    r: 3.55 + Math.random() * .9,
-    color,
-    mine,
-    sleeping: false,
-  });
-  if (grains.length > 900) grains.splice(0, grains.length - 900);
-  return color;
-}
-
-function solveParticleCollisions() {
-  const cellSize = 11;
-  const grid = new Map();
-  for (let i = 0; i < grains.length; i += 1) {
-    const particle = grains[i];
-    const key = `${Math.floor(particle.x / cellSize)},${Math.floor(particle.y / cellSize)}`;
-    if (!grid.has(key)) grid.set(key, []);
-    grid.get(key).push(i);
-  }
-
-  for (let i = 0; i < grains.length; i += 1) {
-    const a = grains[i];
-    const cellX = Math.floor(a.x / cellSize);
-    const cellY = Math.floor(a.y / cellSize);
-    for (let dx = -1; dx <= 1; dx += 1) {
-      for (let dy = -1; dy <= 1; dy += 1) {
-        const nearby = grid.get(`${cellX + dx},${cellY + dy}`) || [];
-        for (const j of nearby) {
-          if (j <= i) continue;
-          const b = grains[j];
-          if (!state.tipped && a.sleeping && b.sleeping) continue;
-          const x = b.x - a.x;
-          const y = b.y - a.y;
-          const minDistance = a.r + b.r;
-          const distanceSquared = x * x + y * y;
-          if (distanceSquared <= .001 || distanceSquared >= minDistance * minDistance) continue;
-          const distance = Math.sqrt(distanceSquared);
-          const nx = x / distance;
-          const ny = y / distance;
-          const overlap = (minDistance - distance) * .52;
-          a.x -= nx * overlap;
-          a.y -= ny * overlap;
-          b.x += nx * overlap;
-          b.y += ny * overlap;
-          const relative = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
-          if (relative < 0) {
-            const impulse = relative * .18;
-            a.vx += impulse * nx;
-            a.vy += impulse * ny;
-            b.vx -= impulse * nx;
-            b.vy -= impulse * ny;
-          }
-          if (!a.sleeping || !b.sleeping) {
-            a.sleeping = false;
-            b.sleeping = false;
-          }
-        }
+function updateParticleMotion(dt) {
+  for (const particle of particles) {
+    if (particle.settled) continue;
+    particle.velocityY -= 5.4 * dt;
+    particle.position.y += particle.velocityY * dt;
+    const settlePull = 1 - Math.exp(-5.8 * dt);
+    particle.position.x = THREE.MathUtils.lerp(particle.position.x, particle.target.x, settlePull);
+    particle.position.z = THREE.MathUtils.lerp(particle.position.z, particle.target.z, settlePull);
+    particle.rotation.x += dt * 2.4;
+    particle.rotation.z += dt * 1.7;
+    if (particle.position.y <= particle.target.y) {
+      particle.position.y = particle.target.y;
+      particle.bounce += 1;
+      if (particle.bounce < 3 && Math.abs(particle.velocityY) > .5) {
+        particle.velocityY = Math.abs(particle.velocityY) * (.18 / particle.bounce);
+      } else {
+        particle.velocityY = 0;
+        particle.position.copy(particle.target);
+        particle.settled = true;
       }
     }
   }
 }
 
-function stepPhysics(multiplier) {
-  const gravity = .12 * multiplier;
-  const gravityX = Math.sin(jarAngle) * gravity;
-  const gravityY = Math.cos(jarAngle) * gravity;
-
-  for (const particle of grains) {
-    if (particle.sleeping && !state.tipped) continue;
-    particle.vx = (particle.vx + gravityX) * .992;
-    particle.vy = (particle.vy + gravityY) * .992;
-    particle.x += particle.vx * multiplier;
-    particle.y += particle.vy * multiplier;
-
-    if (particle.y > 48) {
-      const bounds = jarBoundsAt(particle.y);
-      if (particle.x - particle.r < bounds.left) {
-        particle.x = bounds.left + particle.r;
-        particle.vx = Math.abs(particle.vx) * .18;
-        particle.vy *= .86;
-      } else if (particle.x + particle.r > bounds.right) {
-        particle.x = bounds.right - particle.r;
-        particle.vx = -Math.abs(particle.vx) * .18;
-        particle.vy *= .86;
-      }
-    }
-
-    const floor = floorAt(particle.x);
-    if (particle.y + particle.r > floor && particle.y < floor + 20) {
-      particle.y = floor - particle.r;
-      particle.vy = -Math.abs(particle.vy) * .08;
-      particle.vx *= .84;
-      if (!state.tipped && Math.abs(particle.vy) + Math.abs(particle.vx) < .075) particle.sleeping = true;
-    }
-  }
-
-  solveParticleCollisions();
+function resizeRenderer() {
+  const width = canvas.clientWidth;
+  const height = canvas.clientHeight;
+  if (!width || !height) return;
+  renderer.setSize(width, height, false);
+  camera.aspect = width / height;
+  camera.updateProjectionMatrix();
 }
+
+new ResizeObserver(resizeRenderer).observe(canvas);
+resizeRenderer();
 
 function animate(now) {
-  const elapsed = Math.min(32, now - lastFrame);
+  const dt = Math.min(.033, (now - lastFrame) / 1000);
   lastFrame = now;
   if (state.tipped && tipStartedAt) {
-    const progress = Math.min(1, (now - tipStartedAt) / 2050);
+    const progress = Math.min(1, (now - tipStartedAt) / 1900);
     const eased = 1 - Math.pow(1 - progress, 3);
-    jarAngle = eased * 2.08;
-    grains.forEach((particle) => { particle.sleeping = false; });
+    tipPivot.rotation.z = eased * 1.28;
+    particles.forEach((particle, index) => {
+      if (progress > .32) {
+        particle.position.x += dt * progress * (.28 + index % 7 * .008);
+        particle.rotation.z += dt * progress * .5;
+      }
+    });
   }
-  const steps = Math.max(1, Math.ceil(elapsed / 10));
-  for (let i = 0; i < steps; i += 1) stepPhysics((elapsed / 16.67) / steps);
-  drawScene();
+  updateParticleMotion(dt);
+  updateGrainInstances();
+  dust.rotation.y += dt * .025;
+  controls.update();
+  renderer.render(scene, camera);
   requestAnimationFrame(animate);
 }
 
@@ -397,7 +384,6 @@ function updateUI() {
   statusLabel.style.color = state.danger > .72 ? '#ff845f' : '#ffd46a';
   myCountBadge.textContent = myGrains.length;
   document.querySelector('#onlineCount').textContent = Math.round(260 + Math.random() * 48);
-  drawScene();
 }
 
 function addActivity(name, number, mine = false) {
@@ -428,10 +414,6 @@ function showToast(message) {
   toastTimer = setTimeout(() => toast.classList.remove('show'), 2600);
 }
 
-function addVisualGrain(mine = false) {
-  return spawnPhysicalGrain(mine);
-}
-
 function tipProbability() {
   if (state.danger < .5) return .002;
   if (state.danger < .72) return .009;
@@ -445,11 +427,11 @@ function completeThrow(mine) {
   state.pot += .25;
   state.danger = Math.min(.985, state.danger + .0035 + Math.random() * .004);
   const number = state.count;
-  const color = addVisualGrain(mine);
+  const color = addParticle({ mine });
   addActivity(mine ? 'Вы' : names[Math.floor(Math.random() * names.length)], number, mine);
   if (mine) {
     addMyGrain(number, color);
-    showToast(`Песчинка #${number} внутри`);
+    showToast(`Песчинка #${number} летит в банку`);
   }
   updateUI();
   stage.classList.remove('shake');
@@ -457,22 +439,18 @@ function completeThrow(mine) {
   stage.classList.add('shake');
 
   const forceTip = state.danger > .975 && Math.random() < .55;
-  if (forceTip || Math.random() < tipProbability()) {
-    setTimeout(tipRound, 680);
-  }
+  if (forceTip || Math.random() < tipProbability()) setTimeout(tipRound, 850);
 }
 
 function throwMine() {
   if (state.throwing || state.tipped) return;
   state.throwing = true;
   throwButton.disabled = true;
-  setTimeout(() => {
-    completeThrow(true);
-  }, 90);
+  completeThrow(true);
   setTimeout(() => {
     state.throwing = false;
     throwButton.disabled = false;
-  }, 620);
+  }, 560);
 }
 
 function foreignThrow() {
@@ -503,7 +481,7 @@ function tipRound() {
     winnerPot.textContent = formatMoney(state.pot);
     winnerOverlay.classList.add('show');
     startCountdown();
-  }, 2550);
+  }, 2300);
 }
 
 function startCountdown() {
@@ -525,8 +503,8 @@ function startNextRound() {
   state.danger = .2 + Math.random() * .08;
   state.tipped = false;
   state.throwing = false;
-  jarAngle = 0;
   tipStartedAt = 0;
+  tipPivot.rotation.z = 0;
   myGrains = [];
   myList.innerHTML = '';
   emptyMy.style.display = '';
@@ -542,9 +520,7 @@ function startNextRound() {
 
 function seedActivity() {
   activityList.innerHTML = '';
-  for (let i = 0; i < 6; i += 1) {
-    addActivity(names[i % names.length], state.count - i);
-  }
+  for (let i = 0; i < 6; i += 1) addActivity(names[i % names.length], state.count - i);
 }
 
 function switchTab(tab) {
@@ -583,20 +559,16 @@ document.querySelector('#notifyButton').addEventListener('click', (event) => {
   showToast(active ? 'Уведомление включено' : 'Уведомление выключено');
 });
 
-window.addEventListener('resize', resizeCanvas);
-document.fonts.ready.then(resizeCanvas);
 buildInitialGrains();
 seedActivity();
 updateUI();
-scheduleForeignThrow();
 requestAnimationFrame(animate);
+scheduleForeignThrow();
 
 function registerWebMCP() {
   const context = document.modelContext;
   if (!context?.registerTool) return;
-
   const noInputSchema = { type: 'object', properties: {}, additionalProperties: false };
-
   try {
     void Promise.resolve(context.registerTool({
       name: 'read_jar_state',
@@ -633,7 +605,7 @@ function registerWebMCP() {
         if (state.throwing) throw new Error('Предыдущая песчинка ещё падает.');
         const previousCount = state.count;
         throwMine();
-        await new Promise((resolve) => setTimeout(resolve, 820));
+        await new Promise((resolve) => setTimeout(resolve, 650));
         if (state.count === previousCount) throw new Error('Песчинка не была добавлена.');
         const grain = myGrains[0];
         return {
