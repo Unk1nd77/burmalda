@@ -183,30 +183,38 @@ function createSandTexture() {
   textureCanvas.width = 512;
   textureCanvas.height = 512;
   const context = textureCanvas.getContext('2d');
-  const image = context.createImageData(textureCanvas.width, textureCanvas.height);
-  for (let i = 0; i < image.data.length; i += 4) {
-    const grain = Math.random();
-    const warm = Math.random() > .82;
-    image.data[i] = 187 + Math.floor(grain * 39) + (warm ? 13 : 0);
-    image.data[i + 1] = 132 + Math.floor(grain * 42) + (warm ? 8 : 0);
-    image.data[i + 2] = 39 + Math.floor(grain * 29);
-    image.data[i + 3] = 255;
-  }
-  context.putImageData(image, 0, 0);
-  context.globalAlpha = .34;
-  for (let i = 0; i < 7200; i += 1) {
-    const shade = 32 + Math.floor(Math.random() * 34);
-    context.fillStyle = Math.random() > .5
-      ? `rgb(${214 + shade / 2}, ${151 + shade / 3}, ${47 + shade / 5})`
-      : `rgb(${130 + shade}, ${82 + shade / 2}, ${22 + shade / 5})`;
-    const size = .35 + Math.random() * 1.2;
-    context.fillRect(Math.random() * 512, Math.random() * 512, size, size);
+  context.fillStyle = '#c68b34';
+  context.fillRect(0, 0, 512, 512);
+  const palette = ['#f1c568', '#dfa547', '#c98931', '#efb954', '#b87529', '#f5d27b'];
+  let row = 0;
+  for (let y = -5; y < 518; y += 6.2) {
+    const offset = row % 2 ? 3.1 : 0;
+    for (let x = -5; x < 518; x += 6.2) {
+      const jitterX = (Math.random() - .5) * 1.3;
+      const jitterY = (Math.random() - .5) * 1.1;
+      const width = 2.45 + Math.random() * .75;
+      const height = 1.8 + Math.random() * .55;
+      const angle = (Math.random() - .5) * .8;
+      context.beginPath();
+      context.ellipse(x + offset + jitterX + .45, y + jitterY + .55, width, height, angle, 0, Math.PI * 2);
+      context.fillStyle = 'rgba(92, 50, 13, .46)';
+      context.fill();
+      context.beginPath();
+      context.ellipse(x + offset + jitterX, y + jitterY, width, height, angle, 0, Math.PI * 2);
+      context.fillStyle = palette[Math.floor(Math.random() * palette.length)];
+      context.fill();
+      context.beginPath();
+      context.ellipse(x + offset + jitterX - .65, y + jitterY - .55, width * .34, height * .25, angle, 0, Math.PI * 2);
+      context.fillStyle = 'rgba(255, 240, 180, .48)';
+      context.fill();
+    }
+    row += 1;
   }
   const texture = new THREE.CanvasTexture(textureCanvas);
   texture.colorSpace = THREE.SRGBColorSpace;
   texture.wrapS = THREE.RepeatWrapping;
   texture.wrapT = THREE.RepeatWrapping;
-  texture.repeat.set(4.5, 4.5);
+  texture.repeat.set(1.45, 1.45);
   texture.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
   return texture;
 }
@@ -254,38 +262,38 @@ sandTop.rotation.x = -Math.PI / 2;
 sandTop.renderOrder = 2;
 jarGroup.add(sandTop);
 
-const surfacePositions = [];
-const surfaceColors = [];
 const surfacePalette = [0xf5cf72, 0xe4aa3f, 0xca8730, 0xffdc86, 0xb97727];
-for (let i = 0; i < 3600; i += 1) {
-  const angle = Math.random() * Math.PI * 2;
-  const radius = Math.sqrt(Math.random()) * 1.285;
-  const mound = .065 * (1 - Math.pow(radius / 1.31, 1.55));
-  surfacePositions.push(
-    Math.cos(angle) * radius,
-    mound + .006 + Math.random() * .012,
-    Math.sin(angle) * radius,
-  );
-  const color = new THREE.Color(surfacePalette[Math.floor(Math.random() * surfacePalette.length)]);
-  surfaceColors.push(color.r, color.g, color.b);
-}
-const surfaceGeometry = new THREE.BufferGeometry();
-surfaceGeometry.setAttribute('position', new THREE.Float32BufferAttribute(surfacePositions, 3));
-surfaceGeometry.setAttribute('color', new THREE.Float32BufferAttribute(surfaceColors, 3));
-const surfaceSpecks = new THREE.Points(
-  surfaceGeometry,
-  new THREE.PointsMaterial({
-    size: .013,
-    sizeAttenuation: true,
-    vertexColors: true,
-    transparent: true,
-    opacity: .9,
-  }),
+const surfaceGrainCount = 1850;
+const surfaceGrainGeometry = new THREE.IcosahedronGeometry(.029, 0);
+const surfaceGrains = new THREE.InstancedMesh(
+  surfaceGrainGeometry,
+  new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: .94, metalness: 0 }),
+  surfaceGrainCount,
 );
-surfaceSpecks.renderOrder = 3;
-jarGroup.add(surfaceSpecks);
+const surfaceDummy = new THREE.Object3D();
+for (let i = 0; i < surfaceGrainCount; i += 1) {
+  const angle = i * 2.399963 + seededRandom(i * 1.17) * .13;
+  const radius = Math.sqrt((i + .35) / surfaceGrainCount) * 1.27;
+  const mound = .065 * (1 - Math.pow(radius / 1.31, 1.55));
+  surfaceDummy.position.set(Math.cos(angle) * radius, mound + .008, Math.sin(angle) * radius);
+  surfaceDummy.rotation.set(
+    seededRandom(i * 2.9) * Math.PI,
+    seededRandom(i * 4.3) * Math.PI,
+    seededRandom(i * 7.1) * Math.PI,
+  );
+  const width = .84 + seededRandom(i * 3.6) * .28;
+  surfaceDummy.scale.set(width, .62 + seededRandom(i * 6.4) * .24, 1.02 + seededRandom(i * 8.7) * .18);
+  surfaceDummy.updateMatrix();
+  surfaceGrains.setMatrixAt(i, surfaceDummy.matrix);
+  const color = new THREE.Color(surfacePalette[Math.floor(Math.random() * surfacePalette.length)]);
+  surfaceGrains.setColorAt(i, color);
+}
+surfaceGrains.instanceMatrix.needsUpdate = true;
+surfaceGrains.instanceColor.needsUpdate = true;
+surfaceGrains.renderOrder = 3;
+jarGroup.add(surfaceGrains);
 
-const grainGeometry = new THREE.IcosahedronGeometry(0.019, 0);
+const grainGeometry = new THREE.IcosahedronGeometry(0.034, 1);
 const grainMaterial = new THREE.MeshStandardMaterial({
   color: 0xffffff,
   roughness: 1,
@@ -355,7 +363,7 @@ function updateSandBed() {
   sandBody.scale.y = height;
   sandBody.position.y = sandBottom + height / 2;
   sandTop.position.y = getSandTopY();
-  surfaceSpecks.position.y = getSandTopY();
+  surfaceGrains.position.y = getSandTopY();
 }
 
 function fallTarget(index, streamSeed) {
@@ -369,41 +377,30 @@ function fallTarget(index, streamSeed) {
 }
 
 function addParticle({ mine = false } = {}) {
-  const grainsPerStream = mine ? 24 : 17;
-  if (particles.length + grainsPerStream >= MAX_GRAINS) {
-    particles = particles.filter((particle) => !particle.settled).slice(-120);
+  if (particles.length >= MAX_GRAINS) {
+    particles = particles.slice(-240);
   }
   const streamSeed = state.count + state.round * 997;
   const primaryHex = mine ? 0xffe9a0 : grainColors[Math.floor(seededRandom(streamSeed * 7.9) * grainColors.length)];
-  for (let streamIndex = 0; streamIndex < grainsPerStream; streamIndex += 1) {
-    const index = particles.length;
-    const target = fallTarget(streamIndex, streamSeed);
-    const colorHex = mine && streamIndex < 5
-      ? primaryHex
-      : grainColors[Math.floor(seededRandom(streamSeed * 2.4 + streamIndex * 4.1) * grainColors.length)];
-    const color = new THREE.Color(colorHex);
-    const particle = {
-      position: new THREE.Vector3(
-        (Math.random() - .5) * .095,
-        2.19 + streamIndex * .024 + Math.random() * .06,
-        (Math.random() - .5) * .08,
-      ),
-      target,
-      velocityY: -.24 - streamIndex * .006,
-      settled: false,
-      bounce: 0,
-      mine,
-      color,
-      scale: .72 + seededRandom(streamSeed + streamIndex * 8.3) * .44,
-      rotation: new THREE.Euler(
-        seededRandom(index * 2.1) * Math.PI,
-        seededRandom(index * 3.7) * Math.PI,
-        seededRandom(index * 5.4) * Math.PI,
-      ),
-    };
-    particles.push(particle);
-    grainMesh.setColorAt(index, color);
-  }
+  const index = particles.length;
+  const color = new THREE.Color(primaryHex);
+  const particle = {
+    position: new THREE.Vector3((Math.random() - .5) * .055, 2.28, (Math.random() - .5) * .045),
+    target: fallTarget(index, streamSeed),
+    velocityY: -.22,
+    settled: false,
+    bounce: 0,
+    mine,
+    color,
+    scale: .9 + seededRandom(streamSeed * 8.3) * .18,
+    rotation: new THREE.Euler(
+      seededRandom(index * 2.1) * Math.PI,
+      seededRandom(index * 3.7) * Math.PI,
+      seededRandom(index * 5.4) * Math.PI,
+    ),
+  };
+  particles.push(particle);
+  grainMesh.setColorAt(index, color);
   grainMesh.instanceColor.needsUpdate = true;
   grainMesh.count = particles.length;
   return `#${new THREE.Color(primaryHex).getHexString()}`;
