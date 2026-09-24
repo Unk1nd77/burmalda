@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#080908" />
+    <meta
+      name="description"
+      content="Интерактивный прототип Sand Jar: бросайте песчинки и ждите, когда банка опрокинется."
+    />
+    <title>Sand Jar — живая банка</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=Unbounded:wght@600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23080908'/%3E%3Cpath d='M18 14h28l-3 34c-.3 4-3 6-7 6h-8c-4 0-6.7-2-7-6z' fill='none' stroke='%23f6b83f' stroke-width='4'/%3E%3Cpath d='M21 36c7-6 15 5 22-1l-1 14H22z' fill='%23f6b83f'/%3E%3C/svg%3E"
+    />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="noise" aria-hidden="true"></div>
+    <header class="topbar">
+      <a class="brand" href="#" aria-label="Sand Jar — на главную">
+        <span class="brand-mark" aria-hidden="true">●</span>
+        <span>SAND JAR</span>
+      </a>
+      <div class="top-actions">
+        <button class="text-button" id="howButton" type="button">Как это работает</button>
+        <span class="demo-pill"><i></i> Демо · без оплаты</span>
+      </div>
+    </header>
+
+    <main class="game-shell">
+      <section class="pot-panel" aria-label="Информация о банке">
+        <p class="eyebrow">БАНК РАУНДА <span id="roundNumber">#0042</span></p>
+        <div class="pot-value" id="potValue">$487.25</div>
+        <div class="live-row">
+          <span class="live-dot"></span>
+          <span><strong id="onlineCount">284</strong> смотрят сейчас</span>
+        </div>
+
+        <div class="status-card">
+          <div class="status-head">
+            <span>Состояние</span>
+            <strong id="statusLabel">КАЧАЕТСЯ</strong>
+          </div>
+          <div class="danger-track" aria-hidden="true">
+            <span id="dangerFill"></span>
+          </div>
+          <p id="statusHint">Каждая новая песчинка раскачивает банку сильнее.</p>
+        </div>
+
+        <div class="round-stats">
+          <div>
+            <span>Внутри</span>
+            <strong id="grainCount">1 842</strong>
+            <small>песчинки</small>
+          </div>
+          <div>
+            <span>Прошлый приз</span>
+            <strong>$326</strong>
+            <small>песчинка #901</small>
+          </div>
+        </div>
+      </section>
+
+      <section class="jar-stage" aria-label="Игровая банка">
+        <div class="stage-glow" aria-hidden="true"></div>
+        <div class="danger-badge" id="dangerBadge">
+          <span></span>
+          <strong id="dangerBadgeText">БАНКА КАЧАЕТСЯ</strong>
+        </div>
+        <canvas id="jarCanvas" role="img" aria-label="Прозрачная банка с песчинками"></canvas>
+        <div class="orbit-hint" aria-hidden="true"><span>↔</span> Потяните, чтобы повернуть</div>
+        <div class="primary-action">
+          <button class="throw-button" id="throwButton" type="button">
+            <span class="button-copy">
+              <strong>БРОСИТЬ ПЕСЧИНКУ</strong>
+              <small>тестовый бросок · $0.25</small>
+            </span>
+            <span class="button-icon" aria-hidden="true">↓</span>
+          </button>
+          <p id="actionHint">Она останется в банке до конца раунда</p>
+          <button class="tip-demo-button" id="tipDemoButton" type="button">Опрокинуть банку · демо</button>
+        </div>
+      </section>
+
+      <aside class="activity-panel" aria-label="Активность игры">
+        <div class="tabs" role="tablist" aria-label="Информация об игре">
+          <button class="tab active" id="activityTab" role="tab" aria-selected="true">В эфире</button>
+          <button class="tab" id="myTab" role="tab" aria-selected="false">
+            Мои <span id="myCountBadge">0</span>
+          </button>
+        </div>
+
+        <div class="tab-content active" id="activityContent" role="tabpanel">
+          <ul class="activity-list" id="activityList" aria-live="polite"></ul>
+        </div>
+
+        <div class="tab-content" id="myContent" role="tabpanel">
+          <div class="empty-state" id="emptyMy">
+            <div class="empty-grain">•</div>
+            <strong>Здесь появятся ваши песчинки</strong>
+            <p>Бросьте первую — она получит номер и останется в текущем раунде.</p>
+          </div>
+          <ul class="my-list" id="myList"></ul>
+        </div>
+
+        <button class="notify-button" id="notifyButton" type="button">
+          <span aria-hidden="true">◌</span>
+          <span><strong>Следить за банкой</strong><small>Сообщим, когда она упадёт</small></span>
+        </button>
+      </aside>
+    </main>
+
+    <footer>
+      <span>Прототип механики · реальные средства не используются</span>
+      <button id="resetButton" type="button">Перезапустить демо</button>
+    </footer>
+
+    <dialog class="modal" id="howModal">
+      <button class="modal-close" id="closeHow" type="button" aria-label="Закрыть">×</button>
+      <p class="eyebrow">ТРИ ПРОСТЫХ ШАГА</p>
+      <h2>Бросайте. Ждите. Побеждайте.</h2>
+      <div class="rule-list">
+        <div><span>1</span><p><strong>Бросьте песчинку</strong>Каждый бросок наполняет и раскачивает банку.</p></div>
+        <div><span>2</span><p><strong>Следите за раундом</strong>Ваша песчинка остаётся внутри до самого падения.</p></div>
+        <div><span>3</span><p><strong>Заберите банк</strong>Первая выпавшая песчинка получает весь видимый приз.</p></div>
+      </div>
+      <button class="modal-primary" id="modalThrow" type="button">Понятно, бросить песчинку</button>
+      <p class="modal-note">В этой версии всё работает в демонстрационном режиме без оплаты.</p>
+    </dialog>
+
+    <div class="winner-overlay" id="winnerOverlay" aria-live="assertive">
+      <div class="winner-card">
+        <p class="eyebrow">БАНКА ОПРОКИНУЛАСЬ</p>
+        <div class="winner-grain" id="winnerGrain">#1842</div>
+        <h2 id="winnerTitle">Песчинка победила</h2>
+        <p id="winnerCopy">Весь банк отправляется её владельцу.</p>
+        <div class="winner-pot" id="winnerPot">$487.25</div>
+        <button id="nextRoundButton" type="button">Следующий раунд <span id="roundCountdown">8</span></button>
+      </div>
+    </div>
+
+    <div class="toast" id="toast" role="status"></div>
+    <script type="importmap">
+      {
+        "imports": {
+          "three": "https://cdn.jsdelivr.net/npm/three@0.186.0/build/three.module.js",
+          "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.0/examples/jsm/"
+        }
+      }
+    </script>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>
