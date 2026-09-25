@@ -29,6 +29,8 @@ export class GameStore {
     onSnapshot = () => {},
     onConnection = () => {},
     throwRequest = null,
+    cooldownStorage = globalThis.localStorage,
+    cooldownMs = 2000,
   } = {}) {
     this.client = client;
     this.storage = storage;
@@ -36,6 +38,8 @@ export class GameStore {
     this.onConnection = onConnection;
     this.throwRequest = throwRequest ?? ((requestId) =>
       this.client.rpc('throw_grain', { p_request_id: requestId }));
+    this.cooldownStorage = cooldownStorage;
+    this.cooldownMs = cooldownMs;
     this.watchId = null;
     this.revision = 0;
     this.snapshot = null;
@@ -71,6 +75,7 @@ export class GameStore {
       ? await navigator.locks.request('sand-jar-anonymous-init', restore) : await restore();
     this.userId = session.user.id;
     this.pendingKey = `sand-jar:pending:${this.userId}`;
+    this.cooldownKey = `sand-jar:cooldown:${this.userId}`;
     try { this.pending = JSON.parse(this.storage?.getItem(this.pendingKey) || 'null'); }
     catch { this.pending = null; }
     if (this.pending && !/^[\da-f-]{36}$/i.test(this.pending.requestId)) this.pending = null;
@@ -80,7 +85,6 @@ export class GameStore {
         .on('postgres_changes', { event: '*', schema: 'public', table: 'rounds' }, (payload) => {
           timingMark('realtime.received');
           if (this.applyRealtimeRound(payload.new)) timingMark('realtime.ui-applied');
-          this.scheduleRefresh();
         })
         .on('postgres_changes', {
           event: 'INSERT',
@@ -91,12 +95,15 @@ export class GameStore {
           timingMark('realtime.received');
           const applied = this.applyRealtimeGrain(payload.new);
           if (applied.applied) timingMark('realtime.ui-applied');
-          this.scheduleRefresh(applied.gap ? 0 : 80);
+          if (applied.gap) this.scheduleRefresh(0);
         })
         .subscribe((status) => {
+          const wasRealtime = this.realtime === true;
           this.realtime = status === 'SUBSCRIBED';
           this.onConnection(this.realtime ? 'live' : 'polling');
-          if (this.realtime) this.scheduleRefresh();
+          // Initial state is loaded by initialize(). Only reconnect needs an
+          // immediate backfill for events that may have been missed offline.
+          if (this.realtime && !wasRealtime && this.snapshot) this.scheduleRefresh(0);
         });
     }
 
@@ -418,51 +425,34 @@ export class GameStore {
     return this.refresh();
   }
 
+  cooldownRemainingMs(now = Date.now()) {
+    if (!this.cooldownKey || !this.cooldownStorage) return 0;
+    try {
+      const until = Number(this.cooldownStorage.getItem(this.cooldownKey));
+      return Number.isFinite(until) ? Math.max(0, until - now) : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  markCooldown(now = Date.now()) {
+    const until = now + this.cooldownMs;
+    try { this.cooldownStorage?.setItem(this.cooldownKey, String(until)); }
+    catch { /* Server rate-limit remains the final fallback. */ }
+    return until;
+  }
+
   async throwGrain() {
     if (this.inFlight) throw new Error('Бросок уже отправляется.');
     if (!this.userId) throw new Error('Сессия ещё не готова.');
     this.inFlight = true;
 
     try {
-      if (!this.pending) {
-        this.pending = { requestId: crypto.randomUUID() };
-        try { this.storage.setItem(this.pendingKey, JSON.stringify(this.pending)); }
-        catch {
-          this.pending = null;
-          throw new Error('Разрешите локальное хранилище для безопасного броска.');
-        }
-      }
-
-      const requestId = this.pending.requestId;
-      const { data, error, status } = await this.throwRequest(requestId);
-
-      if (error) {
-        const hardFailure = status >= 400 && status < 500 && status !== 408 && status !== 429;
-        if (hardFailure) {
-          this.clearPending();
-          // A definite failure means none of the buffered rows can be ours.
-          this.flushDeferredRealtime();
-        }
-        throw new Error(error.code === 'P0001' ? 'Между бросками нужно подождать 2 секунды.' :
-          'Бросок не подтверждён. Нажмите ещё раз, чтобы безопасно повторить запрос.');
-      }
-
-      if (!data?.round_id || !validGrainNumber(data.grain_number) ||
-          !Number.isInteger(data.pot_cents) || data.pot_cents < 0 ||
-          (data.round_closed === true && !validGrainNumber(data.winner_grain))) {
-        throw new Error('Неожиданный ответ throw_grain.');
-      }
-
-      timingMark('throw.rpc-confirmed');
-      const ownKey = grainKey(data.round_id, data.grain_number);
-      this.confirmedOwnKeys.add(ownKey);
-      this.clearPending();
-      this.watchId = data.round_id;
-      const applied = this.applyRpcCore(data);
-      if (!applied.applied) this.revision++;
-      timingMark('throw.ui-applied');
-
-      return { ...data };
+      const execute = () => this.throwGrainLocked();
+      const locks = globalThis.navigator?.locks;
+      return locks?.request
+        ? await locks.request(`sand-jar-throw:${this.userId}`, execute)
+        : await execute();
     } finally {
       this.inFlight = false;
       const deferredRound = this.deferredRealtimeRound;
@@ -470,6 +460,70 @@ export class GameStore {
       if (deferredRound && this.applyRealtimeRound(deferredRound)) timingMark('realtime.ui-applied');
       if (this.dirty) this.scheduleRefresh(0);
     }
+  }
+
+  async throwGrainLocked() {
+    const retryingAmbiguousRequest = Boolean(this.pending);
+    if (!retryingAmbiguousRequest && this.cooldownRemainingMs() > 0) {
+      // A different tab for the same anonymous auth session may have thrown
+      // while this tab waited for the cross-tab Web Lock.
+      this.flushDeferredRealtime();
+      const cooldownError = new Error('Между бросками нужно подождать 2 секунды.');
+      cooldownError.code = 'LOCAL_COOLDOWN';
+      cooldownError.status = 429;
+      cooldownError.ambiguous = false;
+      throw cooldownError;
+    }
+
+    if (!this.pending) {
+      this.pending = { requestId: crypto.randomUUID() };
+      try { this.storage.setItem(this.pendingKey, JSON.stringify(this.pending)); }
+      catch {
+        this.pending = null;
+        throw new Error('Разрешите локальное хранилище для безопасного броска.');
+      }
+    }
+
+    const requestId = this.pending.requestId;
+    const { data, error, status } = await this.throwRequest(requestId);
+
+    if (error) {
+      const hardFailure = status >= 400 && status < 500 && status !== 408 && status !== 429;
+      if (error.code === 'P0001') this.markCooldown();
+      if (hardFailure) {
+        this.clearPending();
+        // A definite failure means none of the buffered rows can be ours.
+        this.flushDeferredRealtime();
+      }
+      const failure = new Error(error.code === 'P0001' ? 'Между бросками нужно подождать 2 секунды.' :
+        'Бросок не подтверждён. Нажмите ещё раз, чтобы безопасно повторить запрос.');
+      failure.code = error.code || 'THROW_FAILED';
+      failure.status = status;
+      failure.ambiguous = status === 0 || status === 408 || status === 429 || status >= 500;
+      throw failure;
+    }
+
+    if (!data?.round_id || !validGrainNumber(data.grain_number) ||
+        !Number.isInteger(data.pot_cents) || data.pot_cents < 0 ||
+        (data.round_closed === true && !validGrainNumber(data.winner_grain))) {
+      const failure = new Error('Неожиданный ответ throw_grain.');
+      failure.code = 'INVALID_THROW_RESPONSE';
+      failure.status = status;
+      failure.ambiguous = true;
+      throw failure;
+    }
+
+    timingMark('throw.rpc-confirmed');
+    const ownKey = grainKey(data.round_id, data.grain_number);
+    this.confirmedOwnKeys.add(ownKey);
+    this.clearPending();
+    this.markCooldown();
+    this.watchId = data.round_id;
+    const applied = this.applyRpcCore(data);
+    if (!applied.applied) this.revision++;
+    timingMark('throw.ui-applied');
+
+    return { ...data };
   }
 
   clearPending() {
