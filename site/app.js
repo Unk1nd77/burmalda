@@ -45,7 +45,8 @@ function syncCooldown() {
 }
 
 function updateButton() {
-  const disabled = !store?.userId || !snapshot || !connected || busy || cooldownRemainingMs() > 0 || !sceneReady || sceneFailed ||
+  const cooldownBlocked = cooldownRemainingMs() > 0 && !store?.pending;
+  const disabled = !store?.userId || !snapshot || !connected || busy || cooldownBlocked || !sceneReady || sceneFailed ||
     (snapshot.round.status !== 'open' && !store.pending);
   $('throwButton').disabled = disabled;
   $('modalThrow').disabled = disabled;
