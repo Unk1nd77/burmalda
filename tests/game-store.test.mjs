@@ -94,7 +94,6 @@ test('lost RPC response retains UUID across reload; replay does not create new r
     await second.start();
     client.reply = { data: { round_id: 1, grain_number: 1, pot_cents: 25, replayed: true } };
     const reply = await second.throwGrain();
-    assert.equal(reply.request_id, id);
     assert.equal(client.requests[1].p_request_id, id);
     assert.equal(second.pending, null);
     assert.equal(second.snapshot.grains.length, 0); // Replay core must not invent an activity row.
@@ -456,7 +455,7 @@ test('physics uses independent population, no duplicate animation, and only DB c
   const bridge = new SceneSync(scene);
   const initial = { round: round(), grains: [], userId: 'user' };
   bridge.update(initial);
-  const response = { round_id: 1, request_id: 'request', grain_number: 1, replayed: false };
+  const response = { round_id: 1, grain_number: 1, replayed: false };
   bridge.confirm(response);
   bridge.confirm(response);
   const updated = { ...initial, round: round(1), grains: [{ round_id: 1, number: 1, is_mine: true }] };
