@@ -1,10 +1,16 @@
+import { timingMark } from './timing.js';
+
 // Contract: supabase/migrations/001_initial.sql. This module never writes tables.
 export const ROUND_CAPACITY = 500;
 export const potCents = (round) => Number.isInteger(round.pot_cents) ? round.pot_cents : round.grain_count * round.price_cents;
 const roundFields = 'id,status,grain_count,price_cents,winner_grain,started_at,ended_at';
 const grainFields = 'id,round_id,number,user_id,nickname,request_id,created_at';
+const grainKey = (roundId, number) => `${roundId}:${number}`;
 const sameRound = (a, b) => a?.id === b?.id && a?.status === b?.status &&
   a?.grain_count === b?.grain_count && a?.winner_grain === b?.winner_grain;
+const sameGrain = (a, b) => a?.id === b?.id && a?.round_id === b?.round_id && a?.number === b?.number &&
+  a?.user_id === b?.user_id && a?.nickname === b?.nickname && a?.request_id === b?.request_id &&
+  a?.created_at === b?.created_at;
 async function result(query) {
   const { data, error } = await query;
   if (error) throw error;
@@ -55,12 +61,15 @@ export class GameStore {
     if (!this.channel) {
       this.channel = this.client.channel('sand-jar-db')
         .on('postgres_changes', { event: '*', schema: 'public', table: 'rounds' }, (payload) => {
-          this.applyRealtimeRound(payload.new);
+          timingMark('realtime.received');
+          if (this.applyRealtimeRound(payload.new)) timingMark('realtime.ui-applied');
           this.scheduleRefresh();
         })
         .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'grains' }, (payload) => {
-          this.applyRealtimeGrain(payload.new);
-          this.scheduleRefresh();
+          timingMark('realtime.received');
+          const applied = this.applyRealtimeGrain(payload.new);
+          if (applied.applied) timingMark('realtime.ui-applied');
+          this.scheduleRefresh(applied.gap ? 0 : 80);
         })
         .subscribe((status) => {
           this.realtime = status === 'SUBSCRIBED';
@@ -73,11 +82,11 @@ export class GameStore {
     return this.snapshot;
   }
 
-  scheduleRefresh() {
+  scheduleRefresh(delay = 80) {
     clearTimeout(this.refreshTimer);
     this.refreshTimer = setTimeout(() => {
       this.refresh().catch(() => this.onConnection('offline'));
-    }, 80);
+    }, delay);
   }
 
   publish(snapshot) {
@@ -85,21 +94,66 @@ export class GameStore {
     this.onSnapshot(snapshot);
   }
 
-  applyRpcCore(data) {
-    if (!this.snapshot || this.snapshot.round.id !== data.round_id) return false;
+  applyConfirmedGrain({
+    roundId, grainNumber, confirmedPot = null, roundClosed = false,
+    winnerGrain = null, grain = null, applyCore = true,
+  }) {
+    if (!this.snapshot || this.snapshot.round.id !== roundId || !Number.isInteger(grainNumber)) {
+      return { applied: false, gap: false };
+    }
+
     const current = this.snapshot.round;
-    const nextCount = Math.max(current.grain_count, data.grain_number);
-    const round = {
-      ...current,
-      grain_count: nextCount,
-      status: data.round_closed ? 'tipped' : current.status,
-      winner_grain: data.winner_grain ?? current.winner_grain,
-    };
-    if (nextCount === data.grain_number && Number.isInteger(data.pot_cents)) round.pot_cents = data.pot_cents;
-    else if (nextCount !== current.grain_count) round.pot_cents = nextCount * current.price_cents;
-    if (sameRound(current, round) && potCents(current) === potCents(round)) return false;
-    this.publish({ ...this.snapshot, round });
-    return true;
+    const gap = applyCore && grainNumber > current.grain_count + 1;
+    let round = current;
+    if (applyCore) {
+      const nextCount = Math.max(current.grain_count, grainNumber);
+      round = {
+        ...current,
+        grain_count: nextCount,
+        status: roundClosed ? 'tipped' : current.status,
+        winner_grain: winnerGrain ?? current.winner_grain,
+      };
+      if (nextCount === grainNumber && Number.isInteger(confirmedPot)) round.pot_cents = confirmedPot;
+      else if (nextCount !== current.grain_count) round.pot_cents = nextCount * round.price_cents;
+    }
+
+    let grains = this.snapshot.grains;
+    let metadataChanged = false;
+    if (grain) {
+      const key = grainKey(grain.round_id, grain.number);
+      const index = grains.findIndex((item) => grainKey(item.round_id, item.number) === key);
+      if (index < 0) {
+        grains = [...grains, grain];
+        metadataChanged = true;
+      } else if (!sameGrain(grains[index], grain)) {
+        grains = grains.slice();
+        grains[index] = grain;
+        metadataChanged = true;
+      }
+      if (metadataChanged) {
+        grains.sort((a, b) => b.number - a.number);
+        if (grains.length > ROUND_CAPACITY) grains.length = ROUND_CAPACITY;
+      }
+    }
+
+    const roundChanged = !sameRound(current, round) ||
+      current.price_cents !== round.price_cents || current.ended_at !== round.ended_at ||
+      potCents(current) !== potCents(round);
+    if (!roundChanged && !metadataChanged) return { applied: false, gap };
+
+    this.revision++;
+    this.publish({ ...this.snapshot, round, grains });
+    return { applied: true, gap };
+  }
+
+  applyRpcCore(data) {
+    return this.applyConfirmedGrain({
+      roundId: data.round_id,
+      grainNumber: data.grain_number,
+      confirmedPot: data.pot_cents,
+      roundClosed: data.round_closed === true,
+      winnerGrain: data.winner_grain,
+    });
   }
 
   applyRealtimeRound(row) {
@@ -108,12 +162,15 @@ export class GameStore {
       this.deferredRealtimeRound = row;
       return false;
     }
-    this.revision++;
-    const round = { ...this.snapshot.round, ...row };
+    const current = this.snapshot.round;
+    const round = { ...current, ...row };
     if (Number.isInteger(row.grain_count)) round.pot_cents = row.grain_count * round.price_cents;
-    const changed = !sameRound(this.snapshot.round, round) ||
-      this.snapshot.round.ended_at !== round.ended_at || potCents(this.snapshot.round) !== potCents(round);
-    if (changed) this.publish({ ...this.snapshot, round });
+    const changed = !sameRound(current, round) ||
+      current.price_cents !== round.price_cents || current.ended_at !== round.ended_at ||
+      potCents(current) !== potCents(round);
+    if (!changed) return false;
+    this.revision++;
+    this.publish({ ...this.snapshot, round });
     return true;
   }
 
@@ -121,24 +178,16 @@ export class GameStore {
     const fullRow = grain?.id != null && grain?.round_id != null && Number.isInteger(grain.number) &&
       typeof grain.user_id === 'string' && typeof grain.nickname === 'string' &&
       typeof grain.request_id === 'string' && typeof grain.created_at === 'string';
-    if (!fullRow || !this.snapshot || this.snapshot.round.id !== grain.round_id) return false;
-
-    this.revision++;
-    const grains = this.snapshot.grains.slice();
-    const index = grains.findIndex((item) => item.round_id === grain.round_id && item.number === grain.number);
-    if (index >= 0) grains[index] = grain;
-    else grains.push(grain);
-    grains.sort((a, b) => b.number - a.number);
-    if (grains.length > ROUND_CAPACITY) grains.length = ROUND_CAPACITY;
+    if (!fullRow) return { applied: false, gap: false };
 
     const pendingOwn = this.inFlight && grain.user_id === this.userId &&
       grain.request_id === this.pending?.requestId;
-    const current = this.snapshot.round;
-    const round = !pendingOwn && grain.number > current.grain_count
-      ? { ...current, grain_count: grain.number, pot_cents: grain.number * current.price_cents }
-      : current;
-    this.publish({ ...this.snapshot, round, grains });
-    return true;
+    return this.applyConfirmedGrain({
+      roundId: grain.round_id,
+      grainNumber: grain.number,
+      grain,
+      applyCore: !pendingOwn,
+    });
   }
 
   async readSnapshot() {
@@ -151,13 +200,14 @@ export class GameStore {
       const round = id === active.id ? active : await result(this.client.from('rounds')
         .select(roundFields).eq('id', id).maybeSingle());
       if (!round) { this.watchId = null; this.revision++; continue; }
-      const [grains, previous] = await Promise.all([
+
+      const [grains, previous, verified] = await Promise.all([
         result(this.client.from('grains').select(grainFields).eq('round_id', id)
           .order('number', { ascending: false }).limit(ROUND_CAPACITY)),
         result(this.client.from('rounds').select(roundFields).eq('status', 'tipped')
           .order('id', { ascending: false }).limit(1).maybeSingle()),
+        result(this.client.from('rounds').select(roundFields).eq('id', id).single()),
       ]);
-      const verified = await result(this.client.from('rounds').select(roundFields).eq('id', id).single());
       // SELECTs are separate HTTP requests: don't publish a torn snapshot at grain 500.
       if (revision !== this.revision || !sameRound(round, verified) || grains.length !== round.grain_count) continue;
       return { active, round, grains, previous, userId: this.userId };
@@ -170,20 +220,28 @@ export class GameStore {
     if (this.inFlight) return Promise.resolve(this.snapshot);
     if (!this.refreshPromise) {
       this.refreshPromise = (async () => {
-        while (this.dirty && !this.inFlight) {
+        let passes = 0;
+        do {
           this.dirty = false;
-          const revision = this.revision;
-          const snapshot = await this.readSnapshot();
-          if (revision !== this.revision) { this.dirty = true; continue; }
+          timingMark('reconcile.start');
+          let snapshot;
+          try {
+            snapshot = await this.readSnapshot();
+          } finally {
+            timingMark('reconcile.end');
+          }
           // A throw may start while the read is in progress. Defer its snapshot.
           if (this.inFlight) { this.dirty = true; break; }
           this.watchId = snapshot.round.id;
-          this.snapshot = snapshot;
-          this.onSnapshot(snapshot);
+          this.publish(snapshot);
           this.onConnection(this.realtime ? 'live' : 'polling');
-        }
+          passes++;
+        } while (this.dirty && passes < 2 && !this.inFlight);
         return this.snapshot;
-      })().finally(() => { this.refreshPromise = null; });
+      })().finally(() => {
+        this.refreshPromise = null;
+        if (this.dirty && !this.inFlight) this.scheduleRefresh();
+      });
     }
     return this.refreshPromise;
   }
@@ -213,6 +271,7 @@ export class GameStore {
           'Бросок не подтверждён. Нажмите ещё раз, чтобы безопасно повторить запрос.');
       }
       if (!data?.round_id || !Number.isInteger(data.grain_number)) throw new Error('Неожиданный ответ throw_grain.');
+      timingMark('throw.rpc-confirmed');
       const requestId = this.pending.requestId;
       this.clearPending();
       // Preserve the round the RPC actually used, including a replay after reload.
@@ -220,12 +279,14 @@ export class GameStore {
       this.revision++;
       // RPC confirms only core state. Never fabricate a grains row for missing metadata.
       this.applyRpcCore(data);
+      timingMark('throw.ui-applied');
       return { ...data, request_id: requestId };
     } finally {
       this.inFlight = false;
       const deferredRound = this.deferredRealtimeRound;
       this.deferredRealtimeRound = null;
-      if (deferredRound) this.applyRealtimeRound(deferredRound);
+      if (deferredRound && this.applyRealtimeRound(deferredRound)) timingMark('realtime.ui-applied');
+      if (this.dirty) this.scheduleRefresh(0);
     }
   }
 
