@@ -18,11 +18,6 @@
     "vars": {
       "SUPABASE_URL": "https://owxsetpqaonywaiwsnrb.supabase.co",
       "SUPABASE_PUBLISHABLE_KEY": "sb_publishable_pByrXo7IF8Y1-UvgV7QJFw_Y0xWymNt"
-    },
-    "secrets": {
-      "required": [
-        "SAND_WORKER_SECRET"
-      ]
     }
   },
   "secrets": {
