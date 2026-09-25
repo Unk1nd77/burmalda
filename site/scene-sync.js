@@ -1,5 +1,7 @@
 import { ROUND_CAPACITY } from './game-store.js';
 
+const grainKey = (grain) => `${grain.round_id}:${grain.number}`;
+
 // Visual adapter only: never writes or derives game results from physics counts.
 export class SceneSync {
   constructor(scene, onReset = () => {}) {
@@ -28,13 +30,13 @@ export class SceneSync {
     this.round = round;
     if (!this.sameRound) {
       clearTimeout(this.settleTimer);
-      this.seen = new Set(grains.map((grain) => grain.request_id));
+      this.seen = new Set(grains.map(grainKey));
       this.reset(round);
       return;
     }
-    const fresh = grains.filter((grain) => !this.seen.has(grain.request_id) && grain.request_id !== pendingRequest);
+    const fresh = grains.filter((grain) => !this.seen.has(grainKey(grain)) && grain.request_id !== pendingRequest);
     for (const grain of fresh.slice().reverse()) {
-      this.seen.add(grain.request_id);
+      this.seen.add(grainKey(grain));
       if (fresh.length <= 20 && !this.scene.falling) this.scene.add(grain.user_id === userId);
     }
     if (round.status === 'tipped') {
@@ -49,14 +51,16 @@ export class SceneSync {
   }
 
   confirm(response) {
+    const key = grainKey({ round_id: response.round_id, number: response.grain_number });
+    if (this.seen.has(key)) return;
+    this.seen.add(key);
     if (this.round?.id !== response.round_id) { this.deferred = response; return; }
-    if (this.seen.has(response.request_id)) return;
-    this.seen.add(response.request_id);
     if (!response.replayed && !this.scene.falling) this.scene.add(true);
   }
 
   ready() {
     if (this.deferred && this.deferred.round_id === this.round?.id) {
+      this.seen.add(grainKey({ round_id: this.deferred.round_id, number: this.deferred.grain_number }));
       if (!this.deferred.replayed) this.scene.add(true);
       this.deferred = null;
     }
