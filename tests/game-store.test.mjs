@@ -215,6 +215,27 @@ test('RPC core is immediate while Realtime enriches metadata before slow reconci
   }
 });
 
+test('stale deferred round event cannot regress a newer RPC confirmation', async () => {
+  const client = fakeClient(), store = new GameStore(client, { storage: memory() });
+  await store.start();
+  try {
+    const roundHandler = client.handlers.find(({ filter }) => filter.table === 'rounds');
+    client.rpc = async () => {
+      roundHandler.fn({ new: { ...round(499, 1), status: 'open', winner_grain: null, ended_at: null } });
+      await sleep(20);
+      return { data: {
+        round_id: 1, grain_number: 500, pot_cents: 12500,
+        round_closed: true, winner_grain: 123, replayed: false,
+      }, status: 200 };
+    };
+    await store.throwGrain();
+    assert.equal(store.snapshot.round.grain_count, 500);
+    assert.equal(store.snapshot.round.status, 'tipped');
+    assert.equal(store.snapshot.round.winner_grain, 123);
+    assert.equal(potCents(store.snapshot.round), 12500);
+  } finally { store.dispose(); }
+});
+
 test('Realtime burst applies immediately and coalesces to one reconciliation', async () => {
   const client = fakeClient(), store = new GameStore(client, { storage: memory() });
   await store.start();
