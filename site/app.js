@@ -136,11 +136,12 @@ async function throwMine() {
     coolingDown = true;
     clearTimeout(cooldownTimer);
     cooldownTimer = setTimeout(() => { coolingDown = false; updateButton(); }, 2000);
-    await refresh();
+    // Reconciliation is a safety net, not part of the confirmed throw latency.
+    void refresh();
     return result;
   } catch (error) {
     showToast(error.message || 'Не удалось отправить бросок.');
-    await refresh();
+    void refresh();
   } finally { busy = false; updateButton(); }
 }
 
