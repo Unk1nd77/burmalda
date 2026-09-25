@@ -228,6 +228,10 @@ test('real SDK: two visitors, Realtime, reload, failed RPC, idempotent retry and
   await page.goto('/'); await other.goto('/');
   await expect(page.locator('#throwButton')).toBeEnabled();
   await expect(other.locator('#connectionStatus')).toContainText('Realtime');
+  const grainRealtime = db.realtimeConfigs.find((config) => config.table === 'grains');
+  expect(grainRealtime?.select).toEqual(['id', 'round_id', 'number', 'nickname', 'created_at']);
+  expect(JSON.stringify(grainRealtime)).not.toContain('user_id');
+  expect(JSON.stringify(grainRealtime)).not.toContain('request_id');
   await page.locator('#throwButton').click();
   await expect(page.locator('#grainCount')).toHaveText('1');
   await expect(other.locator('#grainCount')).toHaveText('1', { timeout: 4000 });
@@ -251,6 +255,8 @@ test('real SDK: two visitors, Realtime, reload, failed RPC, idempotent retry and
   const foreign = db.add(); db.broadcast(foreign);
   await expect(page.locator('#activityList')).toContainText('<img src=x onerror=alert(1)>');
   expect(await page.locator('#activityList img').count()).toBe(0);
+  expect(db.directThrowRpcCalls).toBe(0);
+  expect(db.directGrainReads).toBe(0);
   expect(errors).toEqual([]);
   await a.close(); await b.close();
 });
