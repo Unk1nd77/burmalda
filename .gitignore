@@ -26,3 +26,7 @@ sand-jar-mvp/
 .wrangler/
 test-results/
 playwright-report/
+
+# Local Worker secrets
+.dev.vars*
+.env*
