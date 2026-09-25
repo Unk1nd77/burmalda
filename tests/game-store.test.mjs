@@ -84,7 +84,7 @@ test('lost RPC response retains UUID across reload; replay does not create new r
       id: 1, round_id: 1, number: 1, user_id: 'user', nickname: 'Игрок-сервер',
       request_id: id, created_at: '2026-09-25T10:00:00.000Z',
     };
-    const grainHandler = client.handlers.find(({ filter }) => filter.table === 'grains');
+    const grainHandler = client.handlers.filter(({ filter }) => filter.table === 'grains').at(-1);
     grainHandler.fn({ new: structuredClone(real) });
     grainHandler.fn({ new: structuredClone(real) });
     assert.equal(second.snapshot.grains.length, 1);
