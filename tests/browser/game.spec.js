@@ -12,6 +12,7 @@ function backend() {
     rounds: [openRound()], grains: [], signIns: 0, rpcCalls: [], sockets: [],
     directThrowRpcCalls: 0, directGrainReads: 0, realtimeConfigs: [],
     failNext: false, loseNext: false, lastRpcResponseAt: null, selectDelayOnce: 0, selectsInFlight: 0,
+    cooldownMs: 2000, failCooldownMs: 2000,
     delays: { rpc: 0, realtime: 0, reconciliation: 0 },
   };
 
@@ -95,7 +96,16 @@ function backend() {
       state.rpcCalls.push(requestId);
       if (state.failNext) {
         state.failNext = false;
-        return respond({ code: 'P0001', message: 'Wait before throwing again' }, 400);
+        const remainingMs = state.failCooldownMs;
+        return respond({
+          code: 'P0001',
+          message: 'Wait before throwing again',
+          details: JSON.stringify({
+            cooldown_ms: remainingMs,
+            remaining_ms: remainingMs,
+            next_allowed_at: new Date(Date.now() + remainingMs).toISOString(),
+          }),
+        }, 400);
       }
 
       const userId = authUser(request);
@@ -116,6 +126,9 @@ function backend() {
         round_closed: grain.number === 500,
         winner_grain: state.rounds.find((r) => r.id === grain.round_id).winner_grain,
         replayed: !!existing,
+        cooldown_ms: state.cooldownMs,
+        cooldown_remaining_ms: state.cooldownMs,
+        next_allowed_at: new Date(Date.now() + state.cooldownMs).toISOString(),
       });
     });
 
@@ -259,6 +272,22 @@ test('real SDK: two visitors, Realtime, reload, failed RPC, idempotent retry and
   expect(db.directGrainReads).toBe(0);
   expect(errors).toEqual([]);
   await a.close(); await b.close();
+});
+
+test('server cooldown metadata drives the displayed countdown instead of a fixed 2 seconds', async ({ page, context }) => {
+  const db = backend();
+  db.failCooldownMs = 8000;
+  await db.mount(context);
+  await page.goto('/');
+  await expect(page.locator('#throwButton')).toBeEnabled();
+
+  db.failNext = true;
+  await page.locator('#throwButton').click();
+
+  await expect(page.locator('#toast')).toContainText('8 секунд');
+  await expect(page.locator('#throwButton')).toBeDisabled();
+  await expect(page.locator('#throwButton').locator('strong')).toContainText(/ПОДОЖДИТЕ [78] С/);
+  expect(db.rpcCalls.length).toBe(1);
 });
 
 test('RPC 400ms updates core immediately; Realtime 700ms enriches metadata without reconciliation', async ({ page, context }) => {
