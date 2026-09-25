@@ -460,6 +460,53 @@ test('final RPC core animates grain before the tipped state is applied visually'
   assert.equal(scene.tips, 1);
 });
 
+test('repeated tipped snapshots without final row preserve pending tip until confirm', () => {
+  const scene = {
+    falling: false, adds: 0, tips: 0,
+    reset() {},
+    add() { if (!this.falling) this.adds++; },
+    tip() {
+      if (this.falling) return;
+      this.falling = true;
+      this.tips++;
+    },
+  };
+  const bridge = new SceneSync(scene);
+  bridge.update({ round: round(499), grains: [], userId: 'user' });
+
+  const tippedWithoutFinalRow = {
+    round: { ...round(500), status: 'tipped', winner_grain: 123 },
+    grains: [],
+    userId: 'user',
+  };
+  bridge.update(tippedWithoutFinalRow);
+  assert.equal(bridge.tipPending, true);
+  assert.equal(scene.tips, 0);
+
+  // A second tipped snapshot with the same count used to clear tipPending and tip too early.
+  bridge.update(tippedWithoutFinalRow);
+  assert.equal(bridge.tipPending, true);
+  assert.equal(scene.tips, 0);
+  assert.equal(scene.adds, 0);
+
+  const response = { round_id: 1, grain_number: 500, replayed: false };
+  bridge.confirm(response);
+  assert.equal(scene.adds, 1);
+  assert.equal(scene.tips, 1);
+  assert.equal(bridge.tipPending, false);
+
+  // Later metadata enrichment contains the real row; SandScene.tip() stays idempotent.
+  bridge.update({
+    ...tippedWithoutFinalRow,
+    grains: [{
+      id: 500, round_id: 1, number: 500, user_id: 'user', nickname: 'Игрок',
+      request_id: 'final-request', created_at: '2026-09-25T10:05:00.000Z',
+    }],
+  });
+  assert.equal(scene.adds, 1);
+  assert.equal(scene.tips, 1);
+});
+
 test('failed pending own request cannot animate from a realtime snapshot', () => {
   const scene = { adds: 0, reset() {}, add() { this.adds++; } };
   const bridge = new SceneSync(scene);
