@@ -287,6 +287,33 @@ SELECT * FROM public.grains LIMIT 1;
 - sensitive columns недоступны;
 - regression suite зелёный.
 
+## Realtime fast path и recovery
+
+Нормальное последовательное Realtime-событие не запускает полный REST reconciliation.
+Клиент применяет `grains INSERT` / `rounds UPDATE` напрямую к snapshot и UI.
+
+Полный `refresh()` используется только как recovery:
+
+- обнаружен gap в номерах grains;
+- `rounds.grain_count` ушёл вперёд, а соответствующий grain metadata не пришёл за ~600 мс;
+- Realtime переподключился;
+- visibility/online recovery;
+- 5-секундный polling safety net.
+
+Это предотвращает прежний request storm, где каждый Realtime event запускал несколько
+`rounds` SELECT + `list_public_grains` + verification SELECT.
+
+## Общий cooldown между вкладками
+
+Серверный rate-limit применяется к `auth.uid()`, а anonymous Supabase session общая
+между вкладками одного origin. Поэтому cooldown также общий:
+
+- timestamp хранится в `localStorage` под user-scoped key;
+- `storage` event сразу обновляет кнопку в других вкладках;
+- `navigator.locks` сериализует гонку двух одновременных кликов;
+- retry уже существующего pending `request_id` не блокируется cooldown, потому что replay идемпотентен;
+- серверный `P0001` показывается как «Между бросками нужно подождать 2 секунды», а не как generic failure.
+
 ## Realtime
 
 В Supabase publication должны быть включены:
