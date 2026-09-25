@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "npm run dev:site",
+    "build": "npm run check:site",
     "dev:site": "wrangler dev --local --port 8787",
     "lint": "eslint .",
     "check:site": "node scripts/check-site.mjs",
