@@ -43,7 +43,10 @@ export class SceneSync {
     if (round.status === 'tipped') {
       clearTimeout(this.settleTimer);
       const latestRowPresent = grains.some((grain) => grain.round_id === round.id && grain.number === round.grain_count);
-      if (previousCount !== round.grain_count && !latestRowPresent) this.tipPending = true;
+      // An own Realtime row can be buffered until its RPC confirms while a rounds UPDATE
+      // already exposes the tipped core state. Keep waiting across repeated tipped snapshots:
+      // tipping early would set scene.falling and prevent confirm() from animating grain #500.
+      if (!latestRowPresent) this.tipPending = true;
       else if (fresh.length > 20) this.reset(round);
       else {
         this.tipPending = false;
