@@ -5,6 +5,7 @@ import worker from '../worker/index.js';
 const env = {
   SUPABASE_URL: 'https://example.supabase.co',
   SUPABASE_PUBLISHABLE_KEY: 'sb_publishable_test',
+  SAND_WORKER_SECRET: 'test-worker-secret-that-is-longer-than-32-characters',
   ASSETS: { fetch: async () => new Response('asset') },
 };
 const requestId = '11111111-1111-4111-8111-111111111111';
@@ -33,7 +34,17 @@ test('throw proxy rejects unauthenticated and malformed requests before upstream
   }
 });
 
-test('throw proxy forwards only user auth, publishable key and request id', async () => {
+test('throw proxy fails closed when gateway secret is missing', async () => {
+  const response = await worker.fetch(new Request('https://app.test/api/throw-grain', {
+    method: 'POST',
+    headers: { authorization: 'Bearer user-jwt', 'content-type': 'application/json' },
+    body: JSON.stringify({ request_id: requestId }),
+  }), { ...env, SAND_WORKER_SECRET: undefined });
+  assert.equal(response.status, 503);
+  assert.equal((await response.json()).code, 'GATEWAY_NOT_CONFIGURED');
+});
+
+test('throw proxy forwards only user auth, gateway secret, publishable key and request id', async () => {
   const originalFetch = globalThis.fetch;
   let captured;
   globalThis.fetch = async (url, options) => {
@@ -54,6 +65,7 @@ test('throw proxy forwards only user auth, publishable key and request id', asyn
     assert.equal(captured.url, 'https://example.supabase.co/rest/v1/rpc/throw_grain');
     assert.equal(captured.options.headers.authorization, 'Bearer user-jwt');
     assert.equal(captured.options.headers.apikey, 'sb_publishable_test');
+    assert.equal(captured.options.headers['x-sand-worker-key'], env.SAND_WORKER_SECRET);
     assert.deepEqual(JSON.parse(captured.options.body), { p_request_id: requestId });
     assert.equal(response.headers.get('cache-control'), 'no-store');
   } finally {
