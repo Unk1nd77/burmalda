@@ -23,8 +23,8 @@ export class SceneSync {
     }
   }
 
-  update(snapshot, pendingRequest) {
-    const { round, grains, userId } = snapshot;
+  update(snapshot, pendingOwn = false) {
+    const { round, grains } = snapshot;
     this.sameRound = this.round?.id === round.id;
     const previousCount = this.round?.grain_count;
     this.round = round;
@@ -35,10 +35,10 @@ export class SceneSync {
       this.reset(round);
       return;
     }
-    const fresh = grains.filter((grain) => !this.seen.has(grainKey(grain)) && grain.request_id !== pendingRequest);
+    const fresh = grains.filter((grain) => !this.seen.has(grainKey(grain)) && !(pendingOwn && grain.is_mine === true));
     for (const grain of fresh.slice().reverse()) {
       this.seen.add(grainKey(grain));
-      if (fresh.length <= 20 && !this.scene.falling) this.scene.add(grain.user_id === userId);
+      if (fresh.length <= 20 && !this.scene.falling) this.scene.add(grain.is_mine === true);
     }
     if (round.status === 'tipped') {
       clearTimeout(this.settleTimer);
