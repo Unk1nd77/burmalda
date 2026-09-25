@@ -78,6 +78,17 @@ test('lost RPC response retains UUID across reload; replay does not create new r
     assert.equal(reply.request_id, id);
     assert.equal(client.requests[1].p_request_id, id);
     assert.equal(second.pending, null);
+    assert.equal(second.snapshot.grains.length, 0); // Replay core must not invent an activity row.
+
+    const real = {
+      id: 1, round_id: 1, number: 1, user_id: 'user', nickname: 'Игрок-сервер',
+      request_id: id, created_at: '2026-09-25T10:00:00.000Z',
+    };
+    const grainHandler = client.handlers.find(({ filter }) => filter.table === 'grains');
+    grainHandler.fn({ new: structuredClone(real) });
+    grainHandler.fn({ new: structuredClone(real) });
+    assert.equal(second.snapshot.grains.length, 1);
+    assert.deepEqual(second.snapshot.grains[0], real);
   } finally { second.dispose(); }
 });
 
@@ -95,6 +106,31 @@ test('double click guarded; no snapshot update while RPC is unconfirmed', async 
     assert.equal(store.snapshot.round.grain_count, 0);
     resolve({ data: { round_id: 1, grain_number: 1 } });
     await request;
+  } finally { store.dispose(); }
+});
+
+test('foreign Realtime INSERT is both core confirmation and metadata source', async () => {
+  const client = fakeClient();
+  const scene = { adds: 0, reset() {}, add() { this.adds++; }, tip() {} };
+  const bridge = new SceneSync(scene);
+  let store;
+  store = new GameStore(client, {
+    storage: memory(),
+    onSnapshot: (next) => bridge.update(next, store?.pending?.requestId),
+  });
+  await store.start();
+  try {
+    const foreign = {
+      id: 9, round_id: 1, number: 1, user_id: 'other', nickname: 'Другой игрок',
+      request_id: '22222222-2222-4222-8222-222222222222',
+      created_at: '2026-09-25T10:00:00.000Z',
+    };
+    client.handlers.find(({ filter }) => filter.table === 'grains').fn({ new: foreign });
+    assert.equal(store.snapshot.round.grain_count, 1);
+    assert.equal(potCents(store.snapshot.round), 25);
+    assert.equal(store.snapshot.grains.length, 1);
+    assert.equal(store.snapshot.grains[0].id, 9);
+    assert.equal(scene.adds, 1);
   } finally { store.dispose(); }
 });
 
