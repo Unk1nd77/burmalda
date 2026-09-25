@@ -134,7 +134,47 @@ test('double click guarded; no snapshot update while RPC is unconfirmed', async 
   } finally { store.dispose(); }
 });
 
-test('foreign Realtime INSERT is both core confirmation and metadata source', async () => {
+test('shared cooldown blocks a second tab with the same auth user before RPC', async () => {
+  const sharedCooldown = memory();
+  const aClient = fakeClient(), bClient = fakeClient();
+  const a = new GameStore(aClient, { storage: memory(), cooldownStorage: sharedCooldown });
+  const b = new GameStore(bClient, { storage: memory(), cooldownStorage: sharedCooldown });
+  await a.start();
+  await b.start();
+  try {
+    aClient.reply = { data: {
+      round_id: 1, grain_number: 1, pot_cents: 25,
+      round_closed: false, winner_grain: null, replayed: false,
+    }, error: null, status: 200 };
+    await a.throwGrain();
+
+    bClient.reply = { data: {
+      round_id: 1, grain_number: 2, pot_cents: 50,
+      round_closed: false, winner_grain: null, replayed: false,
+    }, error: null, status: 200 };
+    await assert.rejects(b.throwGrain(), /2 секунды/);
+    assert.equal(bClient.requests.length, 0);
+    assert.ok(b.cooldownRemainingMs() > 0);
+  } finally {
+    a.dispose();
+    b.dispose();
+  }
+});
+
+test('P0001 preserves the real cooldown error and starts shared cooldown', async () => {
+  const client = fakeClient();
+  const sharedCooldown = memory();
+  const store = new GameStore(client, { storage: memory(), cooldownStorage: sharedCooldown });
+  await store.start();
+  try {
+    client.reply = { data: null, error: { code: 'P0001', message: 'Wait before throwing again' }, status: 400 };
+    await assert.rejects(store.throwGrain(), /2 секунды/);
+    assert.ok(store.cooldownRemainingMs() > 0);
+    assert.equal(store.pending, null);
+  } finally { store.dispose(); }
+});
+
+test('foreign sequential Realtime INSERT applies without REST reconciliation', async () => {
   const client = fakeClient();
   const scene = { adds: 0, reset() {}, add() { this.adds++; }, tip() {} };
   const bridge = new SceneSync(scene);
@@ -144,6 +184,9 @@ test('foreign Realtime INSERT is both core confirmation and metadata source', as
     onSnapshot: (next) => bridge.update(next, Boolean(store?.pending)),
   });
   await store.start();
+  const originalRead = store.readSnapshot.bind(store);
+  let reads = 0;
+  store.readSnapshot = async () => { reads++; return originalRead(); };
   try {
     const foreign = {
       id: 9, round_id: 1, number: 1, user_id: 'other', nickname: 'Другой игрок',
@@ -161,9 +204,9 @@ test('foreign Realtime INSERT is both core confirmation and metadata source', as
     assert.equal(scene.adds, 1);
 
     await sleep(120);
-    assert.ok(store.refreshPromise); // Slow reconciliation is in-flight after the UI already changed.
+    assert.equal(reads, 0);
+    assert.equal(store.refreshPromise, null);
     assert.equal(store.snapshot.round.grain_count, 1);
-    await store.refreshPromise;
   } finally { store.dispose(); }
 });
 
@@ -315,7 +358,7 @@ test('stale deferred round event cannot regress a newer RPC confirmation', async
   } finally { store.dispose(); }
 });
 
-test('Realtime burst applies immediately and coalesces to one reconciliation', async () => {
+test('Realtime burst applies immediately without reconciliation when there is no gap', async () => {
   const client = fakeClient(), store = new GameStore(client, { storage: memory() });
   await store.start();
   const originalRead = store.readSnapshot.bind(store);
@@ -335,7 +378,8 @@ test('Realtime burst applies immediately and coalesces to one reconciliation', a
     assert.equal(store.snapshot.round.grain_count, 3);
     assert.equal(store.snapshot.grains.length, 3);
     await sleep(180);
-    assert.equal(reads, 1);
+    assert.equal(reads, 0);
+    assert.equal(store.refreshPromise, null);
     assert.equal(store.snapshot.grains.length, 3);
   } finally { store.dispose(); }
 });
