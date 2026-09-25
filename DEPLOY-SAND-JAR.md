@@ -79,7 +79,7 @@ Privacy rollout специально разбит на две миграции.
 Поэтому 002 можно применить до нового frontend/Worker без поломки текущего production
 клиента.
 
-### 004_require_worker_gateway.sql — Worker-only write gate
+### 003_require_worker_gateway.sql — Worker-only write gate
 
 После настройки одинакового секрета на Cloudflare и в Supabase Vault заменяет публичный
 `throw_grain` на fail-closed gateway:
@@ -89,9 +89,9 @@ Privacy rollout специально разбит на две миграции.
 - `sand_private.throw_grain_impl` больше не executable/authenticated напрямую;
 - private schema usage у authenticated отзывается.
 
-Применять 004 только после успешного smoke-test Worker preview.
+Применять 003 только после успешного smoke-test Worker preview.
 
-### 003_restrict_grain_columns.sql — restrictive read phase
+### 004_restrict_grain_columns.sql — restrictive read phase
 
 Убирает table-level SELECT и возвращает authenticated только column-level SELECT на:
 
@@ -99,15 +99,15 @@ Privacy rollout специально разбит на две миграции.
 id, round_id, number, nickname, created_at
 ```
 
-Применять 003 **только после** того, как Worker/privacy-клиент уже развернут и проверен.
+Применять 004 **только после** того, как Worker/privacy-клиент уже развернут и Worker-gate 003 проверен.
 Иначе старый frontend, который ещё читает `user_id/request_id`, перестанет проходить
 reconciliation.
 
-Не объединять 002, 004 и 003 в один production cutover. Каждый этап проверяется отдельно.
+Не объединять 002, 003 и 004 в один production cutover. Каждый этап проверяется отдельно.
 
 ## Baseline: замер до Worker
 
-Перед применением 002/003 сохранить baseline на текущем `main`
+Перед применением 002/003/004 сохранить baseline на текущем `main`
 (`d61a85b9fd4daf799a7887233ed3daed49d8d98a`).
 
 Открыть deployed страницу с:
@@ -207,7 +207,7 @@ Worker route:
 POST /api/throw-grain
 ```
 
-Проверить до 004:
+Проверить до 003:
 
 - throw идёт через `/api/throw-grain`;
 - replay того же request_id остаётся идемпотентным;
@@ -218,9 +218,9 @@ POST /api/throw-grain
 
 На этом этапе старый direct RPC ещё технически работает: это намеренное rollout-окно.
 
-### 5. Применить 004 — сделать Worker обязательным
+### 5. Применить 003 — сделать Worker обязательным
 
-После 004 проверить:
+После 003 проверить:
 
 - вызов через Worker проходит;
 - прямой authenticated вызов `public.throw_grain` без gateway header падает с `42501`;
@@ -229,7 +229,7 @@ POST /api/throw-grain
 Это завершает шаг «Cloudflare Worker перед throw_grain» как реальную security boundary,
 а не только как маршрут официального frontend.
 
-### 6. Применить 003 — закрыть internal grain columns
+### 6. Применить 004 — закрыть internal grain columns
 
 Проверить authenticated session:
 
@@ -249,7 +249,7 @@ SELECT * FROM public.grains LIMIT 1;
 -- must fail 42501
 ```
 
-После 003 повторно проверить Realtime, reconnect, reload и polling fallback.
+После 004 повторно проверить Realtime, reconnect, reload и polling fallback.
 
 ### 7. Regression + повторные реальные замеры
 
@@ -265,8 +265,8 @@ SELECT * FROM public.grains LIMIT 1;
 
 - baseline сохранён;
 - Worker-path проверен;
-- 004 применён и direct RPC закрыт;
-- 003 применён;
+- 003 применён и direct RPC закрыт;
+- 004 применён;
 - sensitive columns недоступны;
 - regression suite зелёный.
 
@@ -335,7 +335,7 @@ npm run deploy:check
 npx wrangler whoami
 ```
 
-Не выполнять production deploy до завершения staged rollout 002 → Worker client → 003.
+Не выполнять production deploy до завершения staged rollout 002 → Worker client → 003 → 004.
 
 Документация:
 - Supabase Postgres Changes / column selection
