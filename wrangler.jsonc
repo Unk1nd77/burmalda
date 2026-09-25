@@ -14,5 +14,10 @@
       "/api/*"
     ]
   },
-  "previews": {}
+  "previews": {},
+  "secrets": {
+    "required": [
+      "SAND_WORKER_SECRET"
+    ]
+  }
 }
