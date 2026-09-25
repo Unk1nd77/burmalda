@@ -29,7 +29,7 @@ export class GameStore {
     onSnapshot = () => {},
     onConnection = () => {},
     throwRequest = null,
-    cooldownStorage = globalThis.localStorage,
+    cooldownStorage = null,
     cooldownMs = 2000,
   } = {}) {
     this.client = client;
@@ -39,6 +39,10 @@ export class GameStore {
     this.throwRequest = throwRequest ?? ((requestId) =>
       this.client.rpc('throw_grain', { p_request_id: requestId }));
     this.cooldownStorage = cooldownStorage;
+    if (!this.cooldownStorage) {
+      try { this.cooldownStorage = globalThis.localStorage; }
+      catch { this.cooldownStorage = null; }
+    }
     this.cooldownMs = cooldownMs;
     this.watchId = null;
     this.revision = 0;
@@ -85,6 +89,7 @@ export class GameStore {
         .on('postgres_changes', { event: '*', schema: 'public', table: 'rounds' }, (payload) => {
           timingMark('realtime.received');
           if (this.applyRealtimeRound(payload.new)) timingMark('realtime.ui-applied');
+          this.armRealtimeGapWatch();
         })
         .on('postgres_changes', {
           event: 'INSERT',
@@ -96,6 +101,7 @@ export class GameStore {
           const applied = this.applyRealtimeGrain(payload.new);
           if (applied.applied) timingMark('realtime.ui-applied');
           if (applied.gap) this.scheduleRefresh(0);
+          this.armRealtimeGapWatch();
         })
         .subscribe((status) => {
           const wasRealtime = this.realtime === true;
@@ -110,6 +116,25 @@ export class GameStore {
     this.pollTimer ??= setInterval(() => this.scheduleRefresh(), 5000);
     await this.refresh();
     return this.snapshot;
+  }
+
+  highestKnownGrainNumber() {
+    return this.snapshot?.grains?.[0]?.number ?? 0;
+  }
+
+  armRealtimeGapWatch(delay = 600) {
+    clearTimeout(this.realtimeGapTimer);
+    this.realtimeGapTimer = null;
+    if (this.disposed || !this.snapshot) return;
+
+    const expected = this.snapshot.round?.grain_count ?? 0;
+    if (expected <= this.highestKnownGrainNumber()) return;
+
+    this.realtimeGapTimer = setTimeout(() => {
+      this.realtimeGapTimer = null;
+      const currentExpected = this.snapshot?.round?.grain_count ?? 0;
+      if (currentExpected > this.highestKnownGrainNumber()) this.scheduleRefresh(0);
+    }, delay);
   }
 
   scheduleRefresh(delay = 80) {
@@ -179,7 +204,8 @@ export class GameStore {
     }
 
     const current = this.snapshot.round;
-    const gap = applyCore && grainNumber > current.grain_count + 1;
+    const highestKnownGrain = this.snapshot.grains[0]?.number ?? 0;
+    const gap = applyCore && grain != null && grainNumber > highestKnownGrain + 1;
     let round = current;
 
     if (applyCore) {
@@ -522,6 +548,9 @@ export class GameStore {
     const applied = this.applyRpcCore(data);
     if (!applied.applied) this.revision++;
     timingMark('throw.ui-applied');
+    // The RPC does not return row metadata. Normally Realtime supplies it;
+    // recover once if that INSERT event is missing instead of waiting 5 seconds.
+    this.armRealtimeGapWatch();
 
     return { ...data };
   }
@@ -535,6 +564,7 @@ export class GameStore {
     this.disposed = true;
     clearInterval(this.pollTimer);
     clearTimeout(this.refreshTimer);
+    clearTimeout(this.realtimeGapTimer);
     this.deferredRealtimeGrains.clear();
     if (this.channel) this.client.removeChannel(this.channel);
   }
