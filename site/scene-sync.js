@@ -30,6 +30,7 @@ export class SceneSync {
     this.round = round;
     if (!this.sameRound) {
       clearTimeout(this.settleTimer);
+      this.tipPending = false;
       this.seen = new Set(grains.map(grainKey));
       this.reset(round);
       return;
@@ -41,8 +42,13 @@ export class SceneSync {
     }
     if (round.status === 'tipped') {
       clearTimeout(this.settleTimer);
-      if (fresh.length > 20) this.reset(round);
-      else this.scene.tip();
+      const latestRowPresent = grains.some((grain) => grain.round_id === round.id && grain.number === round.grain_count);
+      if (previousCount !== round.grain_count && !latestRowPresent) this.tipPending = true;
+      else if (fresh.length > 20) this.reset(round);
+      else {
+        this.tipPending = false;
+        this.scene.tip();
+      }
     } else if (previousCount !== round.grain_count) {
       clearTimeout(this.settleTimer);
       // Let one falling grain land, then reconcile the aggregate visual fill.
@@ -52,10 +58,17 @@ export class SceneSync {
 
   confirm(response) {
     const key = grainKey({ round_id: response.round_id, number: response.grain_number });
-    if (this.seen.has(key)) return;
-    this.seen.add(key);
-    if (this.round?.id !== response.round_id) { this.deferred = response; return; }
-    if (!response.replayed && !this.scene.falling) this.scene.add(true);
+    const seen = this.seen.has(key);
+    if (!seen) this.seen.add(key);
+    if (this.round?.id !== response.round_id) {
+      if (!seen) this.deferred = response;
+      return;
+    }
+    if (!seen && !response.replayed && !this.scene.falling) this.scene.add(true);
+    if (this.tipPending) {
+      this.tipPending = false;
+      this.scene.tip();
+    }
   }
 
   ready() {
@@ -64,6 +77,9 @@ export class SceneSync {
       if (!this.deferred.replayed) this.scene.add(true);
       this.deferred = null;
     }
-    if (this.round?.status === 'tipped') this.scene.tip();
+    if (this.round?.status === 'tipped') {
+      this.tipPending = false;
+      this.scene.tip();
+    }
   }
 }
