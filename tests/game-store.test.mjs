@@ -104,7 +104,10 @@ test('double click guarded; no snapshot update while RPC is unconfirmed', async 
     client.rows.rounds[0].grain_count = 1;
     await store.refresh();
     assert.equal(store.snapshot.round.grain_count, 0);
-    resolve({ data: { round_id: 1, grain_number: 1 } });
+    resolve({ data: {
+      round_id: 1, grain_number: 1, pot_cents: 25,
+      round_closed: false, winner_grain: null, replayed: false,
+    }, status: 200 });
     await request;
   } finally { store.dispose(); }
 });
@@ -125,6 +128,8 @@ test('foreign Realtime INSERT is both core confirmation and metadata source', as
       request_id: '22222222-2222-4222-8222-222222222222',
       created_at: '2026-09-25T10:00:00.000Z',
     };
+    client.rows.rounds[0].grain_count = 1;
+    client.rows.grains = [structuredClone(foreign)];
     client.queryDelayOnce = 300;
     client.handlers.find(({ filter }) => filter.table === 'grains').fn({ new: foreign });
     assert.equal(store.snapshot.round.grain_count, 1);
