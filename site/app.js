@@ -8,7 +8,7 @@ import { timingMark } from './timing.js';
 const $ = (id) => document.getElementById(id);
 const money = (cents) => `$${(cents / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 let store, snapshot, bridge, busy = false, connected = false, sceneReady = false, sceneFailed = false;
-let toastTimer, cooldownTimer, coolingDown = false, watching = false;
+let toastTimer, cooldownTimer, watching = false;
 const sandScene = new SandScene($('jarCanvas'), {
   state: ({ ready, reset }) => {
     if (reset) { sceneReady = ready; bridge?.ready(); updateButton(); }
@@ -28,13 +28,32 @@ function showToast(message) {
   toastTimer = setTimeout(() => $('toast').classList.remove('show'), 4500);
 }
 
+function cooldownRemainingMs() {
+  return store?.cooldownRemainingMs?.() ?? 0;
+}
+
+function syncCooldown() {
+  clearTimeout(cooldownTimer);
+  const remaining = cooldownRemainingMs();
+  if (remaining > 0) {
+    cooldownTimer = setTimeout(() => {
+      cooldownTimer = null;
+      syncCooldown();
+    }, Math.min(1000, remaining + 25));
+  }
+  updateButton();
+}
+
 function updateButton() {
-  const disabled = !store?.userId || !snapshot || !connected || busy || coolingDown || !sceneReady || sceneFailed ||
+  const remaining = cooldownRemainingMs();
+  const cooldownBlocked = remaining > 0 && !store?.pending;
+  const disabled = !store?.userId || !snapshot || !connected || busy || cooldownBlocked || !sceneReady || sceneFailed ||
     (snapshot.round.status !== 'open' && !store.pending);
   $('throwButton').disabled = disabled;
   $('modalThrow').disabled = disabled;
   $('throwButton').querySelector('strong').textContent = busy ? 'ОТПРАВЛЯЕМ…' :
-    store?.pending ? 'ПОВТОРИТЬ ЗАПРОС' : 'БРОСИТЬ ПЕСЧИНКУ';
+    store?.pending ? 'ПОВТОРИТЬ ЗАПРОС' :
+      cooldownBlocked ? `ПОДОЖДИТЕ ${Math.max(1, Math.ceil(remaining / 1000))} С` : 'БРОСИТЬ ПЕСЧИНКУ';
 }
 
 function connection(status) {
@@ -127,8 +146,11 @@ async function refresh() {
   catch (error) { connection('offline'); showToast(error.message || 'Не удалось прочитать состояние игры.'); }
 }
 
-async function throwMine() {
-  if ($('throwButton').disabled) return;
+async function throwMine({ propagate = false } = {}) {
+  if ($('throwButton').disabled) {
+    if (propagate) throw new Error('Бросок сейчас недоступен.');
+    return null;
+  }
   timingMark('throw.click');
   busy = true;
   updateButton();
@@ -139,17 +161,20 @@ async function throwMine() {
     // after core confirmation and the confirmed-grain animation have been applied.
     store.flushDeferredRealtime(result);
     showToast(`Песчинка #${result.grain_number} подтверждена${result.replayed ? ' · повтор без второго броска' : ''}`);
-    coolingDown = true;
-    clearTimeout(cooldownTimer);
-    cooldownTimer = setTimeout(() => { coolingDown = false; updateButton(); }, 2000);
-    // Reconciliation is a safety net, not part of the confirmed throw latency.
-    // Route it through the same scheduler as Realtime so duplicate requests coalesce.
-    store.scheduleRefresh(0);
+    syncCooldown();
     return result;
   } catch (error) {
     showToast(error.message || 'Не удалось отправить бросок.');
-    store?.scheduleRefresh(0);
-  } finally { busy = false; updateButton(); }
+    syncCooldown();
+    // Only ambiguous transport/server failures need an immediate reconciliation:
+    // the write may have committed even though its response was lost.
+    if (error?.ambiguous) store?.scheduleRefresh(0);
+    if (propagate) throw error;
+    return null;
+  } finally {
+    busy = false;
+    updateButton();
+  }
 }
 
 async function nextRound() {
@@ -165,7 +190,7 @@ function switchTab(tab) {
     $(name + 'Content').classList.toggle('active', tab === name);
   }
 }
-$('throwButton').addEventListener('click', throwMine);
+$('throwButton').addEventListener('click', () => { void throwMine(); });
 $('modalThrow').addEventListener('click', () => { $('howModal').close(); void throwMine(); });
 $('activityTab').addEventListener('click', () => switchTab('activity'));
 $('myTab').addEventListener('click', () => switchTab('my'));
@@ -182,6 +207,9 @@ $('notifyButton').addEventListener('click', () => {
 });
 window.addEventListener('online', () => { if (store?.userId) void refresh(); else void initialize(); });
 window.addEventListener('offline', () => connection('offline'));
+window.addEventListener('storage', (event) => {
+  if (event.key && event.key === store?.cooldownKey) syncCooldown();
+});
 document.addEventListener('visibilitychange', () => { if (!document.hidden) void refresh(); });
 
 let initializing;
@@ -200,6 +228,7 @@ function initialize() {
       const saved = sessionStorage.getItem('sand-jar:round');
       if (saved && /^\d+$/.test(saved)) store.watchId = Number(saved);
       await store.start();
+      syncCooldown();
     } catch (error) {
       connection('offline');
       $('statusLabel').textContent = 'ПОДКЛЮЧЕНИЕ НЕ ГОТОВО';
@@ -234,9 +263,7 @@ if (document.modelContext?.registerTool) {
       async execute(input) {
         validate(input);
         if ($('throwButton').disabled) throw new Error('Бросок сейчас недоступен.');
-        const result = await throwMine();
-        if (!result) throw new Error('Бросок не подтверждён.');
-        return result;
+        return throwMine({ propagate: true });
       } },
   ]) {
     try { Promise.resolve(document.modelContext.registerTool({ ...tool, inputSchema })).catch(() => {}); }

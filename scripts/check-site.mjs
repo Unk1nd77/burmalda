@@ -21,12 +21,20 @@ assert.ok(!/onlineCount|tipDemoButton|roundCountdown/.test(html), 'Fabricated de
 
 const privacyProjection = readFileSync('supabase/migrations/002_privacy_hardening.sql', 'utf8');
 const privacyRestriction = readFileSync('supabase/migrations/004_restrict_grain_columns.sql', 'utf8');
-const workerGateway = readFileSync('supabase/migrations/003_require_worker_gateway.sql', 'utf8');
+const workerGatewayAdditive = readFileSync('supabase/migrations/005_gateway_secret_rpc_parameter.sql', 'utf8');
+const workerGatewayEnforce = readFileSync('supabase/migrations/006_enforce_worker_gateway.sql', 'utf8');
+const authoritativeCooldown = readFileSync('supabase/migrations/008_authoritative_throw_cooldown.sql', 'utf8');
 assert.match(privacyProjection, /list_public_grains/i);
 assert.doesNotMatch(privacyProjection, /REVOKE SELECT ON TABLE public\.grains/i);
 assert.match(privacyRestriction, /REVOKE SELECT ON TABLE public\.grains FROM anon, authenticated/i);
 assert.match(privacyRestriction, /GRANT SELECT \(id, round_id, number, nickname, created_at\)/i);
-assert.match(workerGateway, /x-sand-worker-key/i);
-assert.match(workerGateway, /vault\.decrypted_secrets/i);
-assert.match(workerGateway, /REVOKE EXECUTE ON FUNCTION sand_private\.throw_grain_impl/i);
-console.log('Site/Worker syntax, DOM references and staged security migration contract: OK');
+assert.match(workerGatewayAdditive, /p_gateway_secret/i);
+assert.match(workerGatewayAdditive, /vault\.decrypted_secrets/i);
+assert.doesNotMatch(workerGatewayAdditive, /REVOKE EXECUTE ON FUNCTION sand_private\.throw_grain_impl/i);
+assert.match(workerGatewayEnforce, /REVOKE EXECUTE ON FUNCTION sand_private\.throw_grain_impl/i);
+assert.match(workerGatewayEnforce, /Worker gateway required/i);
+assert.match(authoritativeCooldown, /throw_cooldowns/i);
+assert.match(authoritativeCooldown, /cooldown_remaining_ms/i);
+assert.match(authoritativeCooldown, /next_allowed_at/i);
+assert.match(authoritativeCooldown, /remaining_ms/i);
+console.log('Site/Worker syntax, DOM references and staged security/cooldown migration contract: OK');

@@ -12,6 +12,7 @@ function backend() {
     rounds: [openRound()], grains: [], signIns: 0, rpcCalls: [], sockets: [],
     directThrowRpcCalls: 0, directGrainReads: 0, realtimeConfigs: [],
     failNext: false, loseNext: false, lastRpcResponseAt: null, selectDelayOnce: 0, selectsInFlight: 0,
+    cooldownMs: 2000, failCooldownMs: 2000,
     delays: { rpc: 0, realtime: 0, reconciliation: 0 },
   };
 
@@ -95,7 +96,16 @@ function backend() {
       state.rpcCalls.push(requestId);
       if (state.failNext) {
         state.failNext = false;
-        return respond({ code: 'P0001', message: 'Wait before throwing again' }, 400);
+        const remainingMs = state.failCooldownMs;
+        return respond({
+          code: 'P0001',
+          message: 'Wait before throwing again',
+          details: JSON.stringify({
+            cooldown_ms: remainingMs,
+            remaining_ms: remainingMs,
+            next_allowed_at: new Date(Date.now() + remainingMs).toISOString(),
+          }),
+        }, 400);
       }
 
       const userId = authUser(request);
@@ -116,6 +126,9 @@ function backend() {
         round_closed: grain.number === 500,
         winner_grain: state.rounds.find((r) => r.id === grain.round_id).winner_grain,
         replayed: !!existing,
+        cooldown_ms: state.cooldownMs,
+        cooldown_remaining_ms: state.cooldownMs,
+        next_allowed_at: new Date(Date.now() + state.cooldownMs).toISOString(),
       });
     });
 
@@ -261,7 +274,23 @@ test('real SDK: two visitors, Realtime, reload, failed RPC, idempotent retry and
   await a.close(); await b.close();
 });
 
-test('RPC 400ms updates core immediately; Realtime 700ms enriches metadata before 1500ms reconciliation', async ({ page, context }) => {
+test('server cooldown metadata drives the displayed countdown instead of a fixed 2 seconds', async ({ page, context }) => {
+  const db = backend();
+  db.failCooldownMs = 8000;
+  await db.mount(context);
+  await page.goto('/');
+  await expect(page.locator('#throwButton')).toBeEnabled();
+
+  db.failNext = true;
+  await page.locator('#throwButton').click();
+
+  await expect(page.locator('#toast')).toContainText('8 секунд');
+  await expect(page.locator('#throwButton')).toBeDisabled();
+  await expect(page.locator('#throwButton').locator('strong')).toContainText(/ПОДОЖДИТЕ [78] С/);
+  expect(db.rpcCalls.length).toBe(1);
+});
+
+test('RPC 400ms updates core immediately; Realtime 700ms enriches metadata without reconciliation', async ({ page, context }) => {
   await context.addInitScript(() => {
     const original = Worker.prototype.postMessage;
     Worker.prototype.postMessage = function (message, ...rest) {
@@ -281,6 +310,7 @@ test('RPC 400ms updates core immediately; Realtime 700ms enriches metadata befor
   db.delays.reconciliation = 1500;
 
   await page.evaluate(() => {
+    window.__sandJarTiming = [];
     const trace = window.__fastPathTrace = {
       started: Date.now(),
       countAt: null,
@@ -321,8 +351,10 @@ test('RPC 400ms updates core immediately; Realtime 700ms enriches metadata befor
   expect(enrichedTrace.animationAt).toBeLessThan(enrichedTrace.activityAt);
   expect(await page.locator('#activityList time').getAttribute('datetime')).toBe(db.grains[0].created_at);
 
-  // The delayed reconciliation finishes later and must not duplicate core or metadata.
+  // Normal sequential Realtime must not start the expensive REST reconciliation path.
   await page.waitForTimeout(1500);
+  expect(db.selectsInFlight).toBe(0);
+  expect(db.selectDelayOnce).toBe(1500);
   await expect(page.locator('#grainCount')).toHaveText(String(db.rounds[0].grain_count));
   await expect(page.locator('#potValue')).toHaveText('$0.25');
   expect(await page.locator('#activityList li').count()).toBe(1);
@@ -356,15 +388,17 @@ test('RPC 400ms updates core immediately; Realtime 700ms enriches metadata befor
   });
   for (const name of [
     'throw.click', 'throw.rpc-confirmed', 'throw.ui-applied',
-    'realtime.received', 'realtime.ui-applied', 'reconcile.start', 'reconcile.end',
+    'realtime.received', 'realtime.ui-applied',
   ]) expect(timing.names).toContain(name);
+  expect(timing.names).not.toContain('reconcile.start');
+  expect(timing.names).not.toContain('reconcile.end');
   expect(timing.clickToRpc).toBeGreaterThanOrEqual(350);
   expect(timing.clickToRpc).toBeLessThan(900);
   expect(timing.rpcToUi).toBeGreaterThanOrEqual(0);
   expect(timing.rpcToUi).toBeLessThan(100);
   expect(timing.realtimeToUi).toBeGreaterThanOrEqual(0);
   expect(timing.realtimeToUi).toBeLessThan(100);
-  expect(timing.longestReconcileDuration).toBeGreaterThanOrEqual(1400);
+  expect(timing.longestReconcileDuration).toBe(0);
 });
 
 test('own Realtime before RPC does not expose unconfirmed activity', async ({ page, context }) => {
@@ -391,7 +425,7 @@ test('own Realtime before RPC does not expose unconfirmed activity', async ({ pa
   expect(await page.locator('#myList li').count()).toBe(1);
 });
 
-test('second client applies Realtime before delayed reconciliation finishes', async ({ page, context }) => {
+test('second client applies sequential Realtime without starting reconciliation', async ({ page, context }) => {
   const db = backend();
   await db.mount(context);
   await page.goto('/?debugTiming=1');
@@ -404,7 +438,8 @@ test('second client applies Realtime before delayed reconciliation finishes', as
   await expect(page.locator('#grainCount')).toHaveText('1', { timeout: 500 });
   await expect(page.locator('#activityList')).toContainText('<img src=x onerror=alert(1)>', { timeout: 500 });
   await page.waitForTimeout(150);
-  expect(db.selectsInFlight).toBe(1);
+  expect(db.selectsInFlight).toBe(0);
+  expect(db.selectDelayOnce).toBe(1500);
 
   const realtimeTiming = await page.evaluate(() => {
     const trace = window.__sandJarTiming || [];
@@ -421,6 +456,35 @@ test('second client applies Realtime before delayed reconciliation finishes', as
   expect(db.selectsInFlight).toBe(0);
   await expect(page.locator('#grainCount')).toHaveText('1');
   expect(await page.locator('#activityList li').count()).toBe(1);
+});
+
+test('two tabs sharing one auth session coordinate the 2-second cooldown', async ({ context }) => {
+  const db = backend();
+  await db.mount(context);
+  const page = await context.newPage();
+  const other = await context.newPage();
+  try {
+    await page.goto('/');
+    await other.goto('/');
+    await expect(page.locator('#throwButton')).toBeEnabled();
+    await expect(other.locator('#throwButton')).toBeEnabled();
+
+    await page.locator('#throwButton').click();
+    await expect(page.locator('#grainCount')).toHaveText('1');
+
+    // localStorage cooldown is shared across tabs and storage events disable
+    // the other tab before it can hit the server-side P0001 rate limit.
+    await expect(other.locator('#throwButton')).toBeDisabled();
+    expect(db.rpcCalls.length).toBe(1);
+
+    await expect(other.locator('#throwButton')).toBeEnabled({ timeout: 3500 });
+    await other.locator('#throwButton').click();
+    await expect(other.locator('#grainCount')).toHaveText('2');
+    expect(db.rpcCalls.length).toBe(2);
+  } finally {
+    await page.close();
+    await other.close();
+  }
 });
 
 test('two users throwing nearly simultaneously stay deduplicated on both clients', async ({ browser }) => {

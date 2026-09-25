@@ -35,7 +35,7 @@ Supabase service role, а gateway-secret для доказательства, ч
 - Cloudflare: Worker Secret `SAND_WORKER_SECRET`;
 - Supabase: Vault secret с именем `sand_worker_secret`.
 
-Worker добавляет его только в server-to-server header `x-sand-worker-key`.
+Worker передаёт его только server-to-server как скрытый RPC-параметр `p_gateway_secret`. Значение не попадает во frontend.
 
 ## Публичные и приватные данные
 
@@ -81,17 +81,41 @@ Privacy rollout специально разбит на две миграции.
 Поэтому 002 можно применить до нового frontend/Worker без поломки текущего production
 клиента.
 
-### 003_require_worker_gateway.sql — Worker-only write gate
+### 003_require_worker_gateway.sql — historical header gate
 
-После настройки одинакового секрета на Cloudflare и в Supabase Vault заменяет публичный
-`throw_grain` на fail-closed gateway:
+Эта миграция была применена в live 2026-09-25, но реальный Worker→Supabase вызов после cutover получил `403`: custom header `x-sand-worker-key` не оказался надёжной security boundary для этого production path. Gate был оперативно откатан без отката privacy-ограничений `004`.
 
-- прямой authenticated вызов RPC без `x-sand-worker-key` → `42501`;
-- Worker передаёт secret header + реальный пользовательский Bearer JWT;
-- `sand_private.throw_grain_impl` больше не executable/authenticated напрямую;
-- private schema usage у authenticated отзывается.
+Файл сохраняется как неизменяемая история уже применённой миграции. Новые исправляющие этапы — `005` и `006`.
 
-Применять 003 только после успешного smoke-test Worker preview.
+### 005_gateway_secret_rpc_parameter.sql — additive recovery + новый gateway overload
+
+- явно восстанавливает one-arg `throw_grain(uuid)` на время staging;
+- добавляет `throw_grain(uuid, text)` с параметром `p_gateway_secret`;
+- двухаргументная функция сверяет secret с `vault.decrypted_secrets`;
+- старый production продолжает работать, пока новый Worker preview проверяется на общей БД.
+
+### 006_enforce_worker_gateway.sql — Worker-only enforcement
+
+После smoke-test и production deploy нового Worker:
+
+- `sand_private.throw_grain_impl` снова закрывается от `authenticated`;
+- one-arg `throw_grain(uuid)` становится явным deny path → `42501`;
+- Worker вызывает только `throw_grain(uuid, p_gateway_secret)`;
+- пользовательский Bearer JWT всё ещё определяет `auth.uid()`.
+
+### 007_progressive_throw_cooldown.sql — progressive anti-clicker policy
+
+Introduces the 2/4/8/15/30 second server-side cooldown tiers based on successful throws in the rolling one-minute window.
+
+### 008_authoritative_throw_cooldown.sql — authoritative cooldown contract
+
+- stores the accepted throw's `next_allowed_at` in private server state;
+- returns `cooldown_ms`, `cooldown_remaining_ms` and `next_allowed_at` on successful/replayed throws;
+- returns structured `remaining_ms` / `next_allowed_at` in the `P0001` error `DETAIL`;
+- keeps the Worker as a transparent pass-through, so cooldown metadata never needs to be duplicated in edge code;
+- lets all tabs persist the server-provided remaining duration in shared localStorage and display the same countdown.
+
+Apply 008 before deploying the frontend that requires the new cooldown response fields. The old frontend ignores the additive success fields and continues to work during the short rollout window.
 
 ### 004_restrict_grain_columns.sql — restrictive read phase
 
@@ -215,23 +239,28 @@ POST /api/throw-grain
 - replay того же request_id остаётся идемпотентным;
 - два браузера получают Realtime;
 - history / «Мои» работают через `is_mine`;
-- Worker реально отправляет `x-sand-worker-key`;
+- Worker реально отправляет `p_gateway_secret` в server-to-server RPC body;
 - новые замеры RPC → UI и Realtime → UI.
 
 На этом этапе старый direct RPC ещё технически работает: это намеренное rollout-окно.
 
-### 5. Применить 003 — сделать Worker обязательным
+### 5. Применить 005 — добавить новый gateway overload без cutover
 
-После 003 проверить:
+Проверить Preview Worker на общей БД:
+
+- Worker вызывает двухаргументный RPC и получает `200`;
+- неправильный `p_gateway_secret` → `42501`;
+- текущий production one-arg path всё ещё работает.
+
+### 6. Развернуть новый Worker в production, затем применить 006
+
+После production smoke применить `006_enforce_worker_gateway.sql` и проверить:
 
 - вызов через Worker проходит;
-- прямой authenticated вызов `public.throw_grain` без gateway header падает с `42501`;
+- прямой authenticated one-arg `public.throw_grain` падает с `42501`;
 - пользовательская identity/rate limit/replay продолжают работать от `auth.uid()`.
 
-Это завершает шаг «Cloudflare Worker перед throw_grain» как реальную security boundary,
-а не только как маршрут официального frontend.
-
-### 6. Применить 004 — закрыть internal grain columns
+### 7. 004 — закрытие internal grain columns
 
 Проверить authenticated session:
 
@@ -253,7 +282,7 @@ SELECT * FROM public.grains LIMIT 1;
 
 После 004 повторно проверить Realtime, reconnect, reload и polling fallback.
 
-### 7. Regression + повторные реальные замеры
+### 8. Regression + повторные реальные замеры
 
 Сравнить с baseline:
 
@@ -261,16 +290,43 @@ SELECT * FROM public.grains LIMIT 1;
 - Realtime received → UI;
 - общий click → RPC confirmed, чтобы увидеть стоимость Worker hop.
 
-### 8. Только затем merge / production / domain
+### 9. Только затем domain/public launch
 
 Домен и публичный запуск делать после:
 
 - baseline сохранён;
 - Worker-path проверен;
-- 003 применён и direct RPC закрыт;
+- 006 применён и direct one-arg RPC закрыт;
 - 004 применён;
 - sensitive columns недоступны;
 - regression suite зелёный.
+
+## Realtime fast path и recovery
+
+Нормальное последовательное Realtime-событие не запускает полный REST reconciliation.
+Клиент применяет `grains INSERT` / `rounds UPDATE` напрямую к snapshot и UI.
+
+Полный `refresh()` используется только как recovery:
+
+- обнаружен gap в номерах grains;
+- `rounds.grain_count` ушёл вперёд, а соответствующий grain metadata не пришёл за ~600 мс;
+- Realtime переподключился;
+- visibility/online recovery;
+- 5-секундный polling safety net.
+
+Это предотвращает прежний request storm, где каждый Realtime event запускал несколько
+`rounds` SELECT + `list_public_grains` + verification SELECT.
+
+## Общий cooldown между вкладками
+
+Серверный rate-limit применяется к `auth.uid()`, а anonymous Supabase session общая
+между вкладками одного origin. Поэтому cooldown также общий:
+
+- timestamp хранится в `localStorage` под user-scoped key;
+- `storage` event сразу обновляет кнопку в других вкладках;
+- `navigator.locks` сериализует гонку двух одновременных кликов;
+- retry уже существующего pending `request_id` не блокируется cooldown, потому что replay идемпотентен;
+- серверный `P0001` показывается как «Между бросками нужно подождать 2 секунды», а не как generic failure.
 
 ## Realtime
 
@@ -337,7 +393,7 @@ npm run deploy:check
 npx wrangler whoami
 ```
 
-Не выполнять production deploy до завершения staged rollout 002 → Worker client → 003 → 004.
+Не выполнять production deploy до завершения staged rollout 002 → Worker/privacy client → 004 → 005 → new Worker → 006.
 
 Документация:
 - Supabase Postgres Changes / column selection

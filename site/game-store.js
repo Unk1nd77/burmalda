@@ -1,6 +1,6 @@
 import { timingMark } from './timing.js';
 
-// Contract: supabase/migrations/001_initial.sql + 002_privacy_hardening.sql.
+// Contract: 001_initial + 002_privacy_hardening + 008_authoritative_throw_cooldown.
 // This module never writes tables directly.
 export const ROUND_CAPACITY = 500;
 export const potCents = (round) => Number.isInteger(round.pot_cents)
@@ -10,6 +10,29 @@ const roundFields = 'id,status,grain_count,price_cents,winner_grain,started_at,e
 const realtimeGrainSelect = ['id', 'round_id', 'number', 'nickname', 'created_at'];
 const grainKey = (roundId, number) => `${roundId}:${number}`;
 const validGrainNumber = (number) => Number.isInteger(number) && number > 0 && number <= ROUND_CAPACITY;
+const authoritativeCooldownMs = (payload, now = Date.now()) => {
+  const direct = Number(payload?.cooldown_remaining_ms ?? payload?.remaining_ms);
+  if (Number.isFinite(direct) && direct >= 0) return Math.ceil(direct);
+  const nextAllowedAt = Date.parse(payload?.next_allowed_at);
+  if (Number.isFinite(nextAllowedAt)) return Math.max(0, nextAllowedAt - now);
+  return null;
+};
+const cooldownFromError = (error, now = Date.now()) => {
+  let details = error?.details;
+  if (typeof details === 'string') {
+    try { details = JSON.parse(details); }
+    catch { details = null; }
+  }
+  return authoritativeCooldownMs(details, now);
+};
+const cooldownMessage = (remainingMs) => {
+  const seconds = Math.max(1, Math.ceil(remainingMs / 1000));
+  const mod10 = seconds % 10;
+  const mod100 = seconds % 100;
+  const unit = mod10 === 1 && mod100 !== 11 ? 'секунду' :
+    mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14) ? 'секунды' : 'секунд';
+  return `Между бросками нужно подождать ещё ${seconds} ${unit}.`;
+};
 const sameRound = (a, b) => a?.id === b?.id && a?.status === b?.status &&
   a?.grain_count === b?.grain_count && a?.price_cents === b?.price_cents &&
   a?.winner_grain === b?.winner_grain && a?.started_at === b?.started_at &&
@@ -29,6 +52,7 @@ export class GameStore {
     onSnapshot = () => {},
     onConnection = () => {},
     throwRequest = null,
+    cooldownStorage = null,
   } = {}) {
     this.client = client;
     this.storage = storage;
@@ -36,6 +60,11 @@ export class GameStore {
     this.onConnection = onConnection;
     this.throwRequest = throwRequest ?? ((requestId) =>
       this.client.rpc('throw_grain', { p_request_id: requestId }));
+    this.cooldownStorage = cooldownStorage;
+    if (!this.cooldownStorage) {
+      try { this.cooldownStorage = globalThis.localStorage; }
+      catch { this.cooldownStorage = null; }
+    }
     this.watchId = null;
     this.revision = 0;
     this.snapshot = null;
@@ -71,6 +100,7 @@ export class GameStore {
       ? await navigator.locks.request('sand-jar-anonymous-init', restore) : await restore();
     this.userId = session.user.id;
     this.pendingKey = `sand-jar:pending:${this.userId}`;
+    this.cooldownKey = `sand-jar:cooldown:${this.userId}`;
     try { this.pending = JSON.parse(this.storage?.getItem(this.pendingKey) || 'null'); }
     catch { this.pending = null; }
     if (this.pending && !/^[\da-f-]{36}$/i.test(this.pending.requestId)) this.pending = null;
@@ -80,7 +110,7 @@ export class GameStore {
         .on('postgres_changes', { event: '*', schema: 'public', table: 'rounds' }, (payload) => {
           timingMark('realtime.received');
           if (this.applyRealtimeRound(payload.new)) timingMark('realtime.ui-applied');
-          this.scheduleRefresh();
+          this.armRealtimeGapWatch();
         })
         .on('postgres_changes', {
           event: 'INSERT',
@@ -91,18 +121,41 @@ export class GameStore {
           timingMark('realtime.received');
           const applied = this.applyRealtimeGrain(payload.new);
           if (applied.applied) timingMark('realtime.ui-applied');
-          this.scheduleRefresh(applied.gap ? 0 : 80);
+          if (applied.gap) this.scheduleRefresh(0);
+          this.armRealtimeGapWatch();
         })
         .subscribe((status) => {
+          const wasRealtime = this.realtime === true;
           this.realtime = status === 'SUBSCRIBED';
           this.onConnection(this.realtime ? 'live' : 'polling');
-          if (this.realtime) this.scheduleRefresh();
+          // Initial state is loaded by initialize(). Only reconnect needs an
+          // immediate backfill for events that may have been missed offline.
+          if (this.realtime && !wasRealtime && this.snapshot) this.scheduleRefresh(0);
         });
     }
 
     this.pollTimer ??= setInterval(() => this.scheduleRefresh(), 5000);
     await this.refresh();
     return this.snapshot;
+  }
+
+  highestKnownGrainNumber() {
+    return this.snapshot?.grains?.[0]?.number ?? 0;
+  }
+
+  armRealtimeGapWatch(delay = 600) {
+    clearTimeout(this.realtimeGapTimer);
+    this.realtimeGapTimer = null;
+    if (this.disposed || !this.snapshot) return;
+
+    const expected = this.snapshot.round?.grain_count ?? 0;
+    if (expected <= this.highestKnownGrainNumber()) return;
+
+    this.realtimeGapTimer = setTimeout(() => {
+      this.realtimeGapTimer = null;
+      const currentExpected = this.snapshot?.round?.grain_count ?? 0;
+      if (currentExpected > this.highestKnownGrainNumber()) this.scheduleRefresh(0);
+    }, delay);
   }
 
   scheduleRefresh(delay = 80) {
@@ -172,7 +225,8 @@ export class GameStore {
     }
 
     const current = this.snapshot.round;
-    const gap = applyCore && grainNumber > current.grain_count + 1;
+    const highestKnownGrain = this.snapshot.grains[0]?.number ?? 0;
+    const gap = applyCore && grain != null && grainNumber > highestKnownGrain + 1;
     let round = current;
 
     if (applyCore) {
@@ -418,51 +472,37 @@ export class GameStore {
     return this.refresh();
   }
 
+  cooldownRemainingMs(now = Date.now()) {
+    if (!this.cooldownKey || !this.cooldownStorage) return 0;
+    try {
+      const until = Number(this.cooldownStorage.getItem(this.cooldownKey));
+      return Number.isFinite(until) ? Math.max(0, until - now) : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  markCooldown(durationMs, now = Date.now()) {
+    const duration = Number(durationMs);
+    const currentUntil = now + this.cooldownRemainingMs(now);
+    if (!Number.isFinite(duration) || duration <= 0) return currentUntil;
+    const until = Math.max(currentUntil, now + Math.ceil(duration));
+    try { this.cooldownStorage?.setItem(this.cooldownKey, String(until)); }
+    catch { /* Server rate-limit remains the final fallback. */ }
+    return until;
+  }
+
   async throwGrain() {
     if (this.inFlight) throw new Error('Бросок уже отправляется.');
     if (!this.userId) throw new Error('Сессия ещё не готова.');
     this.inFlight = true;
 
     try {
-      if (!this.pending) {
-        this.pending = { requestId: crypto.randomUUID() };
-        try { this.storage.setItem(this.pendingKey, JSON.stringify(this.pending)); }
-        catch {
-          this.pending = null;
-          throw new Error('Разрешите локальное хранилище для безопасного броска.');
-        }
-      }
-
-      const requestId = this.pending.requestId;
-      const { data, error, status } = await this.throwRequest(requestId);
-
-      if (error) {
-        const hardFailure = status >= 400 && status < 500 && status !== 408 && status !== 429;
-        if (hardFailure) {
-          this.clearPending();
-          // A definite failure means none of the buffered rows can be ours.
-          this.flushDeferredRealtime();
-        }
-        throw new Error(error.code === 'P0001' ? 'Между бросками нужно подождать 2 секунды.' :
-          'Бросок не подтверждён. Нажмите ещё раз, чтобы безопасно повторить запрос.');
-      }
-
-      if (!data?.round_id || !validGrainNumber(data.grain_number) ||
-          !Number.isInteger(data.pot_cents) || data.pot_cents < 0 ||
-          (data.round_closed === true && !validGrainNumber(data.winner_grain))) {
-        throw new Error('Неожиданный ответ throw_grain.');
-      }
-
-      timingMark('throw.rpc-confirmed');
-      const ownKey = grainKey(data.round_id, data.grain_number);
-      this.confirmedOwnKeys.add(ownKey);
-      this.clearPending();
-      this.watchId = data.round_id;
-      const applied = this.applyRpcCore(data);
-      if (!applied.applied) this.revision++;
-      timingMark('throw.ui-applied');
-
-      return { ...data };
+      const execute = () => this.throwGrainLocked();
+      const locks = globalThis.navigator?.locks;
+      return locks?.request
+        ? await locks.request(`sand-jar-throw:${this.userId}`, execute)
+        : await execute();
     } finally {
       this.inFlight = false;
       const deferredRound = this.deferredRealtimeRound;
@@ -470,6 +510,80 @@ export class GameStore {
       if (deferredRound && this.applyRealtimeRound(deferredRound)) timingMark('realtime.ui-applied');
       if (this.dirty) this.scheduleRefresh(0);
     }
+  }
+
+  async throwGrainLocked() {
+    const retryingAmbiguousRequest = Boolean(this.pending);
+    const localCooldownMs = this.cooldownRemainingMs();
+    if (!retryingAmbiguousRequest && localCooldownMs > 0) {
+      // A different tab for the same anonymous auth session may have thrown
+      // while this tab waited for the cross-tab Web Lock.
+      this.flushDeferredRealtime();
+      const cooldownError = new Error(cooldownMessage(localCooldownMs));
+      cooldownError.code = 'LOCAL_COOLDOWN';
+      cooldownError.status = 429;
+      cooldownError.ambiguous = false;
+      cooldownError.cooldownMs = localCooldownMs;
+      throw cooldownError;
+    }
+
+    if (!this.pending) {
+      this.pending = { requestId: crypto.randomUUID() };
+      try { this.storage.setItem(this.pendingKey, JSON.stringify(this.pending)); }
+      catch {
+        this.pending = null;
+        throw new Error('Разрешите локальное хранилище для безопасного броска.');
+      }
+    }
+
+    const requestId = this.pending.requestId;
+    const { data, error, status } = await this.throwRequest(requestId);
+
+    if (error) {
+      const hardFailure = status >= 400 && status < 500 && status !== 408 && status !== 429;
+      const serverCooldownMs = error.code === 'P0001' ? cooldownFromError(error) : null;
+      if (serverCooldownMs != null && serverCooldownMs > 0) this.markCooldown(serverCooldownMs);
+      if (hardFailure) {
+        this.clearPending();
+        // A definite failure means none of the buffered rows can be ours.
+        this.flushDeferredRealtime();
+      }
+      const failure = new Error(error.code === 'P0001'
+        ? (serverCooldownMs != null ? cooldownMessage(serverCooldownMs) : 'Между бросками нужно немного подождать.')
+        : 'Бросок не подтверждён. Нажмите ещё раз, чтобы безопасно повторить запрос.');
+      failure.code = error.code || 'THROW_FAILED';
+      failure.status = status;
+      failure.ambiguous = status === 0 || status === 408 || status === 429 || status >= 500;
+      failure.cooldownMs = serverCooldownMs ?? 0;
+      throw failure;
+    }
+
+    const serverCooldownMs = authoritativeCooldownMs(data);
+    if (!data?.round_id || !validGrainNumber(data.grain_number) ||
+        !Number.isInteger(data.pot_cents) || data.pot_cents < 0 ||
+        serverCooldownMs == null ||
+        (data.round_closed === true && !validGrainNumber(data.winner_grain))) {
+      const failure = new Error('Неожиданный ответ throw_grain.');
+      failure.code = 'INVALID_THROW_RESPONSE';
+      failure.status = status;
+      failure.ambiguous = true;
+      throw failure;
+    }
+
+    timingMark('throw.rpc-confirmed');
+    const ownKey = grainKey(data.round_id, data.grain_number);
+    this.confirmedOwnKeys.add(ownKey);
+    this.clearPending();
+    this.markCooldown(serverCooldownMs);
+    this.watchId = data.round_id;
+    const applied = this.applyRpcCore(data);
+    if (!applied.applied) this.revision++;
+    timingMark('throw.ui-applied');
+    // The RPC does not return row metadata. Normally Realtime supplies it;
+    // recover once if that INSERT event is missing instead of waiting 5 seconds.
+    this.armRealtimeGapWatch();
+
+    return { ...data };
   }
 
   clearPending() {
@@ -481,6 +595,7 @@ export class GameStore {
     this.disposed = true;
     clearInterval(this.pollTimer);
     clearTimeout(this.refreshTimer);
+    clearTimeout(this.realtimeGapTimer);
     this.deferredRealtimeGrains.clear();
     if (this.channel) this.client.removeChannel(this.channel);
   }

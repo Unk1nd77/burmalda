@@ -17,6 +17,11 @@ const memory = () => {
   const values = new Map();
   return { getItem: (k) => values.get(k), setItem: (k, v) => values.set(k, v), removeItem: (k) => values.delete(k) };
 };
+const cooldown = (ms = 2000) => ({
+  cooldown_ms: ms,
+  cooldown_remaining_ms: ms,
+  next_allowed_at: new Date(Date.now() + ms).toISOString(),
+});
 function fakeClient(existingSession = true) {
   const fake = {
     rows: { rounds: [round()], grains: [] }, signIns: 0, requests: [], handlers: [],
@@ -92,7 +97,7 @@ test('lost RPC response retains UUID across reload; replay does not create new r
   const second = new GameStore(client, { storage });
   try {
     await second.start();
-    client.reply = { data: { round_id: 1, grain_number: 1, pot_cents: 25, replayed: true } };
+    client.reply = { data: { round_id: 1, grain_number: 1, pot_cents: 25, replayed: true, ...cooldown() } };
     const reply = await second.throwGrain();
     assert.equal(client.requests[1].p_request_id, id);
     assert.equal(second.pending, null);
@@ -128,13 +133,93 @@ test('double click guarded; no snapshot update while RPC is unconfirmed', async 
     assert.equal(store.snapshot.round.grain_count, 0);
     resolve({ data: {
       round_id: 1, grain_number: 1, pot_cents: 25,
-      round_closed: false, winner_grain: null, replayed: false,
+      round_closed: false, winner_grain: null, replayed: false, ...cooldown(),
     }, status: 200 });
     await request;
   } finally { store.dispose(); }
 });
 
-test('foreign Realtime INSERT is both core confirmation and metadata source', async () => {
+test('shared cooldown blocks a second tab with the same auth user before RPC', async () => {
+  const sharedCooldown = memory();
+  const aClient = fakeClient(), bClient = fakeClient();
+  const a = new GameStore(aClient, { storage: memory(), cooldownStorage: sharedCooldown });
+  const b = new GameStore(bClient, { storage: memory(), cooldownStorage: sharedCooldown });
+  await a.start();
+  await b.start();
+  try {
+    aClient.reply = { data: {
+      round_id: 1, grain_number: 1, pot_cents: 25,
+      round_closed: false, winner_grain: null, replayed: false, ...cooldown(),
+    }, error: null, status: 200 };
+    await a.throwGrain();
+
+    bClient.reply = { data: {
+      round_id: 1, grain_number: 2, pot_cents: 50,
+      round_closed: false, winner_grain: null, replayed: false, ...cooldown(),
+    }, error: null, status: 200 };
+    await assert.rejects(b.throwGrain(), /2 секунды/);
+    assert.equal(bClient.requests.length, 0);
+    assert.ok(b.cooldownRemainingMs() > 0);
+  } finally {
+    a.dispose();
+    b.dispose();
+  }
+});
+
+test('P0001 preserves the authoritative remaining cooldown and starts shared cooldown', async () => {
+  const client = fakeClient();
+  const sharedCooldown = memory();
+  const store = new GameStore(client, { storage: memory(), cooldownStorage: sharedCooldown });
+  await store.start();
+  try {
+    client.reply = {
+      data: null,
+      error: {
+        code: 'P0001',
+        message: 'Wait before throwing again',
+        details: JSON.stringify({
+          cooldown_ms: 8000,
+          remaining_ms: 7300,
+          next_allowed_at: new Date(Date.now() + 7300).toISOString(),
+        }),
+      },
+      status: 400,
+    };
+    await assert.rejects(store.throwGrain(), /8 секунд/);
+    const remaining = store.cooldownRemainingMs();
+    assert.ok(remaining > 7000 && remaining <= 7300);
+    assert.equal(store.pending, null);
+  } finally { store.dispose(); }
+});
+
+test('successful RPC persists every authoritative progressive cooldown tier', async () => {
+  for (const ms of [2000, 4000, 8000, 15000, 30000]) {
+    const client = fakeClient();
+    const sharedCooldown = memory();
+    const store = new GameStore(client, { storage: memory(), cooldownStorage: sharedCooldown });
+    await store.start();
+    try {
+      client.reply = {
+        data: {
+          round_id: 1,
+          grain_number: 1,
+          pot_cents: 25,
+          round_closed: false,
+          winner_grain: null,
+          replayed: false,
+          ...cooldown(ms),
+        },
+        error: null,
+        status: 200,
+      };
+      await store.throwGrain();
+      const remaining = store.cooldownRemainingMs();
+      assert.ok(remaining > ms - 150 && remaining <= ms, `expected ~${ms}ms, got ${remaining}ms`);
+    } finally { store.dispose(); }
+  }
+});
+
+test('foreign sequential Realtime INSERT applies without REST reconciliation', async () => {
   const client = fakeClient();
   const scene = { adds: 0, reset() {}, add() { this.adds++; }, tip() {} };
   const bridge = new SceneSync(scene);
@@ -144,6 +229,9 @@ test('foreign Realtime INSERT is both core confirmation and metadata source', as
     onSnapshot: (next) => bridge.update(next, Boolean(store?.pending)),
   });
   await store.start();
+  const originalRead = store.readSnapshot.bind(store);
+  let reads = 0;
+  store.readSnapshot = async () => { reads++; return originalRead(); };
   try {
     const foreign = {
       id: 9, round_id: 1, number: 1, user_id: 'other', nickname: 'Другой игрок',
@@ -161,9 +249,9 @@ test('foreign Realtime INSERT is both core confirmation and metadata source', as
     assert.equal(scene.adds, 1);
 
     await sleep(120);
-    assert.ok(store.refreshPromise); // Slow reconciliation is in-flight after the UI already changed.
+    assert.equal(reads, 0);
+    assert.equal(store.refreshPromise, null);
     assert.equal(store.snapshot.round.grain_count, 1);
-    await store.refreshPromise;
   } finally { store.dispose(); }
 });
 
@@ -199,7 +287,7 @@ test('own Realtime arriving before RPC stays hidden until RPC confirmation', asy
 
     rpcResolve({ data: {
       round_id: 1, grain_number: 1, pot_cents: 25,
-      round_closed: false, winner_grain: null, replayed: false,
+      round_closed: false, winner_grain: null, replayed: false, ...cooldown(),
     }, status: 200 });
 
     const response = await pending;
@@ -256,6 +344,7 @@ test('RPC core is immediate while Realtime enriches metadata before slow reconci
         round_closed: false,
         winner_grain: null,
         replayed: false,
+        ...cooldown(),
       }, status: 200 };
     };
 
@@ -304,7 +393,7 @@ test('stale deferred round event cannot regress a newer RPC confirmation', async
       await sleep(20);
       return { data: {
         round_id: 1, grain_number: 500, pot_cents: 12500,
-        round_closed: true, winner_grain: 123, replayed: false,
+        round_closed: true, winner_grain: 123, replayed: false, ...cooldown(),
       }, status: 200 };
     };
     await store.throwGrain();
@@ -315,7 +404,7 @@ test('stale deferred round event cannot regress a newer RPC confirmation', async
   } finally { store.dispose(); }
 });
 
-test('Realtime burst applies immediately and coalesces to one reconciliation', async () => {
+test('Realtime burst applies immediately without reconciliation when there is no gap', async () => {
   const client = fakeClient(), store = new GameStore(client, { storage: memory() });
   await store.start();
   const originalRead = store.readSnapshot.bind(store);
@@ -335,7 +424,8 @@ test('Realtime burst applies immediately and coalesces to one reconciliation', a
     assert.equal(store.snapshot.round.grain_count, 3);
     assert.equal(store.snapshot.grains.length, 3);
     await sleep(180);
-    assert.equal(reads, 1);
+    assert.equal(reads, 0);
+    assert.equal(store.refreshPromise, null);
     assert.equal(store.snapshot.grains.length, 3);
   } finally { store.dispose(); }
 });
@@ -396,6 +486,31 @@ test('Realtime round close applies winner immediately and a new open round does 
 
     roundHandler.fn({ new: round(0, 2) });
     assert.equal(store.snapshot.round.id, 1);
+  } finally { store.dispose(); }
+});
+
+test('round Realtime ahead of grain metadata triggers one short recovery watchdog', async () => {
+  const client = fakeClient(), store = new GameStore(client, { storage: memory() });
+  await store.start();
+  const originalRead = store.readSnapshot.bind(store);
+  let reads = 0;
+  store.readSnapshot = async () => { reads++; return originalRead(); };
+  try {
+    client.rows.rounds[0].grain_count = 1;
+    client.rows.grains = [{
+      id: 1, round_id: 1, number: 1, user_id: 'other', nickname: 'Recovered',
+      request_id: '44444444-4444-4444-8444-444444444444', created_at: '2026-09-25T10:04:30.000Z',
+    }];
+
+    // Simulate a delivered rounds UPDATE while the matching grains INSERT is lost.
+    client.handlers.find(({ filter }) => filter.table === 'rounds').fn({ new: structuredClone(client.rows.rounds[0]) });
+    assert.equal(store.snapshot.round.grain_count, 1);
+    assert.equal(store.snapshot.grains.length, 0);
+
+    await sleep(750);
+    if (store.refreshPromise) await store.refreshPromise;
+    assert.equal(reads, 1);
+    assert.equal(store.snapshot.grains[0].nickname, 'Recovered');
   } finally { store.dispose(); }
 });
 
