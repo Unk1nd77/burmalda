@@ -246,6 +246,30 @@ test('RPC 400ms updates core immediately; Realtime 700ms enriches metadata befor
   expect(timing.reconcileDuration).toBeGreaterThanOrEqual(1400);
 });
 
+test('own Realtime before RPC does not expose unconfirmed activity', async ({ page, context }) => {
+  const db = backend();
+  await db.mount(context);
+  await page.goto('/');
+  await expect(page.locator('#throwButton')).toBeEnabled();
+
+  db.delays.rpc = 400;
+  db.delays.realtime = 100;
+
+  await page.locator('#throwButton').click({ noWaitAfter: true });
+  await page.waitForTimeout(220);
+
+  // The DB INSERT has already arrived through Realtime, but this tab still waits for its RPC.
+  await expect(page.locator('#grainCount')).toHaveText('0');
+  await expect(page.locator('#activityList')).toContainText('В этом раунде пока нет бросков.');
+  expect(await page.locator('#myList li').count()).toBe(0);
+
+  await expect(page.locator('#grainCount')).toHaveText('1', { timeout: 500 });
+  await expect(page.locator('#potValue')).toHaveText('$0.25');
+  await expect(page.locator('#activityList')).toContainText('Ваша песчинка', { timeout: 500 });
+  expect(await page.locator('#activityList li').count()).toBe(1);
+  expect(await page.locator('#myList li').count()).toBe(1);
+});
+
 test('second client applies Realtime before delayed reconciliation finishes', async ({ page, context }) => {
   const db = backend();
   await db.mount(context);
