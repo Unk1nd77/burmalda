@@ -540,20 +540,25 @@ export class GameStore {
     const { data, error, status } = await this.throwRequest(requestId);
 
     if (error) {
+      const securityFailure = ['TURNSTILE_CLIENT_ERROR', 'TURNSTILE_REQUIRED', 'TURNSTILE_REJECTED',
+        'IP_RATE_LIMITED', 'SECURITY_UNAVAILABLE'].includes(error.code);
       const hardFailure = status >= 400 && status < 500 && status !== 408 && status !== 429;
       const serverCooldownMs = error.code === 'P0001' ? cooldownFromError(error) : null;
       if (serverCooldownMs != null && serverCooldownMs > 0) this.markCooldown(serverCooldownMs);
-      if (hardFailure) {
+      // A rejected retry (even an expired JWT) cannot disprove a previous commit.
+      // Keep that UUID through challenge/auth failures, including across reloads.
+      if (hardFailure && !retryingAmbiguousRequest) {
         this.clearPending();
         // A definite failure means none of the buffered rows can be ours.
         this.flushDeferredRealtime();
       }
       const failure = new Error(error.code === 'P0001'
         ? (serverCooldownMs != null ? cooldownMessage(serverCooldownMs) : 'Между бросками нужно немного подождать.')
-        : 'Бросок не подтверждён. Нажмите ещё раз, чтобы безопасно повторить запрос.');
+        : securityFailure ? error.message
+          : 'Бросок не подтверждён. Нажмите ещё раз, чтобы безопасно повторить запрос.');
       failure.code = error.code || 'THROW_FAILED';
       failure.status = status;
-      failure.ambiguous = status === 0 || status === 408 || status === 429 || status >= 500;
+      failure.ambiguous = !securityFailure && (status === 0 || status === 408 || status === 429 || status >= 500);
       failure.cooldownMs = serverCooldownMs ?? 0;
       throw failure;
     }

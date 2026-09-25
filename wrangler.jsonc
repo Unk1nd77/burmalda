@@ -3,9 +3,11 @@
   "main": "./worker/index.js",
   "compatibility_date": "2026-09-25",
   "vars": {
+    "TURNSTILE_SITE_KEY": "",
     "SUPABASE_URL": "https://owxsetpqaonywaiwsnrb.supabase.co",
     "SUPABASE_PUBLISHABLE_KEY": "sb_publishable_pByrXo7IF8Y1-UvgV7QJFw_Y0xWymNt"
   },
+  "ratelimits": [{ "name": "THROW_IP_LIMITER", "namespace_id": "229401", "simple": { "limit": 30, "period": 60 } }],
   "assets": {
     "directory": "./site",
     "binding": "ASSETS",
@@ -16,13 +18,16 @@
   },
   "previews": {
     "vars": {
+      "TURNSTILE_SITE_KEY": "",
       "SUPABASE_URL": "https://owxsetpqaonywaiwsnrb.supabase.co",
       "SUPABASE_PUBLISHABLE_KEY": "sb_publishable_pByrXo7IF8Y1-UvgV7QJFw_Y0xWymNt"
-    }
+    },
+    "ratelimits": [{ "name": "THROW_IP_LIMITER", "namespace_id": "229402", "simple": { "limit": 30, "period": 60 } }]
   },
   "secrets": {
     "required": [
-      "SAND_WORKER_SECRET"
+      "SAND_WORKER_SECRET",
+      "TURNSTILE_SECRET_KEY"
     ]
   }
 }

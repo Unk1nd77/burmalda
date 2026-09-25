@@ -213,6 +213,8 @@ button { color: inherit; }
 .button-copy small { font-size: .73rem; opacity: .68; }
 .button-icon { width: 42px; height: 42px; display: grid; place-items: center; border-radius: 12px; background: rgba(23,19,11,.1); font-size: 1.3rem; }
 .primary-action p { margin: 12px 0 0; color: var(--muted); font-size: .78rem; }
+#securityStatus:empty { display: none; }
+#turnstileContainer { display: flex; justify-content: center; }
 
 .activity-panel { height: 520px; padding: 18px; display: flex; flex-direction: column; }
 .tabs { display: grid; grid-template-columns: 1fr 1fr; background: rgba(255,255,255,.04); padding: 4px; border-radius: 12px; }

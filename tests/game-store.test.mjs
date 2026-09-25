@@ -98,7 +98,7 @@ test('lost RPC response retains UUID across reload; replay does not create new r
   try {
     await second.start();
     client.reply = { data: { round_id: 1, grain_number: 1, pot_cents: 25, replayed: true, ...cooldown() } };
-    const reply = await second.throwGrain();
+    await second.throwGrain();
     assert.equal(client.requests[1].p_request_id, id);
     assert.equal(second.pending, null);
     assert.equal(second.snapshot.grains.length, 0); // Replay core must not invent an activity row.
@@ -114,6 +114,33 @@ test('lost RPC response retains UUID across reload; replay does not create new r
     assert.deepEqual(second.snapshot.grains[0], { ...publicGrain(real), is_mine: true });
     assert.equal('user_id' in second.snapshot.grains[0], false);
     assert.equal('request_id' in second.snapshot.grains[0], false);
+  } finally { second.dispose(); }
+});
+
+test('security failures during an ambiguous retry retain UUID across reload and never confirm a grain', async () => {
+  const client = fakeClient(), storage = memory(), ids = [];
+  let reply = { status: 0, error: { message: 'lost response' } };
+  const throwRequest = async (id) => { ids.push(id); return reply; };
+  const first = new GameStore(client, { storage, throwRequest });
+  await first.start();
+  await assert.rejects(first.throwGrain());
+  const id = first.pending.requestId;
+  first.dispose();
+  const second = new GameStore(client, { storage, throwRequest });
+  try {
+    await second.start();
+    for (const [code, status] of [['TURNSTILE_CLIENT_ERROR', 403], ['TURNSTILE_REJECTED', 403],
+      ['TURNSTILE_REQUIRED', 403], ['IP_RATE_LIMITED', 429], ['SECURITY_UNAVAILABLE', 503], ['PGRST301', 401]]) {
+      reply = { status, error: { code, message: 'Security check' } };
+      await assert.rejects(second.throwGrain(), (error) => error.code === code && !error.ambiguous);
+      assert.equal(second.pending.requestId, id);
+      assert.equal(second.snapshot.round.grain_count, 0);
+    }
+    reply = { status: 200, data: { round_id: 1, grain_number: 1, pot_cents: 25, replayed: true, ...cooldown() } };
+    await second.throwGrain();
+    assert.ok(ids.every((value) => value === id));
+    assert.equal(second.pending, null);
+    assert.equal(second.snapshot.round.grain_count, 1);
   } finally { second.dispose(); }
 });
 
