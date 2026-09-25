@@ -443,6 +443,31 @@ test('Realtime round close applies winner immediately and a new open round does 
   } finally { store.dispose(); }
 });
 
+test('round Realtime ahead of grain metadata triggers one short recovery watchdog', async () => {
+  const client = fakeClient(), store = new GameStore(client, { storage: memory() });
+  await store.start();
+  const originalRead = store.readSnapshot.bind(store);
+  let reads = 0;
+  store.readSnapshot = async () => { reads++; return originalRead(); };
+  try {
+    client.rows.rounds[0].grain_count = 1;
+    client.rows.grains = [{
+      id: 1, round_id: 1, number: 1, user_id: 'other', nickname: 'Recovered',
+      request_id: '44444444-4444-4444-8444-444444444444', created_at: '2026-09-25T10:04:30.000Z',
+    }];
+
+    // Simulate a delivered rounds UPDATE while the matching grains INSERT is lost.
+    client.handlers.find(({ filter }) => filter.table === 'rounds').fn({ new: structuredClone(client.rows.rounds[0]) });
+    assert.equal(store.snapshot.round.grain_count, 1);
+    assert.equal(store.snapshot.grains.length, 0);
+
+    await sleep(750);
+    if (store.refreshPromise) await store.refreshPromise;
+    assert.equal(reads, 1);
+    assert.equal(store.snapshot.grains[0].nickname, 'Recovered');
+  } finally { store.dispose(); }
+});
+
 test('polling fallback reconciliation can recover state without Realtime delivery', async () => {
   const statuses = [];
   const client = fakeClient();
