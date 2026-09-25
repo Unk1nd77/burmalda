@@ -25,7 +25,8 @@ function backend() {
     is_mine: userId != null && grain.user_id === userId,
   });
   const realtimeGrain = (grain) => {
-    const { is_mine: _ignored, ...row } = publicGrain(grain);
+    const row = publicGrain(grain);
+    delete row.is_mine;
     return row;
   };
   const authUser = (request) => {
