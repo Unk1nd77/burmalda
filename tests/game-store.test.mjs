@@ -217,9 +217,25 @@ test('physics uses independent population, no duplicate animation, and only DB c
   assert.equal(scene.adds, 1);
   assert.equal(updated.round.grain_count, 1);
   assert.equal(scene.tips, 0);
-  bridge.update({ ...updated, round: { ...round(500), status: 'tipped', winner_grain: 123 } });
+  bridge.update({
+    ...updated,
+    round: { ...round(500), status: 'tipped', winner_grain: 123 },
+    grains: [...updated.grains, { round_id: 1, number: 500, request_id: 'other-500', user_id: 'other' }],
+  });
   assert.equal(scene.tips, 1);
   clearTimeout(bridge.settleTimer);
+});
+
+test('final RPC core animates grain before the tipped state is applied visually', () => {
+  const scene = { adds: 0, tips: 0, reset() {}, add() { this.adds++; }, tip() { this.tips++; } };
+  const bridge = new SceneSync(scene);
+  bridge.update({ round: round(499), grains: [], userId: 'user' });
+  bridge.update({ round: { ...round(500), status: 'tipped', winner_grain: 123 }, grains: [], userId: 'user' });
+  assert.equal(scene.adds, 0);
+  assert.equal(scene.tips, 0);
+  bridge.confirm({ round_id: 1, grain_number: 500, replayed: false });
+  assert.equal(scene.adds, 1);
+  assert.equal(scene.tips, 1);
 });
 
 test('failed pending own request cannot animate from a realtime snapshot', () => {
