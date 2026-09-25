@@ -4,6 +4,14 @@ import { GameStore, potCents } from '../site/game-store.js';
 import { SceneSync } from '../site/scene-sync.js';
 
 const round = (count = 0, id = 1) => ({ id, status: 'open', grain_count: count, price_cents: 25, winner_grain: null });
+const publicGrain = (grain) => ({
+  id: grain.id,
+  round_id: grain.round_id,
+  number: grain.number,
+  nickname: grain.nickname,
+  created_at: grain.created_at,
+  is_mine: grain.user_id === 'user',
+});
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const memory = () => {
   const values = new Map();
@@ -44,7 +52,18 @@ function fakeClient(existingSession = true) {
       return c;
     },
     removeChannel: () => {},
-    rpc: async (name, args) => { fake.requests.push({ name, ...args }); return fake.reply; },
+    rpc: async (name, args) => {
+      if (name === 'list_public_grains') {
+        const rows = fake.rows.grains
+          .filter((grain) => grain.round_id === args.p_round_id)
+          .sort((a, b) => b.number - a.number)
+          .slice(0, 500)
+          .map(publicGrain);
+        return { data: structuredClone(rows), error: null, status: 200 };
+      }
+      fake.requests.push({ name, ...args });
+      return fake.reply;
+    },
   };
   return fake;
 }
@@ -75,7 +94,6 @@ test('lost RPC response retains UUID across reload; replay does not create new r
     await second.start();
     client.reply = { data: { round_id: 1, grain_number: 1, pot_cents: 25, replayed: true } };
     const reply = await second.throwGrain();
-    assert.equal(reply.request_id, id);
     assert.equal(client.requests[1].p_request_id, id);
     assert.equal(second.pending, null);
     assert.equal(second.snapshot.grains.length, 0); // Replay core must not invent an activity row.
@@ -88,16 +106,20 @@ test('lost RPC response retains UUID across reload; replay does not create new r
     grainHandler.fn({ new: structuredClone(real) });
     grainHandler.fn({ new: structuredClone(real) });
     assert.equal(second.snapshot.grains.length, 1);
-    assert.deepEqual(second.snapshot.grains[0], real);
+    assert.deepEqual(second.snapshot.grains[0], { ...publicGrain(real), is_mine: true });
+    assert.equal('user_id' in second.snapshot.grains[0], false);
+    assert.equal('request_id' in second.snapshot.grains[0], false);
   } finally { second.dispose(); }
 });
 
 test('double click guarded; no snapshot update while RPC is unconfirmed', async () => {
   const client = fakeClient();
-  const store = new GameStore(client, { storage: memory() });
-  await store.start();
   let resolve;
-  client.rpc = () => new Promise((r) => { resolve = r; });
+  const store = new GameStore(client, {
+    storage: memory(),
+    throwRequest: () => new Promise((r) => { resolve = r; }),
+  });
+  await store.start();
   try {
     const request = store.throwGrain();
     await assert.rejects(store.throwGrain(), /уже/);
@@ -119,7 +141,7 @@ test('foreign Realtime INSERT is both core confirmation and metadata source', as
   let store;
   store = new GameStore(client, {
     storage: memory(),
-    onSnapshot: (next) => bridge.update(next, store?.pending?.requestId),
+    onSnapshot: (next) => bridge.update(next, Boolean(store?.pending)),
   });
   await store.start();
   try {
@@ -152,17 +174,17 @@ test('own Realtime arriving before RPC stays hidden until RPC confirmation', asy
   let store;
   store = new GameStore(client, {
     storage: memory(),
-    onSnapshot: (next) => bridge.update(next, store?.pending?.requestId),
+    onSnapshot: (next) => bridge.update(next, Boolean(store?.pending)),
   });
   await store.start();
 
   let rpcResolve;
   try {
-    client.rpc = (_name, args) => new Promise((resolve) => {
+    store.throwRequest = (requestId) => new Promise((resolve) => {
       rpcResolve = resolve;
       const grain = {
         id: 1, round_id: 1, number: 1, user_id: 'user', nickname: 'Игрок-сервер',
-        request_id: args.p_request_id, created_at: '2026-09-25T10:00:00.000Z',
+        request_id: requestId, created_at: '2026-09-25T10:00:00.000Z',
       };
       client.handlers.find(({ filter }) => filter.table === 'grains').fn({ new: structuredClone(grain) });
     });
@@ -187,9 +209,12 @@ test('own Realtime arriving before RPC stays hidden until RPC confirmation', asy
 
     bridge.confirm(response);
     assert.equal(scene.adds, 1);
-    store.flushDeferredOwnRealtime(response);
+    store.flushDeferredRealtime(response);
     assert.equal(store.snapshot.grains.length, 1);
     assert.equal(store.snapshot.grains[0].nickname, 'Игрок-сервер');
+    assert.equal(store.snapshot.grains[0].is_mine, true);
+    assert.equal('user_id' in store.snapshot.grains[0], false);
+    assert.equal('request_id' in store.snapshot.grains[0], false);
     assert.equal(scene.adds, 1);
   } finally { store.dispose(); }
 });
@@ -201,21 +226,21 @@ test('RPC core is immediate while Realtime enriches metadata before slow reconci
   let store;
   store = new GameStore(client, {
     storage: memory(),
-    onSnapshot: (next) => bridge.update(next, store?.pending?.requestId),
+    onSnapshot: (next) => bridge.update(next, Boolean(store?.pending)),
   });
   await store.start();
 
   let realtimeTimer;
   try {
     client.queryDelayOnce = 1500;
-    client.rpc = async (_name, args) => {
+    store.throwRequest = async (requestId) => {
       const grain = {
         id: 1,
         round_id: 1,
         number: 1,
         user_id: 'user',
         nickname: 'Игрок-сервер',
-        request_id: args.p_request_id,
+        request_id: requestId,
         created_at: '2026-09-25T10:00:00.000Z',
       };
       realtimeTimer = setTimeout(() => {
@@ -261,7 +286,7 @@ test('RPC core is immediate while Realtime enriches metadata before slow reconci
 
     await reconciliation;
     assert.equal(store.snapshot.round.grain_count, client.rows.rounds[0].grain_count);
-    assert.deepEqual(store.snapshot.grains, client.rows.grains);
+    assert.deepEqual(store.snapshot.grains, client.rows.grains.map(publicGrain));
     assert.equal(scene.adds, 1);
   } finally {
     clearTimeout(realtimeTimer);
@@ -274,7 +299,7 @@ test('stale deferred round event cannot regress a newer RPC confirmation', async
   await store.start();
   try {
     const roundHandler = client.handlers.find(({ filter }) => filter.table === 'rounds');
-    client.rpc = async () => {
+    store.throwRequest = async () => {
       roundHandler.fn({ new: { ...round(499, 1), status: 'open', winner_grain: null, ended_at: null } });
       await sleep(20);
       return { data: {
@@ -430,10 +455,10 @@ test('physics uses independent population, no duplicate animation, and only DB c
   const bridge = new SceneSync(scene);
   const initial = { round: round(), grains: [], userId: 'user' };
   bridge.update(initial);
-  const response = { round_id: 1, request_id: 'request', grain_number: 1, replayed: false };
+  const response = { round_id: 1, grain_number: 1, replayed: false };
   bridge.confirm(response);
   bridge.confirm(response);
-  const updated = { ...initial, round: round(1), grains: [{ round_id: 1, number: 1, request_id: 'request', user_id: 'user' }] };
+  const updated = { ...initial, round: round(1), grains: [{ round_id: 1, number: 1, is_mine: true }] };
   bridge.update(updated);
   bridge.update(updated);
   assert.equal(scene.adds, 1);
@@ -442,7 +467,7 @@ test('physics uses independent population, no duplicate animation, and only DB c
   bridge.update({
     ...updated,
     round: { ...round(500), status: 'tipped', winner_grain: 123 },
-    grains: [...updated.grains, { round_id: 1, number: 500, request_id: 'other-500', user_id: 'other' }],
+    grains: [...updated.grains, { round_id: 1, number: 500, is_mine: false }],
   });
   assert.equal(scene.tips, 1);
   clearTimeout(bridge.settleTimer);
@@ -499,8 +524,8 @@ test('repeated tipped snapshots without final row preserve pending tip until con
   bridge.update({
     ...tippedWithoutFinalRow,
     grains: [{
-      id: 500, round_id: 1, number: 500, user_id: 'user', nickname: 'Игрок',
-      request_id: 'final-request', created_at: '2026-09-25T10:05:00.000Z',
+      id: 500, round_id: 1, number: 500, nickname: 'Игрок',
+      created_at: '2026-09-25T10:05:00.000Z', is_mine: true,
     }],
   });
   assert.equal(scene.adds, 1);
@@ -512,7 +537,7 @@ test('failed pending own request cannot animate from a realtime snapshot', () =>
   const bridge = new SceneSync(scene);
   assert.doesNotThrow(() => bridge.ready()); // First empty worker reset precedes DB load.
   bridge.update({ round: round(), grains: [], userId: 'user' });
-  bridge.update({ round: round(1), grains: [{ round_id: 1, number: 1, request_id: 'pending', user_id: 'user' }], userId: 'user' }, 'pending');
+  bridge.update({ round: round(1), grains: [{ round_id: 1, number: 1, is_mine: true }], userId: 'user' }, true);
   assert.equal(scene.adds, 0);
   clearTimeout(bridge.settleTimer);
 });

@@ -1,5 +1,6 @@
 import { SandScene } from './sand-scene.js';
 import { getSupabaseClient } from './supabase-client.js';
+import { createThrowRequest } from './throw-client.js';
 import { GameStore, ROUND_CAPACITY, potCents } from './game-store.js';
 import { SceneSync } from './scene-sync.js';
 import { timingMark } from './timing.js';
@@ -51,10 +52,10 @@ function element(tag, className, text) {
   return node;
 }
 
-function renderHistory({ grains, userId, round }) {
+function renderHistory({ grains, round }) {
   $('activityList').replaceChildren();
   for (const grain of grains.slice(0, 9)) {
-    const mine = grain.user_id === userId;
+    const mine = grain.is_mine === true;
     const li = document.createElement('li');
     const avatar = element('span', 'avatar', mine ? 'Я' : grain.nickname.slice(0, 1));
     avatar.style.setProperty('--avatar', mine ? 'rgba(246,184,63,.16)' : '#253433');
@@ -67,7 +68,7 @@ function renderHistory({ grains, userId, round }) {
     $('activityList').append(li);
   }
   if (!grains.length) $('activityList').append(element('li', '', 'В этом раунде пока нет бросков.'));
-  const mine = grains.filter((grain) => grain.user_id === userId);
+  const mine = grains.filter((grain) => grain.is_mine === true);
   $('myList').replaceChildren();
   for (const grain of mine) {
     const li = document.createElement('li');
@@ -103,7 +104,7 @@ function render(data) {
   $('statusHint').textContent = tipped ? 'Результат зафиксирован в базе данных.' : `${round.grain_count} из ${ROUND_CAPACITY} бросков. Победителя определяет сервер.`;
   $('dangerBadgeText').textContent = tipped ? 'БАНКА ОПРОКИНУЛАСЬ' : 'БАНКА ' + (fill < .45 ? 'ДЕРЖИТСЯ' : 'ЗАПОЛНЯЕТСЯ');
   renderHistory(data);
-  bridge.update(data, store.pending?.requestId);
+  bridge.update(data, Boolean(store.pending));
   if (tipped) document.querySelector('.jar-stage').classList.add('tipping');
   if (tipped && (sandScene.finished || sceneFailed)) showWinner();
   updateButton();
@@ -111,10 +112,10 @@ function render(data) {
 
 function showWinner() {
   if (snapshot?.round.status !== 'tipped' || !snapshot.round.winner_grain) return;
-  const { round, grains, userId } = snapshot;
+  const { round, grains } = snapshot;
   const winner = grains.find((grain) => grain.number === round.winner_grain);
   $('winnerGrain').textContent = `#${round.winner_grain}`;
-  $('winnerTitle').textContent = winner?.user_id === userId ? 'Ваша песчинка победила!' : `Песчинка #${round.winner_grain} победила`;
+  $('winnerTitle').textContent = winner?.is_mine === true ? 'Ваша песчинка победила!' : `Песчинка #${round.winner_grain} победила`;
   $('winnerCopy').textContent = `Раунд #${round.id} · результат из БД. Демо без денежных выплат.`;
   $('winnerPot').textContent = money(potCents(round));
   $('winnerOverlay').classList.add('show');
@@ -136,7 +137,7 @@ async function throwMine() {
     bridge.confirm(result); // Only after successful RPC, never optimistic.
     // If our Realtime INSERT arrived before the RPC response, expose its real metadata only now,
     // after core confirmation and the confirmed-grain animation have been applied.
-    store.flushDeferredOwnRealtime(result);
+    store.flushDeferredRealtime(result);
     showToast(`Песчинка #${result.grain_number} подтверждена${result.replayed ? ' · повтор без второго броска' : ''}`);
     coolingDown = true;
     clearTimeout(cooldownTimer);
@@ -189,7 +190,13 @@ function initialize() {
   initializing = (async () => {
     try {
       // Auth is shared via localStorage; pending throws are isolated per tab.
-      store ??= new GameStore(await getSupabaseClient(), { storage: sessionStorage, onSnapshot: render, onConnection: connection });
+      const client = await getSupabaseClient();
+      store ??= new GameStore(client, {
+        storage: sessionStorage,
+        onSnapshot: render,
+        onConnection: connection,
+        throwRequest: createThrowRequest(client),
+      });
       const saved = sessionStorage.getItem('sand-jar:round');
       if (saved && /^\d+$/.test(saved)) store.watchId = Number(saved);
       await store.start();
@@ -219,10 +226,10 @@ if (document.modelContext?.registerTool) {
         if (!snapshot) throw new Error('Состояние БД ещё не загружено.');
         return { round: snapshot.round.id, pot: potCents(snapshot.round) / 100, grains: snapshot.round.grain_count,
           status: snapshot.round.status, winnerGrain: snapshot.round.winner_grain, connected,
-          myGrains: snapshot.grains.filter((g) => g.user_id === snapshot.userId).map((g) => g.number) };
+          myGrains: snapshot.grains.filter((g) => g.is_mine === true).map((g) => g.number) };
       } },
     { name: 'throw_demo_grain', title: 'Бросить тестовую песчинку',
-      description: 'Записать бесплатный тестовый бросок в Supabase через throw_grain. Без платежей.',
+      description: 'Записать бесплатный тестовый бросок через Worker → Supabase throw_grain. Без платежей.',
       annotations: { readOnlyHint: false, untrustedContentHint: true },
       async execute(input) {
         validate(input);

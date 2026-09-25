@@ -10,19 +10,49 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 function backend() {
   const state = {
     rounds: [openRound()], grains: [], signIns: 0, rpcCalls: [], sockets: [],
+    directThrowRpcCalls: 0, directGrainReads: 0, realtimeConfigs: [],
     failNext: false, loseNext: false, lastRpcResponseAt: null, selectDelayOnce: 0, selectsInFlight: 0,
     delays: { rpc: 0, realtime: 0, reconciliation: 0 },
   };
+
+  const publicGrain = (grain, userId = null) => ({
+    id: grain.id,
+    round_id: grain.round_id,
+    number: grain.number,
+    nickname: grain.nickname,
+    created_at: grain.created_at,
+    is_mine: userId != null && grain.user_id === userId,
+  });
+  const realtimeGrain = (grain) => {
+    const { is_mine: _ignored, ...row } = publicGrain(grain);
+    return row;
+  };
+  const authUser = (request) => {
+    const authorization = request.headers().authorization || '';
+    const token = authorization.replace(/^Bearer\s+/i, '');
+    return JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString()).sub;
+  };
+  const delayedSelect = async () => {
+    if (!state.selectDelayOnce) return;
+    const wait = state.selectDelayOnce;
+    state.selectDelayOnce = 0;
+    state.selectsInFlight++;
+    try { await sleep(wait); }
+    finally { state.selectsInFlight--; }
+  };
+
   state.broadcast = (grain = null) => {
     const send = () => {
       for (const { ws, topic, joinRef } of state.sockets) {
         if (grain) {
           ws.send(JSON.stringify([joinRef, null, topic, 'postgres_changes', { ids: [2], data: {
-            schema: 'public', table: 'grains', type: 'INSERT', record: grain, old_record: {}, columns: [], commit_timestamp: new Date().toISOString(),
+            schema: 'public', table: 'grains', type: 'INSERT', record: realtimeGrain(grain),
+            old_record: {}, columns: [], commit_timestamp: new Date().toISOString(),
           } }]));
         }
         ws.send(JSON.stringify([joinRef, null, topic, 'postgres_changes', { ids: [1], data: {
-          schema: 'public', table: 'rounds', type: 'UPDATE', record: state.rounds.find((r) => r.id === (grain?.round_id ?? state.rounds[0].id)) ?? state.rounds[0],
+          schema: 'public', table: 'rounds', type: 'UPDATE',
+          record: state.rounds.find((r) => r.id === (grain?.round_id ?? state.rounds[0].id)) ?? state.rounds[0],
           old_record: {}, columns: [], commit_timestamp: new Date().toISOString(),
         } }]));
       }
@@ -30,10 +60,18 @@ function backend() {
     if (state.delays.realtime) setTimeout(send, state.delays.realtime);
     else send();
   };
+
   state.add = (userId = 'other', requestId = randomUUID()) => {
     const round = state.rounds.find((r) => r.status === 'open');
-    const grain = { id: state.grains.length + 1, round_id: round.id, number: ++round.grain_count, user_id: userId,
-      nickname: userId === 'other' ? '<img src=x onerror=alert(1)>' : 'Игрок-тест', request_id: requestId, created_at: new Date().toISOString() };
+    const grain = {
+      id: state.grains.length + 1,
+      round_id: round.id,
+      number: ++round.grain_count,
+      user_id: userId,
+      nickname: userId === 'other' ? '<img src=x onerror=alert(1)>' : 'Игрок-тест',
+      request_id: requestId,
+      created_at: new Date().toISOString(),
+    };
     state.grains.push(grain);
     if (round.grain_count === 500) {
       Object.assign(round, { status: 'tipped', winner_grain: 123, ended_at: new Date().toISOString() });
@@ -41,64 +79,117 @@ function backend() {
     }
     return grain;
   };
+
   state.mount = async (context) => {
     await context.route('**/supabase-config.js', (route) => route.fulfill({ contentType: 'text/javascript', body:
       `export const SUPABASE_URL = '${url}'; export const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_local_test_only';` }));
     await context.route('https://esm.sh/**', (route) => route.fulfill({ contentType: 'text/javascript', body: sdk }));
+
+    // Browser writes must use the same-origin Worker endpoint, never Supabase RPC directly.
+    await context.route('**/api/throw-grain', async (route) => {
+      const request = route.request();
+      const respond = (data, status = 200) => route.fulfill({
+        status, contentType: 'application/json', body: JSON.stringify(data),
+      });
+      const { request_id: requestId } = request.postDataJSON();
+      state.rpcCalls.push(requestId);
+      if (state.failNext) {
+        state.failNext = false;
+        return respond({ code: 'P0001', message: 'Wait before throwing again' }, 400);
+      }
+
+      const userId = authUser(request);
+      const existing = state.grains.find((g) => g.request_id === requestId && g.user_id === userId);
+      const grain = existing || state.add(userId, requestId);
+      if (!existing) state.broadcast(grain);
+      if (state.loseNext) {
+        state.loseNext = false;
+        return route.abort('connectionfailed');
+      }
+      if (state.delays.rpc) await sleep(state.delays.rpc);
+      state.selectDelayOnce = state.delays.reconciliation;
+      state.lastRpcResponseAt = Date.now();
+      return respond({
+        round_id: grain.round_id,
+        grain_number: grain.number,
+        pot_cents: grain.number * 25,
+        round_closed: grain.number === 500,
+        winner_grain: state.rounds.find((r) => r.id === grain.round_id).winner_grain,
+        replayed: !!existing,
+      });
+    });
+
     // Every Supabase HTTP and WS request is intercepted; no live DB or auth writes.
     await context.route(url + '/**', async (route) => {
       const request = route.request(), target = new URL(request.url());
-      const respond = (data, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data) });
+      const respond = (data, status = 200) => route.fulfill({
+        status, contentType: 'application/json', body: JSON.stringify(data),
+      });
+
       if (target.pathname === '/auth/v1/signup') {
         state.signIns++;
         const id = randomUUID(), exp = Math.floor(Date.now() / 1000) + 3600;
         const jwt = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url') + '.' +
           Buffer.from(JSON.stringify({ sub: id, exp, role: 'authenticated' })).toString('base64url') + '.signature';
-        return respond({ access_token: jwt, token_type: 'bearer', expires_in: 3600, expires_at: exp, refresh_token: randomUUID(), user: { id, aud: 'authenticated', role: 'authenticated', is_anonymous: true } });
+        return respond({
+          access_token: jwt, token_type: 'bearer', expires_in: 3600, expires_at: exp,
+          refresh_token: randomUUID(), user: { id, aud: 'authenticated', role: 'authenticated', is_anonymous: true },
+        });
       }
+
       if (target.pathname === '/rest/v1/rpc/throw_grain') {
-        const { p_request_id: requestId } = request.postDataJSON();
-        state.rpcCalls.push(requestId);
-        if (state.failNext) { state.failNext = false; return respond({ code: 'P0001', message: 'Wait before throwing again' }, 400); }
-        const userId = JSON.parse(Buffer.from(request.headers().authorization.split('.')[1], 'base64url').toString()).sub;
-        const existing = state.grains.find((g) => g.request_id === requestId && g.user_id === userId);
-        const grain = existing || state.add(userId, requestId);
-        if (!existing) state.broadcast(grain);
-        if (state.loseNext) { state.loseNext = false; return route.abort('connectionfailed'); }
-        if (state.delays.rpc) await sleep(state.delays.rpc);
-        state.selectDelayOnce = state.delays.reconciliation;
-        state.lastRpcResponseAt = Date.now();
-        return respond({ round_id: grain.round_id, grain_number: grain.number, pot_cents: grain.number * 25,
-          round_closed: grain.number === 500, winner_grain: state.rounds.find((r) => r.id === grain.round_id).winner_grain, replayed: !!existing });
+        state.directThrowRpcCalls++;
+        return respond({ code: 'DIRECT_RPC_DISABLED', message: 'Use Worker endpoint' }, 403);
       }
+
+      if (target.pathname === '/rest/v1/rpc/list_public_grains') {
+        await delayedSelect();
+        const { p_round_id: roundId } = request.postDataJSON();
+        const userId = authUser(request);
+        const rows = state.grains
+          .filter((grain) => grain.round_id === roundId)
+          .sort((a, b) => b.number - a.number)
+          .slice(0, 500)
+          .map((grain) => publicGrain(grain, userId));
+        return respond(rows);
+      }
+
       const table = target.pathname.split('/').at(-1);
-      if (!['rounds', 'grains'].includes(table)) throw new Error(`Unexpected Supabase request: ${target.pathname}`);
-      if (state.selectDelayOnce) {
-        const wait = state.selectDelayOnce;
-        state.selectDelayOnce = 0;
-        state.selectsInFlight++;
-        try { await sleep(wait); }
-        finally { state.selectsInFlight--; }
+      if (table === 'grains') {
+        state.directGrainReads++;
+        return respond({ code: '42501', message: 'permission denied for sensitive grain columns' }, 403);
       }
-      let rows = [...state[table]];
-      for (const [key, value] of target.searchParams) if (value.startsWith('eq.')) rows = rows.filter((r) => String(r[key]) === value.slice(3));
+      if (table !== 'rounds') throw new Error(`Unexpected Supabase request: ${target.pathname}`);
+
+      await delayedSelect();
+      let rows = [...state.rounds];
+      for (const [key, value] of target.searchParams) {
+        if (value.startsWith('eq.')) rows = rows.filter((r) => String(r[key]) === value.slice(3));
+      }
       const order = target.searchParams.get('order')?.split('.')[0];
       if (order) rows.sort((a, b) => b[order] - a[order]);
       rows = rows.slice(0, Number(target.searchParams.get('limit') || 1000));
       return respond(request.headers().accept?.includes('vnd.pgrst.object') ? rows[0] ?? null : rows);
     });
+
     await context.routeWebSocket(/supabase\.co\/realtime\//, (ws) => {
       ws.onMessage((raw) => {
         const [joinRef, ref, topic, event, payload] = JSON.parse(raw.toString());
         if (event === 'phx_join') {
           state.sockets.push({ ws, topic, joinRef });
-          const filters = payload.config.postgres_changes.map((f, n) => ({ ...f, id: n + 1 }));
-          ws.send(JSON.stringify([joinRef, ref, topic, 'phx_reply', { status: 'ok', response: { postgres_changes: filters } }]));
-        } else if (event === 'heartbeat') ws.send(JSON.stringify([joinRef, ref, topic, 'phx_reply', { status: 'ok', response: {} }]));
+          state.realtimeConfigs.push(...payload.config.postgres_changes);
+          const filters = payload.config.postgres_changes.map((filter, n) => ({ ...filter, id: n + 1 }));
+          ws.send(JSON.stringify([joinRef, ref, topic, 'phx_reply', {
+            status: 'ok', response: { postgres_changes: filters },
+          }]));
+        } else if (event === 'heartbeat') {
+          ws.send(JSON.stringify([joinRef, ref, topic, 'phx_reply', { status: 'ok', response: {} }]));
+        }
       });
-      ws.onClose(() => { state.sockets = state.sockets.filter((s) => s.ws !== ws); });
+      ws.onClose(() => { state.sockets = state.sockets.filter((socket) => socket.ws !== ws); });
     });
   };
+
   return state;
 }
 
@@ -137,6 +228,10 @@ test('real SDK: two visitors, Realtime, reload, failed RPC, idempotent retry and
   await page.goto('/'); await other.goto('/');
   await expect(page.locator('#throwButton')).toBeEnabled();
   await expect(other.locator('#connectionStatus')).toContainText('Realtime');
+  const grainRealtime = db.realtimeConfigs.find((config) => config.table === 'grains');
+  expect(grainRealtime?.select).toEqual(['id', 'round_id', 'number', 'nickname', 'created_at']);
+  expect(JSON.stringify(grainRealtime)).not.toContain('user_id');
+  expect(JSON.stringify(grainRealtime)).not.toContain('request_id');
   await page.locator('#throwButton').click();
   await expect(page.locator('#grainCount')).toHaveText('1');
   await expect(other.locator('#grainCount')).toHaveText('1', { timeout: 4000 });
@@ -160,6 +255,8 @@ test('real SDK: two visitors, Realtime, reload, failed RPC, idempotent retry and
   const foreign = db.add(); db.broadcast(foreign);
   await expect(page.locator('#activityList')).toContainText('<img src=x onerror=alert(1)>');
   expect(await page.locator('#activityList img').count()).toBe(0);
+  expect(db.directThrowRpcCalls).toBe(0);
+  expect(db.directGrainReads).toBe(0);
   expect(errors).toEqual([]);
   await a.close(); await b.close();
 });
