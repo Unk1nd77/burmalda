@@ -70,6 +70,8 @@ id, round_id, number, nickname, created_at
 
 `001_initial.sql` — уже выполненная исходная схема. **Не запускать повторно.**
 
+`001_realtime_publication.sql` — idempotent-фиксация обязательного membership `public.rounds` и `public.grains` в `supabase_realtime`. Live-проект уже исправлен и проверен; файл нужен как source of truth для восстановления/нового окружения.
+
 Privacy rollout специально разбит на две миграции.
 
 ### 002_privacy_hardening.sql — additive phase
@@ -162,7 +164,7 @@ window.__sandJarTiming = [];
 
 ### 2. Применить только 002
 
-Создать safe read contract, не меняя старые privileges.
+Создать safe read contract, не меняя старые privileges. На live-проекте `privacy_hardening` применена 2026-09-25 и проверена: `list_public_grains` работает под `authenticated`, старые direct SELECT остаются доступны до restrictive phase.
 
 ### 3. Создать один gateway secret и положить его в оба хранилища
 
