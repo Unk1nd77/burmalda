@@ -125,12 +125,18 @@ test('foreign Realtime INSERT is both core confirmation and metadata source', as
       request_id: '22222222-2222-4222-8222-222222222222',
       created_at: '2026-09-25T10:00:00.000Z',
     };
+    client.queryDelayOnce = 300;
     client.handlers.find(({ filter }) => filter.table === 'grains').fn({ new: foreign });
     assert.equal(store.snapshot.round.grain_count, 1);
     assert.equal(potCents(store.snapshot.round), 25);
     assert.equal(store.snapshot.grains.length, 1);
     assert.equal(store.snapshot.grains[0].id, 9);
     assert.equal(scene.adds, 1);
+
+    await sleep(120);
+    assert.ok(store.refreshPromise); // Slow reconciliation is in-flight after the UI already changed.
+    assert.equal(store.snapshot.round.grain_count, 1);
+    await store.refreshPromise;
   } finally { store.dispose(); }
 });
 
