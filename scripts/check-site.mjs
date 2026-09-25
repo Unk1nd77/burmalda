@@ -20,8 +20,8 @@ for (const [, id] of app.matchAll(/\$\('([^']+)'\)/g)) assert.ok(ids.has(id), `M
 assert.ok(!/onlineCount|tipDemoButton|roundCountdown/.test(html), 'Fabricated demo controls must not return.');
 
 const privacyProjection = readFileSync('supabase/migrations/002_privacy_hardening.sql', 'utf8');
-const privacyRestriction = readFileSync('supabase/migrations/003_restrict_grain_columns.sql', 'utf8');
-const workerGateway = readFileSync('supabase/migrations/004_require_worker_gateway.sql', 'utf8');
+const privacyRestriction = readFileSync('supabase/migrations/004_restrict_grain_columns.sql', 'utf8');
+const workerGateway = readFileSync('supabase/migrations/003_require_worker_gateway.sql', 'utf8');
 assert.match(privacyProjection, /list_public_grains/i);
 assert.doesNotMatch(privacyProjection, /REVOKE SELECT ON TABLE public\.grains/i);
 assert.match(privacyRestriction, /REVOKE SELECT ON TABLE public\.grains FROM anon, authenticated/i);
