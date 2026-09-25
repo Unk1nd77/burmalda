@@ -25,6 +25,10 @@ async function throwGrain(request, env) {
     return json({ code: 'INVALID_REQUEST_ID', message: 'Valid request_id required' }, 400);
   }
 
+  if (typeof env.SAND_WORKER_SECRET !== 'string' || env.SAND_WORKER_SECRET.length < 32) {
+    return json({ code: 'GATEWAY_NOT_CONFIGURED', message: 'Worker gateway is not configured' }, 503);
+  }
+
   const upstream = await fetch(`${env.SUPABASE_URL}/rest/v1/rpc/throw_grain`, {
     method: 'POST',
     headers: {
@@ -32,6 +36,7 @@ async function throwGrain(request, env) {
       apikey: env.SUPABASE_PUBLISHABLE_KEY,
       'content-type': 'application/json',
       accept: 'application/json',
+      'x-sand-worker-key': env.SAND_WORKER_SECRET,
     },
     body: JSON.stringify({ p_request_id: requestId }),
   });
