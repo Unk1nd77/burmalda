@@ -1,115 +1,271 @@
-# Sand Jar: Supabase + Worker burmalda
+# Sand Jar: Supabase + Cloudflare Worker
 
-Рабочий каталог: `/Users/dmitriy/Downloads/sand-jar`. Публикуется **site/**,
-как уже задано в `wrangler.jsonc` (`name: burmalda`). React/Vite-шаблон в
-`src/` не используется и не переписывался. `npm run build` собирает другой
-шаблон — для этой страницы он **не нужен**.
+Рабочий каталог: `/Users/dmitriy/Downloads/sand-jar`.
 
-## Конфигурация
+Актуальный frontend находится в `site/`. React/Vite-шаблон в `src/` не используется.
+Cloudflare публикует статические assets из `site/`, а Worker-код находится в
+`worker/index.js`.
 
-В `site/supabase-config.js` заменить `sb_publishable_...` настоящим publishable
-key этого проекта. URL уже указан. Этот файл публично доступен браузеру.
-Не использовать service_role, sb_secret_, пароль БД или приватные токены.
-Проверка перед деплоем блокирует заглушку и неподходящий тип ключа.
+## Архитектура
 
-`supabase/migrations/001_initial.sql` — точная архивная копия предоставленного
-`sand_jar_initial.sql`. **Не запускать её повторно**, не выполнять `supabase db push`.
-В этой работе удалённая база и её настройки не изменялись.
+Публичный браузерный путь:
 
-## Контракт и поведение
+```text
+browser
+  ├─ Supabase Auth / Realtime / read-only rounds
+  ├─ RPC list_public_grains → безопасная история без user_id/request_id
+  └─ POST /api/throw-grain
+          ↓
+     Cloudflare Worker
+          ↓ user Bearer JWT + publishable key
+     Supabase throw_grain
+```
 
-- Один Supabase Client (закреплённый JS SDK 2.117.1); сессия в localStorage,
-  автоматическое обновление токена, anonymous sign-in только без сессии.
-- `GameStore` читает `rounds` и `grains`; запись только через `throw_grain`.
-  Одинаковый request_id сохраняется в sessionStorage этой вкладки для повтора после
-  неизвестного сетевого исхода, в том числе после перезагрузки. Вкладки не перезаписывают
-  запросы друг друга. Не очищать хранилище и не закрывать вкладку до разрешения такого сбоя.
-- В таблице `rounds` **нет pot_cents**. Текущий банк = grain_count × price_cents
-  по SQL-контракту. `pot_cents` ответа RPC относится к конкретному броску;
-  replay не должен уменьшать текущий банк.
-- История: последние 9 бросков в ленте; вкладка «Мои» — все свои броски
-  показываемого раунда (максимум 500). Только реальные записи, безопасный textContent.
-- Realtime сообщает об изменениях; после каждой подписки/переподключения делается
-  полная сверка. Резервная сверка каждые 5 секунд, также online/возврат во вкладку.
-  Снимок раунда перепроверяется, чтобы не смешивать счётчик и историю разных состояний.
-- На 500-м броске БД выбирает победителя, закрывает раунд и создаёт следующий.
-  Интерфейс удерживает завершённый раунд до кнопки «К текущему раунду».
-  Перезагрузка этой вкладки восстанавливает показываемый раунд из sessionStorage.
-  Новый посетитель начинает с текущего open-раунда.
-- SandScene/worker/физические алгоритмы/материалы/CSS не менялись.
-  SceneSync переводит 0–500 логических бросков в приблизительное заполнение
-  существующей сцены; физический count не участвует в игровой логике.
-  После подтверждения показывается одна падающая частица; через 4 секунды тишины
-  пересобирается агрегированное заполнение. При большом пропуске событий восстанавливается
-  снимок без проигрывания сотен старых бросков. Это не точная история траекторий.
-- Нет платежей, переводов приза или клиентского выбора победителя. Правила на странице
-  исправлены под предоставленный SQL: случайный выбор сервером, не «первая выпавшая».
+Worker запускается только для `/api/*`. Статические assets остаются asset-first и не
+получают дополнительный Worker hop.
 
-## Realtime: проверить отдельно
+Worker **не использует service_role**. Он передаёт пользовательский Bearer JWT дальше
+в Supabase, поэтому `auth.uid()` внутри `throw_grain` остаётся идентичностью реального
+анонимного пользователя.
 
-В предоставленном SQL таблицы не добавлены в публикацию `supabase_realtime`.
-В Supabase Dashboard проверить Database → Publications / Realtime: включены ли
-`public.rounds` и `public.grains`. Сам клиент не может и не должен менять публикацию.
-Если они не включены, это отдельное административное изменение владельцем проекта;
-не выдавать успешное открытие WebSocket за проверку доставки изменений.
-Без публикации остаётся резервная синхронизация через SELECT каждые 5 секунд.
-Доступ на SELECT и RLS уже описаны в архивном SQL.
+## Публичные и приватные данные
 
-## Локальная проверка (без записи в рабочую БД)
+`site/supabase-config.js` содержит только публичные browser credentials:
+
+- Supabase URL;
+- `sb_publishable_...` key.
+
+Никогда не помещать в frontend или `wrangler.jsonc`:
+
+- service_role;
+- `sb_secret_...`;
+- пароль Postgres;
+- приватные API tokens.
+
+После полного privacy cutover браузер не имеет SELECT-доступа к:
+
+- `grains.user_id`;
+- `grains.request_id`.
+
+Realtime для `grains` запрашивает только:
+
+```text
+id, round_id, number, nickname, created_at
+```
+
+Для истории используется `public.list_public_grains(round_id)`, который возвращает
+только эти поля плюс boolean `is_mine`. Сырые UUID пользователя и idempotency key
+в клиентский snapshot не попадают.
+
+## Миграции и безопасный rollout
+
+`001_initial.sql` — уже выполненная исходная схема. **Не запускать повторно.**
+
+Privacy rollout специально разбит на две миграции.
+
+### 002_privacy_hardening.sql — additive phase
+
+Добавляет `list_public_grains`, но **ещё не отзывает** старый SELECT на `grains`.
+
+Поэтому 002 можно применить до нового frontend/Worker без поломки текущего production
+клиента.
+
+### 003_restrict_grain_columns.sql — restrictive phase
+
+Убирает table-level SELECT и возвращает authenticated только column-level SELECT на:
+
+```text
+id, round_id, number, nickname, created_at
+```
+
+Применять 003 **только после** того, как Worker/privacy-клиент уже развернут и проверен.
+Иначе старый frontend, который ещё читает `user_id/request_id`, перестанет проходить
+reconciliation.
+
+Не объединять 002 и 003 в один production cutover.
+
+## Baseline: замер до Worker
+
+Перед применением 002/003 сохранить baseline на текущем `main`
+(`d61a85b9fd4daf799a7887233ed3daed49d8d98a`).
+
+Открыть deployed страницу с:
+
+```text
+?debugTiming=1
+```
+
+Перед каждым замером очистить trace:
+
+```js
+window.__sandJarTiming = [];
+```
+
+После броска получить durations:
+
+```js
+(() => {
+  const trace = window.__sandJarTiming || [];
+  const pair = (start, end) => {
+    let latestStart = null;
+    const values = [];
+    for (const entry of trace) {
+      if (entry.name === start) latestStart = entry.at;
+      if (entry.name === end && latestStart != null) {
+        values.push(Number((entry.at - latestStart).toFixed(2)));
+        latestStart = null;
+      }
+    }
+    return values;
+  };
+  return {
+    rpcToUiMs: pair('throw.rpc-confirmed', 'throw.ui-applied'),
+    realtimeToUiMs: pair('realtime.received', 'realtime.ui-applied'),
+  };
+})()
+```
+
+Для `RPC → UI` мерить браузер, который сделал бросок.
+Для `Realtime → UI` открыть второй независимый browser/profile и смотреть его trace.
+
+Сделать несколько одиночных бросков, а не массово заполнять рабочий round.
+
+## Rollout Worker + privacy
+
+### 1. Сначала baseline current main
+
+Ничего не менять в Supabase. Развернуть/проверить текущий main и записать реальные:
+
+- RPC confirmed → UI;
+- Realtime received → UI.
+
+### 2. Применить только 002
+
+Создать safe read contract, не меняя старые privileges.
+
+### 3. Развернуть Worker/privacy branch
+
+Worker route:
+
+```text
+POST /api/throw-grain
+```
+
+Принимает только:
+
+```json
+{ "request_id": "<uuid>" }
+```
+
+и Bearer JWT текущей Supabase session.
+
+Проверить:
+
+- throw идёт через `/api/throw-grain`;
+- direct browser call к Supabase `throw_grain` приложением больше не используется;
+- replay того же request_id остаётся идемпотентным;
+- два браузера получают Realtime;
+- history / «Мои» работают через `is_mine`;
+- новые замеры RPC → UI и Realtime → UI.
+
+### 4. Только после проверки применить 003
+
+Проверить authenticated session:
+
+```sql
+SELECT id, round_id, number, nickname, created_at
+FROM public.grains
+LIMIT 1;
+-- allowed
+
+SELECT user_id FROM public.grains LIMIT 1;
+-- must fail 42501
+
+SELECT request_id FROM public.grains LIMIT 1;
+-- must fail 42501
+
+SELECT * FROM public.grains LIMIT 1;
+-- must fail 42501
+```
+
+После 003 повторно проверить Realtime, reconnect, reload и polling fallback.
+
+### 5. Только затем merge / production / domain
+
+Домен и публичный запуск делать после:
+
+- baseline сохранён;
+- Worker-path проверен;
+- 003 применён;
+- sensitive columns недоступны;
+- regression suite зелёный.
+
+## Realtime
+
+В Supabase publication должны быть включены:
+
+- `public.rounds`;
+- `public.grains`.
+
+Клиент использует Postgres Changes с column selection для `grains`.
+Успешный статус WebSocket `SUBSCRIBED` сам по себе не доказывает доставку изменений;
+нужно проверить реальный INSERT/UPDATE двумя независимыми сессиями.
+
+## Локальная проверка
 
 ```sh
 cd /Users/dmitriy/Downloads/sand-jar
+
 npm ci
 npm run check:site
 npm run test:site
 npm run test:browser
-npx wrangler deploy --dry-run
+npm run deploy:check
+git diff --check
 ```
 
-Браузерные тесты используют установленный Google Chrome, реальный Supabase JS SDK
-и неизменённую Three.js-сцену. Все HTTP/WebSocket-обращения к Supabase перехватываются
-локальным тестовым backend; реальная авторизация и RPC в рабочем проекте не вызываются.
-На машине без Chrome: установить его или сменить `channel` в playwright.config.js
-на установленный Playwright Chromium. Three.js/шрифты по-прежнему грузятся с CDN.
+`test:site` включает GameStore/SceneSync и Worker proxy tests.
 
-Проверяются: заглушка ключа, anonymous sign-in/восстановление сессии, два посетителя,
-Realtime, ошибочный RPC, потеря ответа и replay того же UUID, история без XSS,
-500-й бросок и серверный победитель, переход к открытому раунду, независимость физического
-count от grain_count. Скриншоты — в игнорируемой папке `test-results/`.
+Browser mock проверяет в том числе:
 
-## Проверка с реальным проектом и деплой
+- write идёт через `/api/throw-grain`;
+- direct Supabase `throw_grain` не используется frontend-кодом;
+- Realtime payload не содержит `user_id/request_id`;
+- history читается через safe projection;
+- replay/idempotency;
+- RPC fast-path;
+- Realtime fast-path;
+- two-client concurrency;
+- reconnect / visibility / polling recovery;
+- 499 → 500 и server winner.
 
-Результат подготовки: 7 модульных и 3 браузерных теста прошли, проверка синтаксиса/DOM
-и `git diff --check` без ошибок, Wrangler dry-run успешен. Локальный Worker отдаёт
-страницу и модули с HTTP 200; с ключом-заглушкой нет JS-ошибок и нет обращений в Supabase.
-Интеграция с живым проектом **ещё не проверена**: настоящий publishable key не предоставлен.
-Защита `deploy:check` намеренно отклоняет текущую заглушку.
-
-После подстановки ключа:
+## Локальный Worker
 
 ```sh
 npm run dev:site
 ```
 
-Открыть `http://localhost:8787`. **Первое посещение создаёт анонимного пользователя
-в настоящем Supabase; нажатие кнопки записывает настоящий тестовый бросок.**
-Выполнять этот smoke-test только когда такие записи разрешены. Проверить две независимые
-сессии, обновление без перезагрузки, reconnect, историю и сохранение своего пользователя.
-Закрытие раунда уже проверяется локальным mock-тестом — не набивать 500 бросков в рабочую БД.
+Открыть:
 
-Затем, только после проверки и решения публиковать:
+```text
+http://localhost:8787/?debugTiming=1
+```
+
+Wrangler получает `SUPABASE_URL` и публичный publishable key из `wrangler.jsonc`.
+Приватных Supabase credentials в Worker не требуется.
+
+## Deploy
+
+Перед production:
 
 ```sh
 npm run deploy:check
 npx wrangler whoami
-npm run deploy:site
 ```
 
-Worker остаётся **burmalda**, assets остаются **./site**. Build command в Cloudflare
-Workers Builds не должен собирать React `src/`; при использовании CI нужны проверки выше
-и deploy command `npm run deploy:site`. Публикуются только статические файлы site;
-SQL и тесты наружу не выкладываются. В этой работе деплой не выполнялся.
+Не выполнять production deploy до завершения staged rollout 002 → Worker client → 003.
 
-Документация: [Supabase anonymous auth](https://supabase.com/docs/guides/auth/auth-anonymous),
-[Postgres Changes](https://supabase.com/docs/guides/realtime/postgres-changes),
-[Cloudflare static assets](https://developers.cloudflare.com/workers/static-assets/).
+Документация:
+- Supabase Postgres Changes / column selection
+- Supabase column-level privileges
+- Cloudflare Workers static assets selective Worker routing
