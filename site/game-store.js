@@ -1,12 +1,13 @@
 import { timingMark } from './timing.js';
 
-// Contract: supabase/migrations/001_initial.sql. This module never writes tables.
+// Contract: supabase/migrations/001_initial.sql + 002_privacy_hardening.sql.
+// This module never writes tables directly.
 export const ROUND_CAPACITY = 500;
 export const potCents = (round) => Number.isInteger(round.pot_cents)
   ? round.pot_cents : round.grain_count * round.price_cents;
 
 const roundFields = 'id,status,grain_count,price_cents,winner_grain,started_at,ended_at';
-const grainFields = 'id,round_id,number,user_id,nickname,request_id,created_at';
+const realtimeGrainSelect = ['id', 'round_id', 'number', 'nickname', 'created_at'];
 const grainKey = (roundId, number) => `${roundId}:${number}`;
 const validGrainNumber = (number) => Number.isInteger(number) && number > 0 && number <= ROUND_CAPACITY;
 const sameRound = (a, b) => a?.id === b?.id && a?.status === b?.status &&
@@ -14,8 +15,7 @@ const sameRound = (a, b) => a?.id === b?.id && a?.status === b?.status &&
   a?.winner_grain === b?.winner_grain && a?.started_at === b?.started_at &&
   a?.ended_at === b?.ended_at;
 const sameGrain = (a, b) => a?.id === b?.id && a?.round_id === b?.round_id && a?.number === b?.number &&
-  a?.user_id === b?.user_id && a?.nickname === b?.nickname && a?.request_id === b?.request_id &&
-  a?.created_at === b?.created_at;
+  a?.nickname === b?.nickname && a?.created_at === b?.created_at && a?.is_mine === b?.is_mine;
 
 async function result(query) {
   const { data, error } = await query;
@@ -24,18 +24,26 @@ async function result(query) {
 }
 
 export class GameStore {
-  constructor(client, { storage, onSnapshot = () => {}, onConnection = () => {} } = {}) {
+  constructor(client, {
+    storage,
+    onSnapshot = () => {},
+    onConnection = () => {},
+    throwRequest = null,
+  } = {}) {
     this.client = client;
     this.storage = storage;
     this.onSnapshot = onSnapshot;
     this.onConnection = onConnection;
+    this.throwRequest = throwRequest ?? ((requestId) =>
+      this.client.rpc('throw_grain', { p_request_id: requestId }));
     this.watchId = null;
     this.revision = 0;
     this.snapshot = null;
     this.pending = null;
     this.inFlight = false;
     this.deferredRealtimeRound = null;
-    this.deferredOwnRealtime = new Map();
+    this.deferredRealtimeGrains = new Map();
+    this.confirmedOwnKeys = new Set();
     this.confirmedRounds = new Map();
     this.disposed = false;
   }
@@ -74,7 +82,12 @@ export class GameStore {
           if (this.applyRealtimeRound(payload.new)) timingMark('realtime.ui-applied');
           this.scheduleRefresh();
         })
-        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'grains' }, (payload) => {
+        .on('postgres_changes', {
+          event: 'INSERT',
+          schema: 'public',
+          table: 'grains',
+          select: realtimeGrainSelect,
+        }, (payload) => {
           timingMark('realtime.received');
           const applied = this.applyRealtimeGrain(payload.new);
           if (applied.applied) timingMark('realtime.ui-applied');
@@ -133,6 +146,21 @@ export class GameStore {
     if (floor.status === 'tipped' && round.status !== 'tipped') return true;
     if (floor.winner_grain != null && round.winner_grain !== floor.winner_grain) return true;
     return false;
+  }
+
+  normalizeRealtimeGrain(row) {
+    const valid = row?.id != null && row?.round_id != null && validGrainNumber(row.number) &&
+      typeof row.nickname === 'string' && typeof row.created_at === 'string';
+    if (!valid) return null;
+    const key = grainKey(row.round_id, row.number);
+    return {
+      id: row.id,
+      round_id: row.round_id,
+      number: row.number,
+      nickname: row.nickname,
+      created_at: row.created_at,
+      is_mine: this.confirmedOwnKeys.has(key),
+    };
   }
 
   applyConfirmedGrain({
@@ -239,18 +267,17 @@ export class GameStore {
     return true;
   }
 
-  applyRealtimeGrain(grain) {
-    const fullRow = grain?.id != null && grain?.round_id != null && validGrainNumber(grain.number) &&
-      typeof grain.user_id === 'string' && typeof grain.nickname === 'string' &&
-      typeof grain.request_id === 'string' && typeof grain.created_at === 'string';
-    if (!fullRow || !this.snapshot || this.snapshot.round.id !== grain.round_id) {
+  applyRealtimeGrain(row) {
+    const grain = this.normalizeRealtimeGrain(row);
+    if (!grain || !this.snapshot || this.snapshot.round.id !== grain.round_id) {
       return { applied: false, gap: false };
     }
 
-    const pendingOwn = this.inFlight && grain.user_id === this.userId &&
-      grain.request_id === this.pending?.requestId;
-    if (pendingOwn) {
-      this.deferredOwnRealtime.set(grain.request_id, grain);
+    const key = grainKey(grain.round_id, grain.number);
+    if (this.inFlight) {
+      // Without user_id/request_id in the public payload, any grain received while our
+      // request is in flight is held until the RPC tells us which round+number is ours.
+      this.deferredRealtimeGrains.set(key, grain);
       this.revision++;
       return { applied: false, gap: false, deferred: true };
     }
@@ -263,25 +290,33 @@ export class GameStore {
     });
   }
 
-  flushDeferredOwnRealtime(response) {
-    const requestId = response?.request_id;
-    const grain = requestId ? this.deferredOwnRealtime.get(requestId) : null;
-    if (!grain) return false;
-    this.deferredOwnRealtime.delete(requestId);
+  flushDeferredRealtime(response = null) {
+    const ownKey = response?.round_id && validGrainNumber(response?.grain_number)
+      ? grainKey(response.round_id, response.grain_number) : null;
+    if (ownKey) this.confirmedOwnKeys.add(ownKey);
+    if (!this.deferredRealtimeGrains.size) return { applied: false, gap: false };
 
-    if (grain.round_id !== response.round_id || grain.number !== response.grain_number) {
-      this.scheduleRefresh(0);
-      return false;
+    const rows = [...this.deferredRealtimeGrains.values()].sort((a, b) => a.number - b.number);
+    this.deferredRealtimeGrains.clear();
+    let applied = false;
+    let gap = false;
+
+    for (const row of rows) {
+      const key = grainKey(row.round_id, row.number);
+      const isMine = key === ownKey || this.confirmedOwnKeys.has(key);
+      const change = this.applyConfirmedGrain({
+        roundId: row.round_id,
+        grainNumber: row.number,
+        grain: { ...row, is_mine: isMine },
+        applyCore: key !== ownKey,
+      });
+      applied ||= change.applied;
+      gap ||= change.gap;
     }
 
-    const applied = this.applyConfirmedGrain({
-      roundId: grain.round_id,
-      grainNumber: grain.number,
-      grain,
-      applyCore: false,
-    });
-    if (applied.applied) timingMark('realtime.ui-applied');
-    return applied.applied;
+    if (applied) timingMark('realtime.ui-applied');
+    if (gap) this.scheduleRefresh(0);
+    return { applied, gap };
   }
 
   async readSnapshot() {
@@ -290,8 +325,7 @@ export class GameStore {
     const getPrevious = () => result(this.client.from('rounds').select(roundFields)
       .eq('status', 'tipped').order('id', { ascending: false }).limit(1).maybeSingle());
     const getRound = (id) => result(this.client.from('rounds').select(roundFields).eq('id', id).maybeSingle());
-    const getGrains = (id) => result(this.client.from('grains').select(grainFields).eq('round_id', id)
-      .order('number', { ascending: false }).limit(ROUND_CAPACITY));
+    const getGrains = (id) => result(this.client.rpc('list_public_grains', { p_round_id: id }));
 
     for (let attempt = 0; attempt < 4; attempt++) {
       const revision = this.revision;
@@ -328,6 +362,9 @@ export class GameStore {
         continue;
       }
 
+      for (const grain of grains) {
+        if (grain.is_mine === true) this.confirmedOwnKeys.add(grainKey(grain.round_id, grain.number));
+      }
       return { active: finalActive, round: verified, grains, previous, userId: this.userId };
     }
 
@@ -397,13 +434,14 @@ export class GameStore {
       }
 
       const requestId = this.pending.requestId;
-      const { data, error, status } = await this.client.rpc('throw_grain', { p_request_id: requestId });
+      const { data, error, status } = await this.throwRequest(requestId);
 
       if (error) {
         const hardFailure = status >= 400 && status < 500 && status !== 408 && status !== 429;
         if (hardFailure) {
-          this.deferredOwnRealtime.delete(requestId);
           this.clearPending();
+          // A definite failure means none of the buffered rows can be ours.
+          this.flushDeferredRealtime();
         }
         throw new Error(error.code === 'P0001' ? 'Между бросками нужно подождать 2 секунды.' :
           'Бросок не подтверждён. Нажмите ещё раз, чтобы безопасно повторить запрос.');
@@ -416,6 +454,8 @@ export class GameStore {
       }
 
       timingMark('throw.rpc-confirmed');
+      const ownKey = grainKey(data.round_id, data.grain_number);
+      this.confirmedOwnKeys.add(ownKey);
       this.clearPending();
       this.watchId = data.round_id;
       const applied = this.applyRpcCore(data);
@@ -441,7 +481,7 @@ export class GameStore {
     this.disposed = true;
     clearInterval(this.pollTimer);
     clearTimeout(this.refreshTimer);
-    this.deferredOwnRealtime.clear();
+    this.deferredRealtimeGrains.clear();
     if (this.channel) this.client.removeChannel(this.channel);
   }
 }
