@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "dev:site": "wrangler dev --local --port 8787",
     "check:site": "node scripts/check-site.mjs",
-    "test:site": "node --test tests/game-store.test.mjs",
+    "test:site": "node --test tests/game-store.test.mjs tests/worker.test.mjs",
     "test:browser": "playwright test",
     "deploy:check": "node scripts/check-site.mjs --require-config && wrangler deploy --dry-run",
     "deploy:site": "node scripts/check-site.mjs --require-config && wrangler deploy"
