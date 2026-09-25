@@ -160,7 +160,7 @@ test('RPC 400ms updates core immediately; Realtime 700ms enriches metadata befor
   });
   const db = backend();
   await db.mount(context);
-  await page.goto('/');
+  await page.goto('/?debugTiming=1');
   await expect(page.locator('#throwButton')).toBeEnabled();
 
   db.delays.rpc = 400;
@@ -215,6 +215,55 @@ test('RPC 400ms updates core immediately; Realtime 700ms enriches metadata befor
   expect(await page.locator('#activityList li').count()).toBe(1);
   expect(await page.locator('#myList li').count()).toBe(1);
   await expect(page.locator('#myCountBadge')).toHaveText('1');
+
+  const timingNames = await page.evaluate(() => (window.__sandJarTiming || []).map((entry) => entry.name));
+  for (const name of [
+    'throw.click', 'throw.rpc-confirmed', 'throw.ui-applied',
+    'realtime.received', 'realtime.ui-applied', 'reconcile.start', 'reconcile.end',
+  ]) expect(timingNames).toContain(name);
+});
+
+test('two users throwing nearly simultaneously stay deduplicated on both clients', async ({ browser }) => {
+  const db = backend();
+  const a = await browser.newContext(), b = await browser.newContext();
+  await db.mount(a); await db.mount(b);
+  const page = await a.newPage(), other = await b.newPage();
+  try {
+    await page.goto('/'); await other.goto('/');
+    await expect(page.locator('#throwButton')).toBeEnabled();
+    await expect(other.locator('#throwButton')).toBeEnabled();
+
+    await Promise.all([
+      page.locator('#throwButton').click(),
+      other.locator('#throwButton').click(),
+    ]);
+
+    await expect(page.locator('#grainCount')).toHaveText('2', { timeout: 4000 });
+    await expect(other.locator('#grainCount')).toHaveText('2', { timeout: 4000 });
+    await expect(page.locator('#myCountBadge')).toHaveText('1');
+    await expect(other.locator('#myCountBadge')).toHaveText('1');
+    expect(await page.locator('#activityList li').count()).toBe(2);
+    expect(await other.locator('#activityList li').count()).toBe(2);
+    expect(db.grains.length).toBe(2);
+  } finally {
+    await a.close(); await b.close();
+  }
+});
+
+test('online and visibility recovery reconcile changes missed by Realtime', async ({ page, context }) => {
+  const db = backend();
+  await db.mount(context);
+  await page.goto('/');
+  await expect(page.locator('#throwButton')).toBeEnabled();
+
+  db.add(); // Intentionally do not broadcast: simulate a missed Realtime event.
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect(page.locator('#grainCount')).toHaveText('1');
+
+  db.add();
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await expect(page.locator('#grainCount')).toHaveText('2');
+  expect(await page.locator('#activityList li').count()).toBe(2);
 });
 
 test('final throw keeps old round and DB winner visible before joining new round', async ({ page, context }) => {
