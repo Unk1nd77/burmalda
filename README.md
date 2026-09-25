@@ -1,3 +1,12 @@
+# Sand Jar
+
+Рабочий сайт находится в `site/`, Cloudflare Worker — `burmalda`.
+Настройка Supabase, локальные проверки и порядок публикации:
+[DEPLOY-SAND-JAR.md](./DEPLOY-SAND-JAR.md).
+SQL в `supabase/migrations/001_initial.sql` — архив уже выполненной миграции, не запускать повторно.
+
+Ниже сохранено исходное описание неиспользуемого React/Vite-шаблона.
+
 # React + TypeScript + Vite
 
 This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.

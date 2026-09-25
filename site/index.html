@@ -37,34 +37,34 @@
 
     <main class="game-shell">
       <section class="pot-panel" aria-label="Информация о банке">
-        <p class="eyebrow">БАНК РАУНДА <span id="roundNumber">#0042</span></p>
-        <div class="pot-value" id="potValue">$487.25</div>
+        <p class="eyebrow">БАНК РАУНДА <span id="roundNumber">—</span></p>
+        <div class="pot-value" id="potValue">—</div>
         <div class="live-row">
           <span class="live-dot"></span>
-          <span><strong id="onlineCount">284</strong> смотрят сейчас</span>
+          <span id="connectionStatus" role="status">Подключаемся к базе…</span>
         </div>
 
         <div class="status-card">
           <div class="status-head">
             <span>Состояние</span>
-            <strong id="statusLabel">КАЧАЕТСЯ</strong>
+            <strong id="statusLabel">ЗАГРУЗКА</strong>
           </div>
           <div class="danger-track" aria-hidden="true">
-            <span id="dangerFill"></span>
+            <span id="dangerFill" style="width: 0%"></span>
           </div>
-          <p id="statusHint">Каждая новая песчинка раскачивает банку сильнее.</p>
+          <p id="statusHint">Восстанавливаем состояние раунда.</p>
         </div>
 
         <div class="round-stats">
           <div>
-            <span>Внутри</span>
-            <strong id="grainCount">1 842</strong>
-            <small>песчинки</small>
+            <span>В раунде</span>
+            <strong id="grainCount">—</strong>
+            <small>подтверждённых бросков</small>
           </div>
           <div>
             <span>Прошлый приз</span>
-            <strong>$326</strong>
-            <small>песчинка #901</small>
+            <strong id="previousPot">—</strong>
+            <small id="previousWinner">загружаем результат</small>
           </div>
         </div>
       </section>
@@ -73,20 +73,19 @@
         <div class="stage-glow" aria-hidden="true"></div>
         <div class="danger-badge" id="dangerBadge">
           <span></span>
-          <strong id="dangerBadgeText">БАНКА КАЧАЕТСЯ</strong>
+          <strong id="dangerBadgeText">ЗАГРУЗКА БАНКИ</strong>
         </div>
         <canvas id="jarCanvas" role="img" aria-label="Прозрачная банка с песчинками"></canvas>
         <div class="orbit-hint" aria-hidden="true"><span>↔</span> Потяните, чтобы повернуть</div>
         <div class="primary-action">
-          <button class="throw-button" id="throwButton" type="button">
+          <button class="throw-button" id="throwButton" type="button" disabled>
             <span class="button-copy">
               <strong>БРОСИТЬ ПЕСЧИНКУ</strong>
-              <small>тестовый бросок · $0.25</small>
+              <small id="throwPrice">тестовый бросок · без оплаты</small>
             </span>
             <span class="button-icon" aria-hidden="true">↓</span>
           </button>
           <p id="actionHint">Она останется в банке до конца раунда</p>
-          <button class="tip-demo-button" id="tipDemoButton" type="button">Опрокинуть банку · демо</button>
         </div>
       </section>
 
@@ -113,14 +112,14 @@
 
         <button class="notify-button" id="notifyButton" type="button">
           <span aria-hidden="true">◌</span>
-          <span><strong>Следить за банкой</strong><small>Сообщим, когда она упадёт</small></span>
+          <span><strong>Следить за банкой</strong><small>Уведомление в этой вкладке</small></span>
         </button>
       </aside>
     </main>
 
     <footer>
       <span>Прототип механики · реальные средства не используются</span>
-      <button id="resetButton" type="button">Перезапустить демо</button>
+      <button id="resetButton" type="button">Обновить состояние</button>
     </footer>
 
     <dialog class="modal" id="howModal">
@@ -130,20 +129,20 @@
       <div class="rule-list">
         <div><span>1</span><p><strong>Бросьте песчинку</strong>Каждый бросок наполняет и раскачивает банку.</p></div>
         <div><span>2</span><p><strong>Следите за раундом</strong>Ваша песчинка остаётся внутри до самого падения.</p></div>
-        <div><span>3</span><p><strong>Заберите банк</strong>Первая выпавшая песчинка получает весь видимый приз.</p></div>
+        <div><span>3</span><p><strong>Узнайте результат</strong>На 500-м броске сервер выбирает победителя среди песчинок раунда. Физика — визуализация, не способ выбора победителя.</p></div>
       </div>
-      <button class="modal-primary" id="modalThrow" type="button">Понятно, бросить песчинку</button>
+      <button class="modal-primary" id="modalThrow" type="button" disabled>Понятно, бросить песчинку</button>
       <p class="modal-note">В этой версии всё работает в демонстрационном режиме без оплаты.</p>
     </dialog>
 
     <div class="winner-overlay" id="winnerOverlay" aria-live="assertive">
       <div class="winner-card">
         <p class="eyebrow">БАНКА ОПРОКИНУЛАСЬ</p>
-        <div class="winner-grain" id="winnerGrain">#1842</div>
+        <div class="winner-grain" id="winnerGrain">—</div>
         <h2 id="winnerTitle">Песчинка победила</h2>
-        <p id="winnerCopy">Весь банк отправляется её владельцу.</p>
-        <div class="winner-pot" id="winnerPot">$487.25</div>
-        <button id="nextRoundButton" type="button">Следующий раунд <span id="roundCountdown">8</span></button>
+        <p id="winnerCopy">Результат из базы данных · без денежных выплат.</p>
+        <div class="winner-pot" id="winnerPot">—</div>
+        <button id="nextRoundButton" type="button">К текущему раунду</button>
       </div>
     </div>
 

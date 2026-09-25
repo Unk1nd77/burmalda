@@ -1,315 +1,231 @@
 import { SandScene } from './sand-scene.js';
-import { CAPACITY as NOMINAL_CAPACITY } from './cellular-sand.mjs';
+import { getSupabaseClient } from './supabase-client.js';
+import { GameStore, ROUND_CAPACITY, potCents } from './game-store.js';
+import { SceneSync } from './scene-sync.js';
 
-const canvas = document.querySelector('#jarCanvas');
-const stage = document.querySelector('.jar-stage');
-const throwButton = document.querySelector('#throwButton');
-const potValue = document.querySelector('#potValue');
-const grainCountEl = document.querySelector('#grainCount');
-const dangerFill = document.querySelector('#dangerFill');
-const statusLabel = document.querySelector('#statusLabel');
-const statusHint = document.querySelector('#statusHint');
-const dangerBadgeText = document.querySelector('#dangerBadgeText');
-const activityList = document.querySelector('#activityList');
-const myList = document.querySelector('#myList');
-const emptyMy = document.querySelector('#emptyMy');
-const myCountBadge = document.querySelector('#myCountBadge');
-const winnerOverlay = document.querySelector('#winnerOverlay');
-const winnerGrain = document.querySelector('#winnerGrain');
-const winnerTitle = document.querySelector('#winnerTitle');
-const winnerCopy = document.querySelector('#winnerCopy');
-const winnerPot = document.querySelector('#winnerPot');
-const roundCountdown = document.querySelector('#roundCountdown');
-const toast = document.querySelector('#toast');
-
-const names = ['0x7A…E42', 'mango.eth', '0xF1…9C0', 'sandman', '0x3B…812', 'pixel.eth', '0xA8…11D', 'kozmo', '0xD4…76A'];
-let myGrains = [];
-let foreignTimer;
-let countdownTimer;
-let toastTimer;
-let winningGrain = null;
-let state = {
-  round: 42,
-  count: 1842,
-  pot: 487.25,
-  danger: 0.62,
-  tipped: false,
-  throwing: false,
-};
-
-const sandScene = new SandScene(canvas, {
-  state: ({ count, escaped, ready, reset }) => {
-    state.count = Math.max(count, sandScene.count);
-    grainCountEl.textContent = (count - escaped).toLocaleString('ru-RU');
-    if (state.tipped) {
-      dangerBadgeText.textContent = `ВЫСЫПАЛОСЬ ${escaped.toLocaleString('ru-RU')}`;
-    } else {
-      state.danger = Math.min(.999, count / NOMINAL_CAPACITY);
-      dangerFill.style.width = `${state.danger * 100}%`;
-    }
-    if (ready && !state.throwing && !state.tipped) throwButton.disabled = false;
-    if (reset) { seedActivity(); updateUI(); }
+const $ = (id) => document.getElementById(id);
+const money = (cents) => `$${(cents / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+let store, snapshot, bridge, busy = false, connected = false, sceneReady = false, sceneFailed = false;
+let toastTimer, cooldownTimer, coolingDown = false, watching = false;
+const sandScene = new SandScene($('jarCanvas'), {
+  state: ({ ready, reset }) => {
+    if (reset) { sceneReady = ready; bridge?.ready(); updateButton(); }
   },
-  overflow: () => tipRound(),
+  // Physical overflow is visual only. Only rounds.status can end the game.
+  overflow: () => {},
   finished: () => showWinner(),
-  error: (message) => { throwButton.disabled = true; showToast(message); },
+  error: (message) => { sceneFailed = true; updateButton(); showToast(message); showWinner(); },
 });
-function addParticle({ mine = false } = {}) { return sandScene.add(mine); }
-function buildInitialGrains() {
-  throwButton.disabled = true;
-  sandScene.reset(state.round === 42 ? .36 : .24);
-}
-
-function formatMoney(value) {
-  return `$${value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-}
-
-function updateUI() {
-  potValue.textContent = formatMoney(state.pot);
-  grainCountEl.textContent = state.count.toLocaleString('ru-RU');
-  document.querySelector('#roundNumber').textContent = `#${String(state.round).padStart(4, '0')}`;
-  dangerFill.style.width = `${Math.min(100, state.danger * 100)}%`;
-  const status = state.danger < .45
-    ? ['СПОКОЙНО', 'Банка пока держится уверенно.']
-    : state.danger < .72
-      ? ['ЗАПОЛНЯЕТСЯ', 'Новые песчинки оседают и скатываются по поверхности.']
-      : state.danger < .9
-        ? ['ПОЧТИ ПОЛНА', 'Песок приближается к горлышку.']
-        : ['НА ГРАНИ', 'Следующий бросок может стать последним.'];
-  statusLabel.textContent = status[0];
-  statusHint.textContent = status[1];
-  dangerBadgeText.textContent = `БАНКА ${status[0] === 'СПОКОЙНО' ? 'ДЕРЖИТСЯ' : status[0]}`;
-  statusLabel.style.color = state.danger > .72 ? '#ff845f' : '#ffd46a';
-  myCountBadge.textContent = myGrains.length;
-  document.querySelector('#onlineCount').textContent = Math.round(260 + Math.random() * 48);
-}
-
-function addActivity(name, number, mine = false) {
-  const li = document.createElement('li');
-  li.innerHTML = `
-    <span class="avatar" style="--avatar:${mine ? 'rgba(246,184,63,.16)' : 'hsl(' + Math.round(Math.random()*360) + ' 18% 20%)'}">${mine ? 'Я' : name.charAt(0).toUpperCase()}</span>
-    <span class="activity-copy"><strong>${mine ? 'Ваша песчинка' : name}</strong><small>бросил${mine ? 'и' : ''} песчинку #${number}</small></span>
-    <span class="activity-time">сейчас</span>`;
-  activityList.prepend(li);
-  while (activityList.children.length > 9) activityList.lastElementChild.remove();
-}
-
-function addMyGrain(number, color) {
-  const item = { number, color };
-  myGrains.unshift(item);
-  const li = document.createElement('li');
-  li.dataset.number = number;
-  li.innerHTML = `<span class="grain-dot" style="color:${color};background:${color}"></span><strong>Песчинка #${number}</strong><small>внутри банки</small>`;
-  myList.prepend(li);
-  emptyMy.style.display = 'none';
-  myCountBadge.textContent = myGrains.length;
-}
+bridge = new SceneSync(sandScene, () => { sceneReady = false; updateButton(); });
+sandScene.reset(-1); // reset(0) still seeds the existing physics' mound.
 
 function showToast(message) {
-  toast.textContent = message;
-  toast.classList.add('show');
+  $('toast').textContent = message;
+  $('toast').classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => toast.classList.remove('show'), 2600);
+  toastTimer = setTimeout(() => $('toast').classList.remove('show'), 4500);
 }
 
-function completeThrow(mine) {
-  state.count += 1;
-  state.pot += .25;
-  state.danger = Math.min(.999, state.count / NOMINAL_CAPACITY);
-  const number = state.count;
-  const color = addParticle({ mine });
-  addActivity(mine ? 'Вы' : names[Math.floor(Math.random() * names.length)], number, mine);
-  if (mine) {
-    addMyGrain(number, color);
-    showToast(`Песчинка #${number} летит в банку`);
+function updateButton() {
+  const disabled = !store?.userId || !snapshot || !connected || busy || coolingDown || !sceneReady || sceneFailed ||
+    (snapshot.round.status !== 'open' && !store.pending);
+  $('throwButton').disabled = disabled;
+  $('modalThrow').disabled = disabled;
+  $('throwButton').querySelector('strong').textContent = busy ? 'ОТПРАВЛЯЕМ…' :
+    store?.pending ? 'ПОВТОРИТЬ ЗАПРОС' : 'БРОСИТЬ ПЕСЧИНКУ';
+}
+
+function connection(status) {
+  if (!navigator.onLine) status = 'offline';
+  connected = status !== 'offline';
+  $('connectionStatus').textContent = status === 'live' ? 'Подключено · Realtime' :
+    status === 'polling' ? 'Сверка с базой каждые 5 секунд' : 'Нет связи · переподключаемся';
+  updateButton();
+}
+
+function element(tag, className, text) {
+  const node = document.createElement(tag);
+  node.className = className;
+  node.textContent = text;
+  return node;
+}
+
+function renderHistory({ grains, userId, round }) {
+  $('activityList').replaceChildren();
+  for (const grain of grains.slice(0, 9)) {
+    const mine = grain.user_id === userId;
+    const li = document.createElement('li');
+    const avatar = element('span', 'avatar', mine ? 'Я' : grain.nickname.slice(0, 1));
+    avatar.style.setProperty('--avatar', mine ? 'rgba(246,184,63,.16)' : '#253433');
+    const copy = element('span', 'activity-copy', '');
+    copy.append(element('strong', '', mine ? 'Ваша песчинка' : grain.nickname), element('small', '', `песчинка #${grain.number}`));
+    const time = element('time', 'activity-time', new Date(grain.created_at).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }));
+    time.dateTime = grain.created_at;
+    time.title = new Date(grain.created_at).toLocaleString('ru-RU');
+    li.append(avatar, copy, time);
+    $('activityList').append(li);
   }
-  updateUI();
+  if (!grains.length) $('activityList').append(element('li', '', 'В этом раунде пока нет бросков.'));
+  const mine = grains.filter((grain) => grain.user_id === userId);
+  $('myList').replaceChildren();
+  for (const grain of mine) {
+    const li = document.createElement('li');
+    const dot = element('span', 'grain-dot', '');
+    dot.style.background = dot.style.color = '#f3d48d';
+    li.append(dot, element('strong', '', `Песчинка #${grain.number}`),
+      element('small', '', round.status === 'open' ? 'внутри банки' : grain.number === round.winner_grain ? 'победитель' : 'раунд завершён'));
+    $('myList').append(li);
+  }
+  $('emptyMy').style.display = mine.length ? 'none' : '';
+  $('myCountBadge').textContent = mine.length;
 }
 
-function throwMine() {
-  if (state.throwing || state.tipped) return;
-  state.throwing = true;
-  throwButton.disabled = true;
-  completeThrow(true);
-  setTimeout(() => {
-    state.throwing = false;
-    throwButton.disabled = state.tipped;
-  }, 560);
-}
-
-function foreignThrow() {
-  if (!state.tipped && !state.throwing) completeThrow(false);
-  scheduleForeignThrow();
-}
-
-function scheduleForeignThrow() {
-  clearTimeout(foreignTimer);
-  foreignTimer = setTimeout(foreignThrow, 2200 + Math.random() * 2800);
-}
-
-function tipRound() {
-  if (state.tipped) return;
-  state.tipped = true;
-  clearTimeout(foreignTimer);
-  throwButton.disabled = true;
-  stage.classList.add('tipping');
-  sandScene.tip();
-  document.querySelector('#tipDemoButton').disabled = true;
-  statusLabel.textContent = 'ПЕРЕВОРОТ';
-  statusHint.textContent = 'Песчинки высыпаются через горлышко и остаются на столе.';
-  const userWins = myGrains.length > 0 && Math.random() < Math.min(.55, myGrains.length / Math.max(6, state.count * .002));
-  const chosen = userWins
-    ? myGrains[Math.floor(Math.random() * myGrains.length)].number
-    : Math.max(1, state.count - Math.floor(Math.random() * Math.min(state.count, 1600)));
-  winningGrain = { chosen, userWins };
+function render(data) {
+  const changed = snapshot?.round.id !== data.round.id;
+  snapshot = data;
+  const { round, previous } = data;
+  try { sessionStorage.setItem('sand-jar:round', String(round.id)); } catch { /* view persistence is optional */ }
+  if (changed) {
+    $('winnerOverlay').classList.remove('show');
+    document.querySelector('.jar-stage').classList.remove('tipping');
+  }
+  $('potValue').textContent = money(potCents(round));
+  $('grainCount').textContent = round.grain_count.toLocaleString('ru-RU');
+  $('roundNumber').textContent = `#${String(round.id).padStart(4, '0')}`;
+  $('throwPrice').textContent = `тестовый бросок · ${money(round.price_cents)} · без оплаты`;
+  $('previousPot').textContent = previous ? money(potCents(previous)) : '—';
+  $('previousWinner').textContent = previous ? `раунд #${previous.id} · песчинка #${previous.winner_grain}` : 'завершённых раундов нет';
+  const fill = round.grain_count / ROUND_CAPACITY;
+  const tipped = round.status === 'tipped';
+  $('dangerFill').style.width = `${fill * 100}%`;
+  $('statusLabel').textContent = tipped ? 'РАУНД ЗАВЕРШЁН' : fill < .45 ? 'СПОКОЙНО' : fill < .9 ? 'ЗАПОЛНЯЕТСЯ' : 'ПОЧТИ ПОЛНА';
+  $('statusHint').textContent = tipped ? 'Результат зафиксирован в базе данных.' : `${round.grain_count} из ${ROUND_CAPACITY} бросков. Победителя определяет сервер.`;
+  $('dangerBadgeText').textContent = tipped ? 'БАНКА ОПРОКИНУЛАСЬ' : 'БАНКА ' + (fill < .45 ? 'ДЕРЖИТСЯ' : 'ЗАПОЛНЯЕТСЯ');
+  renderHistory(data);
+  bridge.update(data, store.pending?.requestId);
+  if (tipped) document.querySelector('.jar-stage').classList.add('tipping');
+  if (tipped && (sandScene.finished || sceneFailed)) showWinner();
+  updateButton();
 }
 
 function showWinner() {
-    if (!state.tipped || !winningGrain) return;
-    const { chosen, userWins } = winningGrain;
-    winnerGrain.textContent = `#${chosen}`;
-    winnerTitle.textContent = userWins ? 'Ваша песчинка победила!' : `Песчинка #${chosen} победила`;
-    winnerCopy.textContent = 'Демонстрационный результат раунда — без реальных ставок.';
-    winnerPot.textContent = formatMoney(state.pot);
-    winnerOverlay.classList.add('show');
-    startCountdown();
+  if (snapshot?.round.status !== 'tipped' || !snapshot.round.winner_grain) return;
+  const { round, grains, userId } = snapshot;
+  const winner = grains.find((grain) => grain.number === round.winner_grain);
+  $('winnerGrain').textContent = `#${round.winner_grain}`;
+  $('winnerTitle').textContent = winner?.user_id === userId ? 'Ваша песчинка победила!' : `Песчинка #${round.winner_grain} победила`;
+  $('winnerCopy').textContent = `Раунд #${round.id} · результат из БД. Демо без денежных выплат.`;
+  $('winnerPot').textContent = money(potCents(round));
+  $('winnerOverlay').classList.add('show');
+  if (watching) document.title = `Раунд #${round.id} завершён — Sand Jar`;
 }
 
-function startCountdown() {
-  let left = 8;
-  roundCountdown.textContent = left;
-  clearInterval(countdownTimer);
-  countdownTimer = setInterval(() => {
-    left -= 1;
-    roundCountdown.textContent = left;
-    if (left <= 0) startNextRound();
-  }, 1000);
+async function refresh() {
+  try { await store?.refresh(); }
+  catch (error) { connection('offline'); showToast(error.message || 'Не удалось прочитать состояние игры.'); }
 }
 
-function startNextRound() {
-  clearInterval(countdownTimer);
-  state.round += 1;
-  state.count = 220 + Math.floor(Math.random() * 180);
-  state.pot = 75 + Math.random() * 45;
-  state.danger = .2 + Math.random() * .08;
-  state.tipped = false;
-  state.throwing = false;
-  winningGrain = null;
-  document.querySelector('#tipDemoButton').disabled = false;
-  myGrains = [];
-  myList.innerHTML = '';
-  emptyMy.style.display = '';
-  winnerOverlay.classList.remove('show');
-  stage.classList.remove('tipping', 'shake', 'impact');
-  throwButton.disabled = false;
-  buildInitialGrains();
-  seedActivity();
-  updateUI();
-  scheduleForeignThrow();
-  showToast(`Раунд #${String(state.round).padStart(4, '0')} начался`);
+async function throwMine() {
+  if ($('throwButton').disabled) return;
+  busy = true;
+  updateButton();
+  try {
+    const result = await store.throwGrain();
+    bridge.confirm(result); // Only after successful RPC, never optimistic.
+    showToast(`Песчинка #${result.grain_number} подтверждена${result.replayed ? ' · повтор без второго броска' : ''}`);
+    coolingDown = true;
+    clearTimeout(cooldownTimer);
+    cooldownTimer = setTimeout(() => { coolingDown = false; updateButton(); }, 2000);
+    await refresh();
+    return result;
+  } catch (error) {
+    showToast(error.message || 'Не удалось отправить бросок.');
+    await refresh();
+  } finally { busy = false; updateButton(); }
 }
 
-function seedActivity() {
-  activityList.innerHTML = '';
-  for (let i = 0; i < 6; i += 1) addActivity(names[i % names.length], state.count - i);
+async function nextRound() {
+  if (busy || !store) return;
+  try { await store.followActive(); document.title = 'Sand Jar — живая банка'; }
+  catch (error) { connection('offline'); showToast(error.message); }
 }
 
 function switchTab(tab) {
-  const isActivity = tab === 'activity';
-  document.querySelector('#activityTab').classList.toggle('active', isActivity);
-  document.querySelector('#myTab').classList.toggle('active', !isActivity);
-  document.querySelector('#activityTab').setAttribute('aria-selected', String(isActivity));
-  document.querySelector('#myTab').setAttribute('aria-selected', String(!isActivity));
-  document.querySelector('#activityContent').classList.toggle('active', isActivity);
-  document.querySelector('#myContent').classList.toggle('active', !isActivity);
-}
-
-throwButton.addEventListener('click', throwMine);
-document.querySelector('#tipDemoButton').addEventListener('click', tipRound);
-document.querySelector('#modalThrow').addEventListener('click', () => {
-  document.querySelector('#howModal').close();
-  throwMine();
-});
-document.querySelector('#activityTab').addEventListener('click', () => switchTab('activity'));
-document.querySelector('#myTab').addEventListener('click', () => switchTab('my'));
-document.querySelector('#howButton').addEventListener('click', () => document.querySelector('#howModal').showModal());
-document.querySelector('#closeHow').addEventListener('click', () => document.querySelector('#howModal').close());
-document.querySelector('#howModal').addEventListener('click', (event) => {
-  if (event.target === document.querySelector('#howModal')) document.querySelector('#howModal').close();
-});
-document.querySelector('#nextRoundButton').addEventListener('click', startNextRound);
-document.querySelector('#resetButton').addEventListener('click', () => {
-  state.round = 41;
-  startNextRound();
-});
-document.querySelector('#notifyButton').addEventListener('click', (event) => {
-  const button = event.currentTarget;
-  button.classList.toggle('active');
-  const active = button.classList.contains('active');
-  button.querySelector('strong').textContent = active ? 'Вы следите за банкой' : 'Следить за банкой';
-  button.querySelector('small').textContent = active ? 'Уведомление включено' : 'Сообщим, когда она упадёт';
-  showToast(active ? 'Уведомление включено' : 'Уведомление выключено');
-});
-
-buildInitialGrains();
-seedActivity();
-updateUI();
-scheduleForeignThrow();
-
-function registerWebMCP() {
-  const context = document.modelContext;
-  if (!context?.registerTool) return;
-  const noInputSchema = { type: 'object', properties: {}, additionalProperties: false };
-  try {
-    void Promise.resolve(context.registerTool({
-      name: 'read_jar_state',
-      title: 'Проверить состояние банки',
-      description: 'Возвращает текущий банк, состояние раунда, количество песчинок и песчинки пользователя без изменения игры.',
-      inputSchema: noInputSchema,
-      annotations: { readOnlyHint: true, untrustedContentHint: false },
-      execute(input) {
-        if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length) {
-          throw new Error('Эта команда не принимает параметры.');
-        }
-        return {
-          round: state.round,
-          pot: Number(state.pot.toFixed(2)),
-          grains: state.count,
-          status: statusLabel.textContent,
-          myGrains: myGrains.map((grain) => grain.number),
-          tipped: state.tipped,
-        };
-      },
-    }));
-
-    void Promise.resolve(context.registerTool({
-      name: 'throw_demo_grain',
-      title: 'Бросить тестовую песчинку',
-      description: 'Бросает одну бесплатную демонстрационную песчинку в текущий раунд тем же способом, что и главная кнопка.',
-      inputSchema: noInputSchema,
-      annotations: { readOnlyHint: false, untrustedContentHint: false },
-      async execute(input) {
-        if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length) {
-          throw new Error('Эта команда не принимает параметры.');
-        }
-        if (state.tipped) throw new Error('Раунд уже завершён. Дождитесь следующего.');
-        if (state.throwing) throw new Error('Предыдущая песчинка ещё падает.');
-        const previousCount = state.count;
-        throwMine();
-        await new Promise((resolve) => setTimeout(resolve, 650));
-        if (state.count === previousCount) throw new Error('Песчинка не была добавлена.');
-        const grain = myGrains[0];
-        return {
-          added: true,
-          grainNumber: grain.number,
-          round: state.round,
-          pot: Number(state.pot.toFixed(2)),
-        };
-      },
-    }));
-  } catch (error) {
-    console.warn('WebMCP tools are unavailable:', error);
+  for (const name of ['activity', 'my']) {
+    $(name + 'Tab').classList.toggle('active', tab === name);
+    $(name + 'Tab').setAttribute('aria-selected', String(tab === name));
+    $(name + 'Content').classList.toggle('active', tab === name);
   }
 }
+$('throwButton').addEventListener('click', throwMine);
+$('modalThrow').addEventListener('click', () => { $('howModal').close(); void throwMine(); });
+$('activityTab').addEventListener('click', () => switchTab('activity'));
+$('myTab').addEventListener('click', () => switchTab('my'));
+$('howButton').addEventListener('click', () => $('howModal').showModal());
+$('closeHow').addEventListener('click', () => $('howModal').close());
+$('howModal').addEventListener('click', (event) => { if (event.target === $('howModal')) $('howModal').close(); });
+$('nextRoundButton').addEventListener('click', nextRound);
+$('resetButton').addEventListener('click', () => store?.userId ? refresh() : initialize());
+$('notifyButton').addEventListener('click', () => {
+  watching = !watching;
+  $('notifyButton').classList.toggle('active', watching);
+  $('notifyButton').querySelector('strong').textContent = watching ? 'Вы следите за банкой' : 'Следить за банкой';
+  $('notifyButton').querySelector('small').textContent = 'Уведомление в этой вкладке';
+});
+window.addEventListener('online', () => { if (store?.userId) void refresh(); else void initialize(); });
+window.addEventListener('offline', () => connection('offline'));
+document.addEventListener('visibilitychange', () => { if (!document.hidden) void refresh(); });
 
-registerWebMCP();
+let initializing;
+function initialize() {
+  if (initializing) return initializing;
+  initializing = (async () => {
+    try {
+      // Auth is shared via localStorage; pending throws are isolated per tab.
+      store ??= new GameStore(await getSupabaseClient(), { storage: sessionStorage, onSnapshot: render, onConnection: connection });
+      const saved = sessionStorage.getItem('sand-jar:round');
+      if (saved && /^\d+$/.test(saved)) store.watchId = Number(saved);
+      await store.start();
+    } catch (error) {
+      connection('offline');
+      $('statusLabel').textContent = 'ПОДКЛЮЧЕНИЕ НЕ ГОТОВО';
+      $('statusHint').textContent = error.message || 'Проверьте подключение и конфигурацию Supabase.';
+      showToast($('statusHint').textContent);
+    }
+  })().finally(() => { initializing = null; });
+  return initializing;
+}
+void initialize();
+
+// Keep the existing browser tools, routed through the same server-authoritative flow.
+if (document.modelContext?.registerTool) {
+  const inputSchema = { type: 'object', properties: {}, additionalProperties: false };
+  const validate = (input) => {
+    if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length) throw new Error('Параметры не нужны.');
+  };
+  for (const tool of [
+    { name: 'read_jar_state', title: 'Проверить состояние банки',
+      description: 'Прочитать последнее подтверждённое состояние БД без изменения игры.',
+      annotations: { readOnlyHint: true, untrustedContentHint: true },
+      execute(input) {
+        validate(input);
+        if (!snapshot) throw new Error('Состояние БД ещё не загружено.');
+        return { round: snapshot.round.id, pot: potCents(snapshot.round) / 100, grains: snapshot.round.grain_count,
+          status: snapshot.round.status, winnerGrain: snapshot.round.winner_grain, connected,
+          myGrains: snapshot.grains.filter((g) => g.user_id === snapshot.userId).map((g) => g.number) };
+      } },
+    { name: 'throw_demo_grain', title: 'Бросить тестовую песчинку',
+      description: 'Записать бесплатный тестовый бросок в Supabase через throw_grain. Без платежей.',
+      annotations: { readOnlyHint: false, untrustedContentHint: true },
+      async execute(input) {
+        validate(input);
+        if ($('throwButton').disabled) throw new Error('Бросок сейчас недоступен.');
+        const result = await throwMine();
+        if (!result) throw new Error('Бросок не подтверждён.');
+        return result;
+      } },
+  ]) {
+    try { Promise.resolve(document.modelContext.registerTool({ ...tool, inputSchema })).catch(() => {}); }
+    catch { /* Optional browser API is not available everywhere. */ }
+  }
+}
