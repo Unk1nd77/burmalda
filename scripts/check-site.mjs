@@ -21,12 +21,15 @@ assert.ok(!/onlineCount|tipDemoButton|roundCountdown/.test(html), 'Fabricated de
 
 const privacyProjection = readFileSync('supabase/migrations/002_privacy_hardening.sql', 'utf8');
 const privacyRestriction = readFileSync('supabase/migrations/004_restrict_grain_columns.sql', 'utf8');
-const workerGateway = readFileSync('supabase/migrations/005_gateway_secret_rpc_parameter.sql', 'utf8');
+const workerGatewayAdditive = readFileSync('supabase/migrations/005_gateway_secret_rpc_parameter.sql', 'utf8');
+const workerGatewayEnforce = readFileSync('supabase/migrations/006_enforce_worker_gateway.sql', 'utf8');
 assert.match(privacyProjection, /list_public_grains/i);
 assert.doesNotMatch(privacyProjection, /REVOKE SELECT ON TABLE public\.grains/i);
 assert.match(privacyRestriction, /REVOKE SELECT ON TABLE public\.grains FROM anon, authenticated/i);
 assert.match(privacyRestriction, /GRANT SELECT \(id, round_id, number, nickname, created_at\)/i);
-assert.match(workerGateway, /p_gateway_secret/i);
-assert.match(workerGateway, /vault\.decrypted_secrets/i);
-assert.match(workerGateway, /REVOKE EXECUTE ON FUNCTION sand_private\.throw_grain_impl/i);
+assert.match(workerGatewayAdditive, /p_gateway_secret/i);
+assert.match(workerGatewayAdditive, /vault\.decrypted_secrets/i);
+assert.doesNotMatch(workerGatewayAdditive, /REVOKE EXECUTE ON FUNCTION sand_private\.throw_grain_impl/i);
+assert.match(workerGatewayEnforce, /REVOKE EXECUTE ON FUNCTION sand_private\.throw_grain_impl/i);
+assert.match(workerGatewayEnforce, /Worker gateway required/i);
 console.log('Site/Worker syntax, DOM references and staged security migration contract: OK');
