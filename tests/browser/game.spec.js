@@ -83,7 +83,7 @@ function backend() {
   };
 
   state.mount = async (context) => {
-    await context.route('**/api/public-config', (route) => route.fulfill({ json: { turnstile_site_key: 'test-key' } }));
+    await context.route('**/api/client-config', (route) => route.fulfill({ json: { turnstile_site_key: 'test-key' } }));
     await context.route('https://challenges.cloudflare.com/**', (route) => route.fulfill({
       contentType: 'text/javascript', body: `
         let serial = 0;
@@ -274,14 +274,14 @@ test('lost response + challenge failure + reload retains idempotency UUID and re
 test('missing security config or blocked SDK fails closed but preserves read-only page', async ({ page, context }) => {
   const db = backend();
   await db.mount(context);
-  await context.route('**/api/public-config', (route) => route.fulfill({ status: 503, json: { code: 'SECURITY_UNAVAILABLE' } }));
+  await context.route('**/api/client-config', (route) => route.fulfill({ status: 503, json: { code: 'SECURITY_UNAVAILABLE' } }));
   await page.goto('/');
   await page.locator('#throwButton').click();
   await expect(page.locator('#toast')).toContainText('ещё не настроена');
   expect(db.rpcCalls).toHaveLength(0);
   await expect(page.locator('#grainCount')).toHaveText('0');
-  await context.unroute('**/api/public-config');
-  await context.route('**/api/public-config', (route) => route.fulfill({ json: { turnstile_site_key: 'test-key' } }));
+  await context.unroute('**/api/client-config');
+  await context.route('**/api/client-config', (route) => route.fulfill({ json: { turnstile_site_key: 'test-key' } }));
   await context.route('https://challenges.cloudflare.com/**', (route) => route.abort());
   await page.reload();
   await page.locator('#throwButton').click();
@@ -293,7 +293,7 @@ test('IP throttle gives actionable feedback and does not animate or confirm', as
   const db = backend();
   await db.mount(context);
   await context.route('**/api/throw-grain', (route) => route.fulfill({ status: 429,
-    headers: { 'retry-after': '60' }, json: { code: 'IP_RATE_LIMITED', message: 'Слишком много запросов с этой сети. Подождите минуту.' } }));
+    headers: { 'retry-after': '60' }, json: { code: 'RATE_LIMITED', message: 'Слишком много запросов с этой сети. Подождите минуту.' } }));
   await page.goto('/');
   await page.locator('#throwButton').click();
   await expect(page.locator('#toast')).toContainText('Подождите минуту');

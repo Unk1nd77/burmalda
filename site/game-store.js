@@ -541,7 +541,7 @@ export class GameStore {
 
     if (error) {
       const securityFailure = ['TURNSTILE_CLIENT_ERROR', 'TURNSTILE_REQUIRED', 'TURNSTILE_REJECTED',
-        'IP_RATE_LIMITED', 'SECURITY_UNAVAILABLE'].includes(error.code);
+        'RATE_LIMITED', 'SECURITY_UNAVAILABLE'].includes(error.code);
       const hardFailure = status >= 400 && status < 500 && status !== 408 && status !== 429;
       const serverCooldownMs = error.code === 'P0001' ? cooldownFromError(error) : null;
       if (serverCooldownMs != null && serverCooldownMs > 0) this.markCooldown(serverCooldownMs);

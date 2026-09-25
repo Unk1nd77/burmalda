@@ -9,9 +9,6 @@ const json = (body, status = 200, headers = {}) => new Response(JSON.stringify(b
   },
 });
 
-const securityReady = (env) => typeof env.TURNSTILE_SITE_KEY === 'string' && env.TURNSTILE_SITE_KEY.length > 0 &&
-  typeof env.TURNSTILE_SECRET_KEY === 'string' && env.TURNSTILE_SECRET_KEY.length > 0 &&
-  typeof env.THROW_IP_LIMITER?.limit === 'function';
 const unavailable = () => json({ code: 'SECURITY_UNAVAILABLE', message: 'Проверка безопасности временно недоступна.' }, 503);
 
 // Bound actual streamed bytes, not just the untrusted Content-Length header.
@@ -43,25 +40,25 @@ async function readBody(request) {
 async function throwGrain(request, env) {
   if (request.method !== 'POST') return json({ code: 'METHOD_NOT_ALLOWED', message: 'POST required' }, 405);
 
-  if (!securityReady(env)) return unavailable();
+  // Every POST spends the ingress budget, even without auth, JSON or a challenge.
+  if (typeof env.THROW_RATE_LIMITER?.limit !== 'function') return unavailable();
   // Only Cloudflare's edge-owned client IP; never X-Forwarded-For or body/user claims.
   const ip = request.headers.get('cf-connecting-ip');
-  if (!ip) return unavailable();
   try {
-    const { success } = await env.THROW_IP_LIMITER.limit({ key: `throw-grain:${ip}` });
+    const { success } = await env.THROW_RATE_LIMITER.limit({ key: `throw:${ip || 'unknown'}` });
     if (!success) return json({
-      code: 'IP_RATE_LIMITED', message: 'Слишком много запросов с этой сети. Подождите минуту.', retry_after_seconds: 60,
+      code: 'RATE_LIMITED', message: 'Слишком много запросов с этой сети. Подождите минуту.', retry_after_seconds: 60,
     }, 429, { 'retry-after': '60' });
   } catch { return unavailable(); }
-
-  const origin = request.headers.get('origin');
-  if (origin && origin !== new URL(request.url).origin) {
-    return json({ code: 'ORIGIN_REJECTED', message: 'Same-origin request required' }, 403);
-  }
 
   const authorization = request.headers.get('authorization') || '';
   if (!/^Bearer\s+\S+$/i.test(authorization)) {
     return json({ code: 'AUTH_REQUIRED', message: 'Authorization required' }, 401);
+  }
+
+  const origin = request.headers.get('origin');
+  if (origin && origin !== new URL(request.url).origin) {
+    return json({ code: 'ORIGIN_REJECTED', message: 'Same-origin request required' }, 403);
   }
 
   let body;
@@ -80,20 +77,21 @@ async function throwGrain(request, env) {
     return json({ code: 'INVALID_REQUEST_ID', message: 'Valid request_id required' }, 400);
   }
 
+  const token = body?.turnstile_token;
+  if (typeof token !== 'string' || !token.trim().length || token.length > 2048) {
+    return json({ code: 'TURNSTILE_REQUIRED', message: 'Пройдите проверку безопасности и повторите бросок.' }, 403);
+  }
+  if (typeof env.TURNSTILE_SECRET_KEY !== 'string' || !env.TURNSTILE_SECRET_KEY.trim()) return unavailable();
   if (typeof env.SAND_WORKER_SECRET !== 'string' || env.SAND_WORKER_SECRET.length < 32) {
     return json({ code: 'GATEWAY_NOT_CONFIGURED', message: 'Worker gateway is not configured' }, 503);
-  }
-
-  const token = body?.turnstile_token;
-  if (typeof token !== 'string' || !token.length || token.length > 2048) {
-    return json({ code: 'TURNSTILE_REQUIRED', message: 'Пройдите проверку безопасности и повторите бросок.' }, 403);
   }
   let validation;
   try {
     const response = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ secret: env.TURNSTILE_SECRET_KEY, response: token, remoteip: ip }),
+      // remoteip is optional; the shared unknown bucket is never sent as an IP.
+      body: JSON.stringify({ secret: env.TURNSTILE_SECRET_KEY, response: token, ...(ip ? { remoteip: ip } : {}) }),
       signal: AbortSignal.timeout(5000),
     });
     if (!response.ok) return unavailable();
@@ -132,9 +130,9 @@ async function throwGrain(request, env) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    if (url.pathname === '/api/public-config') {
+    if (url.pathname === '/api/client-config') {
       if (request.method !== 'GET') return json({ code: 'METHOD_NOT_ALLOWED' }, 405);
-      if (!securityReady(env)) return unavailable();
+      if (typeof env.TURNSTILE_SITE_KEY !== 'string' || !env.TURNSTILE_SITE_KEY.trim()) return unavailable();
       return json({ turnstile_site_key: env.TURNSTILE_SITE_KEY });
     }
     if (url.pathname === '/api/throw-grain') return throwGrain(request, env);

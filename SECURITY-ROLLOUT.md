@@ -2,15 +2,18 @@
 
 ## Контракт
 
-`POST /api/throw-grain`: Cloudflare Rate Limiting binding → проверка формата/Origin →
-Siteverify → Supabase RPC с исходным пользовательским JWT и gateway secret.
+`POST /api/throw-grain`: method → Cloudflare Rate Limiting binding → Authorization
+presence (+ Origin) → JSON/request_id → наличие Turnstile token → Siteverify →
+success/hostname/action/cdata → Supabase RPC с исходным пользовательским JWT и gateway secret.
 JWT криптографически проверяет Supabase Data API; Worker не доверяет декодированным
 claims/user_metadata и не подменяет пользователя. Service role не используется.
 Gateway передаётся через `p_gateway_secret`, как в текущем production-контракте.
 
-- `THROW_IP_LIMITER`: 30 запросов / 60 секунд на `CF-Connecting-IP`, включая невалидные
-  запросы; до Siteverify и Supabase. X-Forwarded-For и body IP не используются.
-- `429 IP_RATE_LIMITED`, `Retry-After: 60`. Лимит не заменяет DB cooldown.
+- `THROW_RATE_LIMITER`: 30 запросов / 60 секунд на `CF-Connecting-IP`, включая невалидные
+  запросы; до авторизации, JSON, наличия token, Siteverify и Supabase. Ключ `throw:${ip}`.
+  Без CF-Connecting-IP используется общий bucket `throw:unknown`, а необязательный
+  remoteip не передаётся Siteverify. X-Forwarded-For и body IP не используются.
+- `429 RATE_LIMITED`, `Retry-After: 60`. Лимит не заменяет DB cooldown.
 - Siteverify: `success === true`, hostname текущего сайта, action `throw_grain`,
   cdata = UUID броска. Истёкший/повторный/поддельный токен не пропускается.
 - Таймаут Siteverify 5 с, RPC 8 с. Без конфигурации/сервиса защиты — отказ, без bypass.
@@ -20,8 +23,9 @@ Gateway передаётся через `p_gateway_secret`, как в текущ
   разблокируют UI для ручного повтора. Токен не хранится в local/sessionStorage.
 - Потерян ответ: прежний request_id + свежий Turnstile-токен. Отказ CAPTCHA на повторе
   не стирает pending UUID ранее неопределённого запроса. Анимация только после RPC.
-- `GET /api/public-config`: только публичный sitekey, `no-store`. Чтение и Realtime
-  не проходят CAPTCHA/rate limiter бросков.
+- `GET /api/client-config`: только публичный sitekey, `no-store`. Чтение и Realtime
+  не проходят CAPTCHA/rate limiter бросков. Endpoint не зависит от наличия приватных
+  secrets/limiter, но броски без них закрыты. Wrangler vars сами не попадают в static JS.
 
 ## Границы защиты
 
@@ -40,8 +44,9 @@ PR не меняет удалённые grants и не считает их ав�
 
 ## Перед merge / deployment
 
-Sitekey в wrangler.jsonc намеренно пустой; production bypass и тестовых ключей нет.
-Не вливать PR, пока не готовы ключи и live preview-проверки.
+В wrangler.jsonc сохранены предоставленные публичные sitekeys production и preview.
+Они не подтверждают наличие соответствующих secret keys или настройки hostname widget.
+Не вливать PR, пока не готовы секреты и live preview-проверки. Bypass нет.
 
 1. Создать Cloudflare Turnstile **Managed** widget. Разрешить точные hostname
    production (`burmalda.d-a-shahov1.workers.dev`) и выбранного preview. Не включать
@@ -72,7 +77,9 @@ Sitekey в wrangler.jsonc намеренно пустой; production bypass и 
    Pending UUID + новый токен должны давать replay без дополнительного grain.
 7. Негативные проверки: отсутствующий/повторный токен, неверные hostname/action/cdata,
    невалидный JWT → нет нового grain. Для rate limit — 31 запрос с ОТСУТСТВУЮЩИМ
-   токеном за минуту с одного IP в preview: ожидается 429 + Retry-After. Не делать
+   токеном за минуту с одного IP в preview: ожидается 429 RATE_LIMITED + Retry-After: 60.
+   Unit-тест точно проверяет 30 × 403, затем 429 на mock limiter; в Cloudflare лимит
+   приблизительный, поэтому это не гарантия точного номера отклонённого запроса. Не делать
    31 настоящий бросок и не проводить нагрузочный тест production.
 8. Сравнить latency: challenge отдельно, Network Siteverify+RPC и confirmed→UI.
    Прежняя click→confirmed не гарантируется: теперь есть проверка Siteverify.
@@ -86,6 +93,18 @@ SQL не меняется. Откат Worker+frontend на прежнюю сов
 возможен, но снимает Turnstile/IP-защиту: выполнять только осознанно и согласованно.
 Не открывать прямой Supabase RPC и не ослаблять RLS/grants. Предпочтительно исправить
 конфигурацию: до исправления броски fail closed, чтение остаётся доступным.
+
+## Проверено локально (2026-09-26)
+
+- 35 unit-тестов и 14 browser-тестов пройдены; lint, JS syntax/DOM checks,
+  `git diff --check` и Wrangler deploy dry-run — без ошибок.
+- Через `wrangler dev --local`: `/api/client-config` → 200 и только sitekey;
+  31 POST с валидным UUID, фиктивным Bearer и без Turnstile token → 30 ответов
+  403 TURNSTILE_REQUIRED, затем 429 RATE_LIMITED, Retry-After: 60 и no-store.
+  Секреты локально не заданы: это также проверило порядок до security config.
+  Siteverify/Supabase RPC в этом сценарии не вызываются.
+- Это не live-проверка Cloudflare: hostname widgets, соответствие secret/sitekey,
+  настоящая CAPTCHA и поведение edge limiter ещё требуют проверки в preview.
 
 ## Источники
 

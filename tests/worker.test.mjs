@@ -7,7 +7,7 @@ const env = {
   SUPABASE_URL: 'https://example.supabase.co', SUPABASE_PUBLISHABLE_KEY: 'sb_publishable_test',
   SAND_WORKER_SECRET: 'test-worker-secret-that-is-longer-than-32-characters',
   TURNSTILE_SITE_KEY: 'test-public-site-key', TURNSTILE_SECRET_KEY: 'test-private-turnstile-key',
-  THROW_IP_LIMITER: { limit: async () => ({ success: true }) },
+  THROW_RATE_LIMITER: { limit: async () => ({ success: true }) },
   ASSETS: { fetch: async () => new Response('asset') },
 };
 const valid = { success: true, hostname: 'app.test', action: 'throw_grain', cdata: requestId };
@@ -37,9 +37,9 @@ test('success: edge rate limit → Siteverify → RPC, preserving user JWT and c
   const calls = stub(t);
   let key;
   const response = await worker.fetch(request({ ignored: 'not-forwarded' }), {
-    ...env, THROW_IP_LIMITER: { limit: async (input) => { key = input.key; assert.equal(calls.length, 0); return { success: true }; } },
+    ...env, THROW_RATE_LIMITER: { limit: async (input) => { key = input.key; assert.equal(calls.length, 0); return { success: true }; } },
   });
-  assert.equal(key, 'throw-grain:203.0.113.10');
+  assert.equal(key, 'throw:203.0.113.10');
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), result);
   assert.equal(response.headers.get('cache-control'), 'no-store');
@@ -60,12 +60,13 @@ test('IP throttle returns 429 + Retry-After before parsing, verification or RPC;
   const calls = stub(t);
   let key;
   const response = await worker.fetch(request('{broken', { 'x-forwarded-for': 'attacker' }), {
-    ...env, THROW_IP_LIMITER: { limit: async (input) => { key = input.key; return { success: false }; } },
+    ...env, THROW_RATE_LIMITER: { limit: async (input) => { key = input.key; return { success: false }; } },
   });
-  assert.equal(key, 'throw-grain:203.0.113.10');
+  assert.equal(key, 'throw:203.0.113.10');
   assert.equal(response.status, 429);
   assert.equal(response.headers.get('retry-after'), '60');
-  assert.equal((await response.json()).code, 'IP_RATE_LIMITED');
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  assert.equal((await response.json()).code, 'RATE_LIMITED');
   assert.equal(calls.length, 0);
 });
 
@@ -73,16 +74,62 @@ test('missing edge IP never falls back to user-provided X-Forwarded-For', async 
   const calls = stub(t);
   const req = request({}, { 'x-forwarded-for': '203.0.113.20' });
   req.headers.delete('cf-connecting-ip');
-  assert.equal((await worker.fetch(req, env)).status, 503);
+  let key;
+  const response = await worker.fetch(req, { ...env, THROW_RATE_LIMITER: {
+    limit: async (input) => { key = input.key; return { success: true }; },
+  } });
+  assert.equal(response.status, 200);
+  assert.equal(key, 'throw:unknown');
+  assert.equal('remoteip' in JSON.parse(calls[0].options.body), false);
+});
+
+test('31 missing-token requests hit ingress limiter before Turnstile and never call upstream', async (t) => {
+  const calls = stub(t);
+  let count = 0;
+  const limitedEnv = { ...env, THROW_RATE_LIMITER: { limit: async ({ key }) => {
+    assert.equal(key, 'throw:203.0.113.10');
+    return { success: ++count <= 30 };
+  } } };
+  for (let n = 1; n <= 31; n++) {
+    const response = await worker.fetch(request({ turnstile_token: undefined }), limitedEnv);
+    assert.equal(response.status, n <= 30 ? 403 : 429);
+    assert.equal((await response.json()).code, n <= 30 ? 'TURNSTILE_REQUIRED' : 'RATE_LIMITED');
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    if (n === 31) assert.equal(response.headers.get('retry-after'), '60');
+  }
+  assert.equal(count, 31);
+  assert.equal(calls.length, 0);
+});
+
+test('method → limiter → auth → JSON/UUID → token → security configuration ordering', async (t) => {
+  const calls = stub(t);
+  let count = 0;
+  // Missing secrets must not bypass the budget or mask malformed input.
+  const limitedEnv = { ...env, TURNSTILE_SECRET_KEY: '', SAND_WORKER_SECRET: '',
+    THROW_RATE_LIMITER: { limit: async () => ({ success: ++count <= 5 }) } };
+  for (const [req, status, code, expectedCount] of [
+    [request({}, {}, 'GET'), 405, 'METHOD_NOT_ALLOWED', 0],
+    [request('{broken', { authorization: '' }), 401, 'AUTH_REQUIRED', 1],
+    [request('{broken'), 400, 'INVALID_JSON', 2],
+    [request({ request_id: 'invalid', turnstile_token: '' }), 400, 'INVALID_REQUEST_ID', 3],
+    [request({ turnstile_token: '' }), 403, 'TURNSTILE_REQUIRED', 4],
+    [request(), 503, 'SECURITY_UNAVAILABLE', 5],
+    [request({}, { authorization: '' }), 429, 'RATE_LIMITED', 6],
+  ]) {
+    const response = await worker.fetch(req, limitedEnv);
+    assert.equal(response.status, status);
+    assert.equal((await response.json()).code, code);
+    assert.equal(count, expectedCount);
+  }
   assert.equal(calls.length, 0);
 });
 
 test('configuration and limiter failures fail closed', async (t) => {
   const calls = stub(t);
-  for (const missing of ['TURNSTILE_SITE_KEY', 'TURNSTILE_SECRET_KEY', 'THROW_IP_LIMITER', 'SAND_WORKER_SECRET']) {
+  for (const missing of ['TURNSTILE_SECRET_KEY', 'THROW_RATE_LIMITER', 'SAND_WORKER_SECRET']) {
     assert.equal((await worker.fetch(request(), { ...env, [missing]: undefined })).status, 503, missing);
   }
-  assert.equal((await worker.fetch(request(), { ...env, THROW_IP_LIMITER: { limit: async () => { throw new Error('down'); } } })).status, 503);
+  assert.equal((await worker.fetch(request(), { ...env, THROW_RATE_LIMITER: { limit: async () => { throw new Error('down'); } } })).status, 503);
   assert.equal(calls.length, 0);
 });
 
@@ -93,6 +140,7 @@ test('method, origin, auth, content-type, UUID, JSON and token rejected without 
     [request({}, { authorization: '' }), 401], [request({}, { 'content-type': 'text/plain' }), 415],
     [request({ request_id: 'not-uuid' }), 400], [request('{broken'), 400],
     [request({ turnstile_token: '' }), 403], [request({ turnstile_token: 123 }), 403],
+    [request({ turnstile_token: '   ' }), 403],
     [request({ turnstile_token: 'a'.repeat(2049) }), 403],
     [request('x'.repeat(4097), { 'content-length': '1' }), 413],
   ]) assert.equal((await worker.fetch(req, env)).status, expected);
@@ -152,12 +200,16 @@ test('upstream transport failure is ambiguous 502; fresh challenge can replay SA
   assert.equal(JSON.parse(retry[0].options.body).response, 'fresh-token');
 });
 
-test('public config exposes only sitekey; assets and read-only traffic are not rate limited', async () => {
+test('client config exposes only sitekey independently of private config; reads are not limited', async () => {
   const failingLimiter = { limit: () => { throw new Error('must not be called'); } };
-  const response = await worker.fetch(new Request('https://app.test/api/public-config'), { ...env, THROW_IP_LIMITER: failingLimiter });
+  const response = await worker.fetch(new Request('https://app.test/api/client-config'), { ...env, THROW_RATE_LIMITER: failingLimiter });
   assert.deepEqual(await response.json(), { turnstile_site_key: env.TURNSTILE_SITE_KEY });
   assert.equal(response.headers.get('cache-control'), 'no-store');
-  assert.equal((await worker.fetch(new Request('https://app.test/api/public-config'), { ...env, TURNSTILE_SITE_KEY: '' })).status, 503);
-  assert.equal(await (await worker.fetch(new Request('https://app.test/'), { ...env, THROW_IP_LIMITER: failingLimiter })).text(), 'asset');
+  const minimalConfig = await worker.fetch(new Request('https://app.test/api/client-config'), { TURNSTILE_SITE_KEY: 'public-only' });
+  assert.equal(minimalConfig.status, 200);
+  assert.deepEqual(await minimalConfig.json(), { turnstile_site_key: 'public-only' });
+  assert.equal((await worker.fetch(new Request('https://app.test/api/client-config', { method: 'POST' }), env)).status, 405);
+  assert.equal((await worker.fetch(new Request('https://app.test/api/client-config'), { ...env, TURNSTILE_SITE_KEY: '' })).status, 503);
+  assert.equal(await (await worker.fetch(new Request('https://app.test/'), { ...env, THROW_RATE_LIMITER: failingLimiter })).text(), 'asset');
   assert.equal((await worker.fetch(new Request('https://app.test/api/nope'), env)).status, 404);
 });

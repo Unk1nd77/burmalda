@@ -32,7 +32,7 @@ export function createTurnstile(container, status) {
   let prepared, active = false;
   const prepare = () => {
     prepared ??= (async () => {
-      const response = await fetch('/api/public-config', { signal: AbortSignal.timeout(10000), cache: 'no-store' });
+      const response = await fetch('/api/client-config', { signal: AbortSignal.timeout(10000), cache: 'no-store' });
       if (!response.ok) throw new Error('Проверка безопасности ещё не настроена. Попробуйте позже.');
       const config = await response.json();
       if (typeof config.turnstile_site_key !== 'string' || !config.turnstile_site_key) {

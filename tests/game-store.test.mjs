@@ -130,7 +130,7 @@ test('security failures during an ambiguous retry retain UUID across reload and 
   try {
     await second.start();
     for (const [code, status] of [['TURNSTILE_CLIENT_ERROR', 403], ['TURNSTILE_REJECTED', 403],
-      ['TURNSTILE_REQUIRED', 403], ['IP_RATE_LIMITED', 429], ['SECURITY_UNAVAILABLE', 503], ['PGRST301', 401]]) {
+      ['TURNSTILE_REQUIRED', 403], ['RATE_LIMITED', 429], ['SECURITY_UNAVAILABLE', 503], ['PGRST301', 401]]) {
       reply = { status, error: { code, message: 'Security check' } };
       await assert.rejects(second.throwGrain(), (error) => error.code === code && !error.ambiguous);
       assert.equal(second.pending.requestId, id);
