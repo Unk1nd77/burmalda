@@ -10,7 +10,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 function backend() {
   const state = {
     rounds: [openRound()], grains: [], signIns: 0, rpcCalls: [], sockets: [],
-    failNext: false, loseNext: false, lastRpcResponseAt: null, selectDelayOnce: 0,
+    failNext: false, loseNext: false, lastRpcResponseAt: null, selectDelayOnce: 0, selectsInFlight: 0,
     delays: { rpc: 0, realtime: 0, reconciliation: 0 },
   };
   state.broadcast = (grain = null) => {
@@ -76,7 +76,9 @@ function backend() {
       if (state.selectDelayOnce) {
         const wait = state.selectDelayOnce;
         state.selectDelayOnce = 0;
-        await sleep(wait);
+        state.selectsInFlight++;
+        try { await sleep(wait); }
+        finally { state.selectsInFlight--; }
       }
       let rows = [...state[table]];
       for (const [key, value] of target.searchParams) if (value.startsWith('eq.')) rows = rows.filter((r) => String(r[key]) === value.slice(3));
@@ -242,6 +244,38 @@ test('RPC 400ms updates core immediately; Realtime 700ms enriches metadata befor
   expect(timing.realtimeToUi).toBeGreaterThanOrEqual(0);
   expect(timing.realtimeToUi).toBeLessThan(100);
   expect(timing.reconcileDuration).toBeGreaterThanOrEqual(1400);
+});
+
+test('second client applies Realtime before delayed reconciliation finishes', async ({ page, context }) => {
+  const db = backend();
+  await db.mount(context);
+  await page.goto('/?debugTiming=1');
+  await expect(page.locator('#throwButton')).toBeEnabled();
+
+  db.selectDelayOnce = 1500;
+  const foreign = db.add();
+  db.broadcast(foreign);
+
+  await expect(page.locator('#grainCount')).toHaveText('1', { timeout: 500 });
+  await expect(page.locator('#activityList')).toContainText('<img src=x onerror=alert(1)>', { timeout: 500 });
+  await page.waitForTimeout(150);
+  expect(db.selectsInFlight).toBe(1);
+
+  const realtimeTiming = await page.evaluate(() => {
+    const trace = window.__sandJarTiming || [];
+    const appliedIndex = trace.findIndex((entry) => entry.name === 'realtime.ui-applied');
+    const received = appliedIndex < 0 ? null :
+      trace.slice(0, appliedIndex).findLast((entry) => entry.name === 'realtime.received')?.at ?? null;
+    const applied = appliedIndex < 0 ? null : trace[appliedIndex].at;
+    return { received, applied };
+  });
+  expect(realtimeTiming.received).not.toBeNull();
+  expect(realtimeTiming.applied - realtimeTiming.received).toBeLessThan(100);
+
+  await page.waitForTimeout(1500);
+  expect(db.selectsInFlight).toBe(0);
+  await expect(page.locator('#grainCount')).toHaveText('1');
+  expect(await page.locator('#activityList li').count()).toBe(1);
 });
 
 test('two users throwing nearly simultaneously stay deduplicated on both clients', async ({ browser }) => {
