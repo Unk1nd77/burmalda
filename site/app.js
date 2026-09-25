@@ -139,11 +139,12 @@ async function throwMine() {
     clearTimeout(cooldownTimer);
     cooldownTimer = setTimeout(() => { coolingDown = false; updateButton(); }, 2000);
     // Reconciliation is a safety net, not part of the confirmed throw latency.
-    void refresh();
+    // Route it through the same scheduler as Realtime so duplicate requests coalesce.
+    store.scheduleRefresh(0);
     return result;
   } catch (error) {
     showToast(error.message || 'Не удалось отправить бросок.');
-    void refresh();
+    store?.scheduleRefresh(0);
   } finally { busy = false; updateButton(); }
 }
 
