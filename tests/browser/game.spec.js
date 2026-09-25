@@ -5,15 +5,30 @@ import { randomUUID } from 'node:crypto';
 const url = 'https://owxsetpqaonywaiwsnrb.supabase.co';
 const sdk = (await build({ stdin: { contents: "export { createClient } from '@supabase/supabase-js';", resolveDir: process.cwd() }, bundle: true, write: false, format: 'esm', platform: 'browser' })).outputFiles[0].text;
 const openRound = (id = 1) => ({ id, status: 'open', grain_count: 0, price_cents: 25, winner_grain: null, started_at: new Date().toISOString(), ended_at: null });
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function backend() {
-  const state = { rounds: [openRound()], grains: [], signIns: 0, rpcCalls: [], sockets: [], failNext: false, loseNext: false };
-  state.broadcast = () => {
-    for (const { ws, topic, joinRef } of state.sockets) {
-      ws.send(JSON.stringify([joinRef, null, topic, 'postgres_changes', { ids: [1], data: {
-        schema: 'public', table: 'rounds', type: 'UPDATE', record: state.rounds[0], old_record: {}, columns: [], commit_timestamp: new Date().toISOString(),
-      } }]));
-    }
+  const state = {
+    rounds: [openRound()], grains: [], signIns: 0, rpcCalls: [], sockets: [],
+    failNext: false, loseNext: false, lastRpcResponseAt: null, selectDelayOnce: 0, selectsInFlight: 0,
+    delays: { rpc: 0, realtime: 0, reconciliation: 0 },
+  };
+  state.broadcast = (grain = null) => {
+    const send = () => {
+      for (const { ws, topic, joinRef } of state.sockets) {
+        if (grain) {
+          ws.send(JSON.stringify([joinRef, null, topic, 'postgres_changes', { ids: [2], data: {
+            schema: 'public', table: 'grains', type: 'INSERT', record: grain, old_record: {}, columns: [], commit_timestamp: new Date().toISOString(),
+          } }]));
+        }
+        ws.send(JSON.stringify([joinRef, null, topic, 'postgres_changes', { ids: [1], data: {
+          schema: 'public', table: 'rounds', type: 'UPDATE', record: state.rounds.find((r) => r.id === (grain?.round_id ?? state.rounds[0].id)) ?? state.rounds[0],
+          old_record: {}, columns: [], commit_timestamp: new Date().toISOString(),
+        } }]));
+      }
+    };
+    if (state.delays.realtime) setTimeout(send, state.delays.realtime);
+    else send();
   };
   state.add = (userId = 'other', requestId = randomUUID()) => {
     const round = state.rounds.find((r) => r.status === 'open');
@@ -48,13 +63,23 @@ function backend() {
         const userId = JSON.parse(Buffer.from(request.headers().authorization.split('.')[1], 'base64url').toString()).sub;
         const existing = state.grains.find((g) => g.request_id === requestId && g.user_id === userId);
         const grain = existing || state.add(userId, requestId);
-        state.broadcast();
+        if (!existing) state.broadcast(grain);
         if (state.loseNext) { state.loseNext = false; return route.abort('connectionfailed'); }
+        if (state.delays.rpc) await sleep(state.delays.rpc);
+        state.selectDelayOnce = state.delays.reconciliation;
+        state.lastRpcResponseAt = Date.now();
         return respond({ round_id: grain.round_id, grain_number: grain.number, pot_cents: grain.number * 25,
           round_closed: grain.number === 500, winner_grain: state.rounds.find((r) => r.id === grain.round_id).winner_grain, replayed: !!existing });
       }
       const table = target.pathname.split('/').at(-1);
       if (!['rounds', 'grains'].includes(table)) throw new Error(`Unexpected Supabase request: ${target.pathname}`);
+      if (state.selectDelayOnce) {
+        const wait = state.selectDelayOnce;
+        state.selectDelayOnce = 0;
+        state.selectsInFlight++;
+        try { await sleep(wait); }
+        finally { state.selectsInFlight--; }
+      }
       let rows = [...state[table]];
       for (const [key, value] of target.searchParams) if (value.startsWith('eq.')) rows = rows.filter((r) => String(r[key]) === value.slice(3));
       const order = target.searchParams.get('order')?.split('.')[0];
@@ -77,13 +102,27 @@ function backend() {
   return state;
 }
 
-test('missing key: safe disabled UI without signup or fabricated game', async ({ page }) => {
+test('missing key: safe disabled UI without signup or fabricated game', async ({ page, context }) => {
   const errors = [];
+  let supabaseRequests = 0;
   page.on('pageerror', (error) => errors.push(error.message));
+
+  // The repository contains a real public publishable key. This test must create the
+  // missing-key condition explicitly instead of depending on repository configuration.
+  await context.route('**/supabase-config.js', (route) => route.fulfill({
+    contentType: 'text/javascript',
+    body: `export const SUPABASE_URL = '${url}'; export const SUPABASE_PUBLISHABLE_KEY = 'replace-me...';`,
+  }));
+  await context.route(url + '/**', (route) => {
+    supabaseRequests++;
+    return route.abort();
+  });
+
   await page.goto('/');
   await expect(page.locator('#statusHint')).toContainText('publishable key');
   await expect(page.locator('#throwButton')).toBeDisabled();
   await expect(page.locator('#potValue')).toHaveText('—');
+  expect(supabaseRequests).toBe(0);
   expect(errors).toEqual([]);
 });
 
@@ -118,11 +157,216 @@ test('real SDK: two visitors, Realtime, reload, failed RPC, idempotent retry and
   await expect(page.locator('#toast')).toContainText('повтор без второго');
   expect(db.rpcCalls.at(-1)).toBe(db.rpcCalls.at(-2));
   expect(db.grains.length).toBe(2);
-  db.add(); db.broadcast();
+  const foreign = db.add(); db.broadcast(foreign);
   await expect(page.locator('#activityList')).toContainText('<img src=x onerror=alert(1)>');
   expect(await page.locator('#activityList img').count()).toBe(0);
   expect(errors).toEqual([]);
   await a.close(); await b.close();
+});
+
+test('RPC 400ms updates core immediately; Realtime 700ms enriches metadata before 1500ms reconciliation', async ({ page, context }) => {
+  await context.addInitScript(() => {
+    const original = Worker.prototype.postMessage;
+    Worker.prototype.postMessage = function (message, ...rest) {
+      if (message?.type === 'add' && window.__fastPathTrace && window.__fastPathTrace.animationAt == null) {
+        window.__fastPathTrace.animationAt = Date.now();
+      }
+      return original.call(this, message, ...rest);
+    };
+  });
+  const db = backend();
+  await db.mount(context);
+  await page.goto('/?debugTiming=1');
+  await expect(page.locator('#throwButton')).toBeEnabled();
+
+  db.delays.rpc = 400;
+  db.delays.realtime = 700;
+  db.delays.reconciliation = 1500;
+
+  await page.evaluate(() => {
+    const trace = window.__fastPathTrace = {
+      started: Date.now(),
+      countAt: null,
+      activityAt: null,
+      animationAt: null,
+    };
+    const count = document.getElementById('grainCount');
+    const activity = document.getElementById('activityList');
+    const captureCount = () => {
+      if (trace.countAt == null && count.textContent.trim() === '1') trace.countAt = Date.now();
+    };
+    const captureActivity = () => {
+      if (trace.activityAt == null && activity.textContent.includes('Ваша песчинка')) trace.activityAt = Date.now();
+    };
+    new MutationObserver(captureCount).observe(count, { childList: true, subtree: true, characterData: true });
+    new MutationObserver(captureActivity).observe(activity, { childList: true, subtree: true, characterData: true });
+    document.getElementById('throwButton').click();
+  });
+
+  await expect(page.locator('#grainCount')).toHaveText('1', { timeout: 1000 });
+  await expect(page.locator('#potValue')).toHaveText('$0.25');
+  const coreTrace = await page.evaluate(() => window.__fastPathTrace);
+  expect(coreTrace.countAt).not.toBeNull();
+  expect(coreTrace.animationAt).not.toBeNull();
+  expect(coreTrace.countAt - db.lastRpcResponseAt).toBeGreaterThanOrEqual(0);
+  expect(coreTrace.countAt - db.lastRpcResponseAt).toBeLessThan(100);
+  expect(coreTrace.animationAt - db.lastRpcResponseAt).toBeGreaterThanOrEqual(0);
+  expect(coreTrace.animationAt - db.lastRpcResponseAt).toBeLessThan(100);
+  expect(await page.locator('#activityList li').count()).toBe(1);
+  await expect(page.locator('#activityList')).toContainText('В этом раунде пока нет бросков.');
+
+  await expect(page.locator('#activityList')).toContainText('Ваша песчинка', { timeout: 1300 });
+  const enrichedTrace = await page.evaluate(() => window.__fastPathTrace);
+  expect(enrichedTrace.activityAt).not.toBeNull();
+  expect(enrichedTrace.activityAt - enrichedTrace.started).toBeGreaterThanOrEqual(600);
+  expect(enrichedTrace.activityAt - enrichedTrace.started).toBeLessThan(1300);
+  expect(enrichedTrace.countAt).toBeLessThan(enrichedTrace.activityAt);
+  expect(enrichedTrace.animationAt).toBeLessThan(enrichedTrace.activityAt);
+  expect(await page.locator('#activityList time').getAttribute('datetime')).toBe(db.grains[0].created_at);
+
+  // The delayed reconciliation finishes later and must not duplicate core or metadata.
+  await page.waitForTimeout(1500);
+  await expect(page.locator('#grainCount')).toHaveText(String(db.rounds[0].grain_count));
+  await expect(page.locator('#potValue')).toHaveText('$0.25');
+  expect(await page.locator('#activityList li').count()).toBe(1);
+  expect(await page.locator('#myList li').count()).toBe(1);
+  await expect(page.locator('#myCountBadge')).toHaveText('1');
+
+  const timing = await page.evaluate(() => {
+    const trace = window.__sandJarTiming || [];
+    const first = (name) => trace.find((entry) => entry.name === name)?.at ?? null;
+    const realtimeAppliedIndex = trace.findIndex((entry) => entry.name === 'realtime.ui-applied');
+    const realtimeReceived = realtimeAppliedIndex < 0 ? null :
+      trace.slice(0, realtimeAppliedIndex).findLast((entry) => entry.name === 'realtime.received')?.at ?? null;
+
+    const reconcileDurations = [];
+    let reconcileStartedAt = null;
+    for (const entry of trace) {
+      if (entry.name === 'reconcile.start') reconcileStartedAt = entry.at;
+      else if (entry.name === 'reconcile.end' && reconcileStartedAt != null) {
+        reconcileDurations.push(entry.at - reconcileStartedAt);
+        reconcileStartedAt = null;
+      }
+    }
+
+    return {
+      names: trace.map((entry) => entry.name),
+      clickToRpc: first('throw.rpc-confirmed') - first('throw.click'),
+      rpcToUi: first('throw.ui-applied') - first('throw.rpc-confirmed'),
+      realtimeToUi: first('realtime.ui-applied') - realtimeReceived,
+      longestReconcileDuration: Math.max(0, ...reconcileDurations),
+    };
+  });
+  for (const name of [
+    'throw.click', 'throw.rpc-confirmed', 'throw.ui-applied',
+    'realtime.received', 'realtime.ui-applied', 'reconcile.start', 'reconcile.end',
+  ]) expect(timing.names).toContain(name);
+  expect(timing.clickToRpc).toBeGreaterThanOrEqual(350);
+  expect(timing.clickToRpc).toBeLessThan(900);
+  expect(timing.rpcToUi).toBeGreaterThanOrEqual(0);
+  expect(timing.rpcToUi).toBeLessThan(100);
+  expect(timing.realtimeToUi).toBeGreaterThanOrEqual(0);
+  expect(timing.realtimeToUi).toBeLessThan(100);
+  expect(timing.longestReconcileDuration).toBeGreaterThanOrEqual(1400);
+});
+
+test('own Realtime before RPC does not expose unconfirmed activity', async ({ page, context }) => {
+  const db = backend();
+  await db.mount(context);
+  await page.goto('/');
+  await expect(page.locator('#throwButton')).toBeEnabled();
+
+  db.delays.rpc = 400;
+  db.delays.realtime = 100;
+
+  await page.locator('#throwButton').click({ noWaitAfter: true });
+  await page.waitForTimeout(220);
+
+  // The DB INSERT has already arrived through Realtime, but this tab still waits for its RPC.
+  await expect(page.locator('#grainCount')).toHaveText('0');
+  await expect(page.locator('#activityList')).toContainText('В этом раунде пока нет бросков.');
+  expect(await page.locator('#myList li').count()).toBe(0);
+
+  await expect(page.locator('#grainCount')).toHaveText('1', { timeout: 500 });
+  await expect(page.locator('#potValue')).toHaveText('$0.25');
+  await expect(page.locator('#activityList')).toContainText('Ваша песчинка', { timeout: 500 });
+  expect(await page.locator('#activityList li').count()).toBe(1);
+  expect(await page.locator('#myList li').count()).toBe(1);
+});
+
+test('second client applies Realtime before delayed reconciliation finishes', async ({ page, context }) => {
+  const db = backend();
+  await db.mount(context);
+  await page.goto('/?debugTiming=1');
+  await expect(page.locator('#throwButton')).toBeEnabled();
+
+  db.selectDelayOnce = 1500;
+  const foreign = db.add();
+  db.broadcast(foreign);
+
+  await expect(page.locator('#grainCount')).toHaveText('1', { timeout: 500 });
+  await expect(page.locator('#activityList')).toContainText('<img src=x onerror=alert(1)>', { timeout: 500 });
+  await page.waitForTimeout(150);
+  expect(db.selectsInFlight).toBe(1);
+
+  const realtimeTiming = await page.evaluate(() => {
+    const trace = window.__sandJarTiming || [];
+    const appliedIndex = trace.findIndex((entry) => entry.name === 'realtime.ui-applied');
+    const received = appliedIndex < 0 ? null :
+      trace.slice(0, appliedIndex).findLast((entry) => entry.name === 'realtime.received')?.at ?? null;
+    const applied = appliedIndex < 0 ? null : trace[appliedIndex].at;
+    return { received, applied };
+  });
+  expect(realtimeTiming.received).not.toBeNull();
+  expect(realtimeTiming.applied - realtimeTiming.received).toBeLessThan(100);
+
+  await page.waitForTimeout(1500);
+  expect(db.selectsInFlight).toBe(0);
+  await expect(page.locator('#grainCount')).toHaveText('1');
+  expect(await page.locator('#activityList li').count()).toBe(1);
+});
+
+test('two users throwing nearly simultaneously stay deduplicated on both clients', async ({ browser }) => {
+  const db = backend();
+  const a = await browser.newContext(), b = await browser.newContext();
+  await db.mount(a); await db.mount(b);
+  const page = await a.newPage(), other = await b.newPage();
+  try {
+    await page.goto('/'); await other.goto('/');
+    await expect(page.locator('#throwButton')).toBeEnabled();
+    await expect(other.locator('#throwButton')).toBeEnabled();
+
+    await Promise.all([
+      page.locator('#throwButton').click(),
+      other.locator('#throwButton').click(),
+    ]);
+
+    await expect(page.locator('#grainCount')).toHaveText('2', { timeout: 4000 });
+    await expect(other.locator('#grainCount')).toHaveText('2', { timeout: 4000 });
+    await expect(page.locator('#myCountBadge')).toHaveText('1');
+    await expect(other.locator('#myCountBadge')).toHaveText('1');
+    expect(await page.locator('#activityList li').count()).toBe(2);
+    expect(await other.locator('#activityList li').count()).toBe(2);
+    expect(db.grains.length).toBe(2);
+  } finally {
+    await a.close(); await b.close();
+  }
+});
+
+test('online and visibility recovery reconcile changes missed by Realtime', async ({ page, context }) => {
+  const db = backend();
+  await db.mount(context);
+  await page.goto('/');
+  await expect(page.locator('#throwButton')).toBeEnabled();
+
+  db.add(); // Intentionally do not broadcast: simulate a missed Realtime event.
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect(page.locator('#grainCount')).toHaveText('1');
+
+  db.add();
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await expect(page.locator('#grainCount')).toHaveText('2');
+  expect(await page.locator('#activityList li').count()).toBe(2);
 });
 
 test('final throw keeps old round and DB winner visible before joining new round', async ({ page, context }) => {

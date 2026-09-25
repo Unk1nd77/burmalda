@@ -1,5 +1,7 @@
 import { ROUND_CAPACITY } from './game-store.js';
 
+const grainKey = (grain) => `${grain.round_id}:${grain.number}`;
+
 // Visual adapter only: never writes or derives game results from physics counts.
 export class SceneSync {
   constructor(scene, onReset = () => {}) {
@@ -28,19 +30,28 @@ export class SceneSync {
     this.round = round;
     if (!this.sameRound) {
       clearTimeout(this.settleTimer);
-      this.seen = new Set(grains.map((grain) => grain.request_id));
+      this.tipPending = false;
+      this.seen = new Set(grains.map(grainKey));
       this.reset(round);
       return;
     }
-    const fresh = grains.filter((grain) => !this.seen.has(grain.request_id) && grain.request_id !== pendingRequest);
+    const fresh = grains.filter((grain) => !this.seen.has(grainKey(grain)) && grain.request_id !== pendingRequest);
     for (const grain of fresh.slice().reverse()) {
-      this.seen.add(grain.request_id);
+      this.seen.add(grainKey(grain));
       if (fresh.length <= 20 && !this.scene.falling) this.scene.add(grain.user_id === userId);
     }
     if (round.status === 'tipped') {
       clearTimeout(this.settleTimer);
-      if (fresh.length > 20) this.reset(round);
-      else this.scene.tip();
+      const latestRowPresent = grains.some((grain) => grain.round_id === round.id && grain.number === round.grain_count);
+      // An own Realtime row can be buffered until its RPC confirms while a rounds UPDATE
+      // already exposes the tipped core state. Keep waiting across repeated tipped snapshots:
+      // tipping early would set scene.falling and prevent confirm() from animating grain #500.
+      if (!latestRowPresent) this.tipPending = true;
+      else if (fresh.length > 20) this.reset(round);
+      else {
+        this.tipPending = false;
+        this.scene.tip();
+      }
     } else if (previousCount !== round.grain_count) {
       clearTimeout(this.settleTimer);
       // Let one falling grain land, then reconcile the aggregate visual fill.
@@ -49,17 +60,29 @@ export class SceneSync {
   }
 
   confirm(response) {
-    if (this.round?.id !== response.round_id) { this.deferred = response; return; }
-    if (this.seen.has(response.request_id)) return;
-    this.seen.add(response.request_id);
-    if (!response.replayed && !this.scene.falling) this.scene.add(true);
+    const key = grainKey({ round_id: response.round_id, number: response.grain_number });
+    const seen = this.seen.has(key);
+    if (!seen) this.seen.add(key);
+    if (this.round?.id !== response.round_id) {
+      if (!seen) this.deferred = response;
+      return;
+    }
+    if (!seen && !response.replayed && !this.scene.falling) this.scene.add(true);
+    if (this.tipPending) {
+      this.tipPending = false;
+      this.scene.tip();
+    }
   }
 
   ready() {
     if (this.deferred && this.deferred.round_id === this.round?.id) {
+      this.seen.add(grainKey({ round_id: this.deferred.round_id, number: this.deferred.grain_number }));
       if (!this.deferred.replayed) this.scene.add(true);
       this.deferred = null;
     }
-    if (this.round?.status === 'tipped') this.scene.tip();
+    if (this.round?.status === 'tipped') {
+      this.tipPending = false;
+      this.scene.tip();
+    }
   }
 }

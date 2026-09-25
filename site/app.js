@@ -2,6 +2,7 @@ import { SandScene } from './sand-scene.js';
 import { getSupabaseClient } from './supabase-client.js';
 import { GameStore, ROUND_CAPACITY, potCents } from './game-store.js';
 import { SceneSync } from './scene-sync.js';
+import { timingMark } from './timing.js';
 
 const $ = (id) => document.getElementById(id);
 const money = (cents) => `$${(cents / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -127,20 +128,26 @@ async function refresh() {
 
 async function throwMine() {
   if ($('throwButton').disabled) return;
+  timingMark('throw.click');
   busy = true;
   updateButton();
   try {
     const result = await store.throwGrain();
     bridge.confirm(result); // Only after successful RPC, never optimistic.
+    // If our Realtime INSERT arrived before the RPC response, expose its real metadata only now,
+    // after core confirmation and the confirmed-grain animation have been applied.
+    store.flushDeferredOwnRealtime(result);
     showToast(`Песчинка #${result.grain_number} подтверждена${result.replayed ? ' · повтор без второго броска' : ''}`);
     coolingDown = true;
     clearTimeout(cooldownTimer);
     cooldownTimer = setTimeout(() => { coolingDown = false; updateButton(); }, 2000);
-    await refresh();
+    // Reconciliation is a safety net, not part of the confirmed throw latency.
+    // Route it through the same scheduler as Realtime so duplicate requests coalesce.
+    store.scheduleRefresh(0);
     return result;
   } catch (error) {
     showToast(error.message || 'Не удалось отправить бросок.');
-    await refresh();
+    store?.scheduleRefresh(0);
   } finally { busy = false; updateButton(); }
 }
 

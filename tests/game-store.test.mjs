@@ -4,6 +4,7 @@ import { GameStore, potCents } from '../site/game-store.js';
 import { SceneSync } from '../site/scene-sync.js';
 
 const round = (count = 0, id = 1) => ({ id, status: 'open', grain_count: count, price_cents: 25, winner_grain: null });
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const memory = () => {
   const values = new Map();
   return { getItem: (k) => values.get(k), setItem: (k, v) => values.set(k, v), removeItem: (k) => values.delete(k) };
@@ -22,9 +23,17 @@ function fakeClient(existingSession = true) {
         order: (k) => { order = k; return q; }, limit: (n) => { limit = n; return q; },
         single: () => { single = true; return q; }, maybeSingle: () => { single = true; return q; },
         then(resolve, reject) {
-          const rows = fake.rows[table].filter((r) => filters.every(([k, v]) => r[k] === v))
-            .sort((a, b) => b[order] - a[order]).slice(0, limit);
-          return Promise.resolve({ data: structuredClone(single ? rows[0] ?? null : rows) }).then(resolve, reject);
+          const execute = async () => {
+            if (fake.queryDelayOnce) {
+              const wait = fake.queryDelayOnce;
+              fake.queryDelayOnce = 0;
+              await sleep(wait);
+            }
+            const rows = fake.rows[table].filter((r) => filters.every(([k, v]) => r[k] === v))
+              .sort((a, b) => b[order] - a[order]).slice(0, limit);
+            return { data: structuredClone(single ? rows[0] ?? null : rows) };
+          };
+          return execute().then(resolve, reject);
         },
       };
       return q;
@@ -69,6 +78,17 @@ test('lost RPC response retains UUID across reload; replay does not create new r
     assert.equal(reply.request_id, id);
     assert.equal(client.requests[1].p_request_id, id);
     assert.equal(second.pending, null);
+    assert.equal(second.snapshot.grains.length, 0); // Replay core must not invent an activity row.
+
+    const real = {
+      id: 1, round_id: 1, number: 1, user_id: 'user', nickname: 'Игрок-сервер',
+      request_id: id, created_at: '2026-09-25T10:00:00.000Z',
+    };
+    const grainHandler = client.handlers.filter(({ filter }) => filter.table === 'grains').at(-1);
+    grainHandler.fn({ new: structuredClone(real) });
+    grainHandler.fn({ new: structuredClone(real) });
+    assert.equal(second.snapshot.grains.length, 1);
+    assert.deepEqual(second.snapshot.grains[0], real);
   } finally { second.dispose(); }
 });
 
@@ -84,8 +104,294 @@ test('double click guarded; no snapshot update while RPC is unconfirmed', async 
     client.rows.rounds[0].grain_count = 1;
     await store.refresh();
     assert.equal(store.snapshot.round.grain_count, 0);
-    resolve({ data: { round_id: 1, grain_number: 1 } });
+    resolve({ data: {
+      round_id: 1, grain_number: 1, pot_cents: 25,
+      round_closed: false, winner_grain: null, replayed: false,
+    }, status: 200 });
     await request;
+  } finally { store.dispose(); }
+});
+
+test('foreign Realtime INSERT is both core confirmation and metadata source', async () => {
+  const client = fakeClient();
+  const scene = { adds: 0, reset() {}, add() { this.adds++; }, tip() {} };
+  const bridge = new SceneSync(scene);
+  let store;
+  store = new GameStore(client, {
+    storage: memory(),
+    onSnapshot: (next) => bridge.update(next, store?.pending?.requestId),
+  });
+  await store.start();
+  try {
+    const foreign = {
+      id: 9, round_id: 1, number: 1, user_id: 'other', nickname: 'Другой игрок',
+      request_id: '22222222-2222-4222-8222-222222222222',
+      created_at: '2026-09-25T10:00:00.000Z',
+    };
+    client.rows.rounds[0].grain_count = 1;
+    client.rows.grains = [structuredClone(foreign)];
+    client.queryDelayOnce = 300;
+    client.handlers.find(({ filter }) => filter.table === 'grains').fn({ new: foreign });
+    assert.equal(store.snapshot.round.grain_count, 1);
+    assert.equal(potCents(store.snapshot.round), 25);
+    assert.equal(store.snapshot.grains.length, 1);
+    assert.equal(store.snapshot.grains[0].id, 9);
+    assert.equal(scene.adds, 1);
+
+    await sleep(120);
+    assert.ok(store.refreshPromise); // Slow reconciliation is in-flight after the UI already changed.
+    assert.equal(store.snapshot.round.grain_count, 1);
+    await store.refreshPromise;
+  } finally { store.dispose(); }
+});
+
+test('own Realtime arriving before RPC stays hidden until RPC confirmation', async () => {
+  const client = fakeClient();
+  const scene = { adds: 0, reset() {}, add() { this.adds++; }, tip() {} };
+  const bridge = new SceneSync(scene);
+  let store;
+  store = new GameStore(client, {
+    storage: memory(),
+    onSnapshot: (next) => bridge.update(next, store?.pending?.requestId),
+  });
+  await store.start();
+
+  let rpcResolve;
+  try {
+    client.rpc = (_name, args) => new Promise((resolve) => {
+      rpcResolve = resolve;
+      const grain = {
+        id: 1, round_id: 1, number: 1, user_id: 'user', nickname: 'Игрок-сервер',
+        request_id: args.p_request_id, created_at: '2026-09-25T10:00:00.000Z',
+      };
+      client.handlers.find(({ filter }) => filter.table === 'grains').fn({ new: structuredClone(grain) });
+    });
+
+    const pending = store.throwGrain();
+    await sleep(20);
+
+    // Realtime proves a DB row exists, but this tab's own throw is not confirmed until RPC resolves.
+    assert.equal(store.snapshot.round.grain_count, 0);
+    assert.equal(store.snapshot.grains.length, 0);
+    assert.equal(scene.adds, 0);
+
+    rpcResolve({ data: {
+      round_id: 1, grain_number: 1, pot_cents: 25,
+      round_closed: false, winner_grain: null, replayed: false,
+    }, status: 200 });
+
+    const response = await pending;
+    assert.equal(store.snapshot.round.grain_count, 1);
+    assert.equal(potCents(store.snapshot.round), 25);
+    assert.equal(store.snapshot.grains.length, 0);
+
+    bridge.confirm(response);
+    assert.equal(scene.adds, 1);
+    store.flushDeferredOwnRealtime(response);
+    assert.equal(store.snapshot.grains.length, 1);
+    assert.equal(store.snapshot.grains[0].nickname, 'Игрок-сервер');
+    assert.equal(scene.adds, 1);
+  } finally { store.dispose(); }
+});
+
+test('RPC core is immediate while Realtime enriches metadata before slow reconciliation', async () => {
+  const client = fakeClient();
+  const scene = { adds: 0, reset() {}, add() { this.adds++; }, tip() {} };
+  const bridge = new SceneSync(scene);
+  let store;
+  store = new GameStore(client, {
+    storage: memory(),
+    onSnapshot: (next) => bridge.update(next, store?.pending?.requestId),
+  });
+  await store.start();
+
+  let realtimeTimer;
+  try {
+    client.queryDelayOnce = 1500;
+    client.rpc = async (_name, args) => {
+      const grain = {
+        id: 1,
+        round_id: 1,
+        number: 1,
+        user_id: 'user',
+        nickname: 'Игрок-сервер',
+        request_id: args.p_request_id,
+        created_at: '2026-09-25T10:00:00.000Z',
+      };
+      realtimeTimer = setTimeout(() => {
+        client.handlers.find(({ filter }) => filter.table === 'grains').fn({ new: structuredClone(grain) });
+      }, 700);
+      await sleep(400);
+      client.rows.rounds[0].grain_count = 1;
+      client.rows.grains = [grain];
+      return { data: {
+        round_id: 1,
+        grain_number: 1,
+        pot_cents: 25,
+        round_closed: false,
+        winner_grain: null,
+        replayed: false,
+      }, status: 200 };
+    };
+
+    const started = Date.now();
+    const response = await store.throwGrain();
+    const rpcElapsed = Date.now() - started;
+    assert.ok(rpcElapsed >= 350 && rpcElapsed < 900, `RPC fast path took ${rpcElapsed}ms`);
+
+    // Phase 1: core state is already visible, but no DB row was invented.
+    assert.equal(store.snapshot.round.grain_count, 1);
+    assert.equal(potCents(store.snapshot.round), 25);
+    assert.equal(store.snapshot.grains.length, 0);
+    bridge.confirm(response);
+    assert.equal(scene.adds, 1);
+
+    let reconciled = false;
+    const reconciliation = store.refresh().finally(() => { reconciled = true; });
+    const remaining = Math.max(0, 850 - (Date.now() - started));
+    await sleep(remaining);
+
+    // Phase 2: Realtime supplied the real row while SELECT is still delayed.
+    assert.equal(reconciled, false);
+    assert.equal(store.snapshot.grains.length, 1);
+    assert.equal(store.snapshot.grains[0].id, 1);
+    assert.equal(store.snapshot.grains[0].nickname, 'Игрок-сервер');
+    assert.equal(store.snapshot.grains[0].created_at, '2026-09-25T10:00:00.000Z');
+    assert.equal(scene.adds, 1);
+
+    await reconciliation;
+    assert.equal(store.snapshot.round.grain_count, client.rows.rounds[0].grain_count);
+    assert.deepEqual(store.snapshot.grains, client.rows.grains);
+    assert.equal(scene.adds, 1);
+  } finally {
+    clearTimeout(realtimeTimer);
+    store.dispose();
+  }
+});
+
+test('stale deferred round event cannot regress a newer RPC confirmation', async () => {
+  const client = fakeClient(), store = new GameStore(client, { storage: memory() });
+  await store.start();
+  try {
+    const roundHandler = client.handlers.find(({ filter }) => filter.table === 'rounds');
+    client.rpc = async () => {
+      roundHandler.fn({ new: { ...round(499, 1), status: 'open', winner_grain: null, ended_at: null } });
+      await sleep(20);
+      return { data: {
+        round_id: 1, grain_number: 500, pot_cents: 12500,
+        round_closed: true, winner_grain: 123, replayed: false,
+      }, status: 200 };
+    };
+    await store.throwGrain();
+    assert.equal(store.snapshot.round.grain_count, 500);
+    assert.equal(store.snapshot.round.status, 'tipped');
+    assert.equal(store.snapshot.round.winner_grain, 123);
+    assert.equal(potCents(store.snapshot.round), 12500);
+  } finally { store.dispose(); }
+});
+
+test('Realtime burst applies immediately and coalesces to one reconciliation', async () => {
+  const client = fakeClient(), store = new GameStore(client, { storage: memory() });
+  await store.start();
+  const originalRead = store.readSnapshot.bind(store);
+  let reads = 0;
+  store.readSnapshot = async () => { reads++; return originalRead(); };
+  try {
+    const rows = [1, 2, 3].map((number) => ({
+      id: number, round_id: 1, number, user_id: 'other', nickname: `Игрок-${number}`,
+      request_id: `00000000-0000-4000-8000-00000000000${number}`,
+      created_at: `2026-09-25T10:00:0${number}.000Z`,
+    }));
+    client.rows.rounds[0].grain_count = 3;
+    client.rows.grains = rows;
+    const handler = client.handlers.find(({ filter }) => filter.table === 'grains');
+    for (const row of rows) handler.fn({ new: structuredClone(row) });
+
+    assert.equal(store.snapshot.round.grain_count, 3);
+    assert.equal(store.snapshot.grains.length, 3);
+    await sleep(180);
+    assert.equal(reads, 1);
+    assert.equal(store.snapshot.grains.length, 3);
+  } finally { store.dispose(); }
+});
+
+test('grain-number gap triggers immediate reconciliation and restores missed metadata', async () => {
+  const client = fakeClient(), store = new GameStore(client, { storage: memory() });
+  await store.start();
+  try {
+    const rows = [1, 2, 3].map((number) => ({
+      id: number, round_id: 1, number, user_id: 'other', nickname: `Игрок-${number}`,
+      request_id: `10000000-0000-4000-8000-00000000000${number}`,
+      created_at: `2026-09-25T10:01:0${number}.000Z`,
+    }));
+    client.rows.rounds[0].grain_count = 3;
+    client.rows.grains = rows;
+    client.handlers.find(({ filter }) => filter.table === 'grains').fn({ new: structuredClone(rows[2]) });
+
+    // The confirmed #3 can advance core state immediately, while missing #1/#2 require recovery.
+    assert.equal(store.snapshot.round.grain_count, 3);
+    assert.deepEqual(store.snapshot.grains.map((g) => g.number), [3]);
+    await sleep(80);
+    await store.refreshPromise;
+    assert.deepEqual(store.snapshot.grains.map((g) => g.number), [3, 2, 1]);
+    assert.equal(store.snapshot.round.grain_count, 3);
+  } finally { store.dispose(); }
+});
+
+test('reconciliation corrects an artificially desynchronized local snapshot', async () => {
+  const client = fakeClient(), store = new GameStore(client, { storage: memory() });
+  await store.start();
+  try {
+    store.snapshot = {
+      ...store.snapshot,
+      round: { ...store.snapshot.round, grain_count: 7, pot_cents: 175 },
+      grains: [{ id: 99, round_id: 1, number: 7, user_id: 'ghost', nickname: 'ghost',
+        request_id: '99999999-9999-4999-8999-999999999999', created_at: '2026-09-25T10:02:00.000Z' }],
+    };
+    await store.refresh();
+    assert.equal(store.snapshot.round.grain_count, 0);
+    assert.equal(potCents(store.snapshot.round), 0);
+    assert.deepEqual(store.snapshot.grains, []);
+  } finally { store.dispose(); }
+});
+
+test('Realtime round close applies winner immediately and a new open round does not auto-switch view', async () => {
+  const client = fakeClient(), store = new GameStore(client, { storage: memory() });
+  await store.start();
+  try {
+    const roundHandler = client.handlers.find(({ filter }) => filter.table === 'rounds');
+    roundHandler.fn({ new: {
+      ...round(500, 1), status: 'tipped', winner_grain: 77,
+      ended_at: '2026-09-25T10:03:00.000Z',
+    } });
+    assert.equal(store.snapshot.round.id, 1);
+    assert.equal(store.snapshot.round.status, 'tipped');
+    assert.equal(store.snapshot.round.winner_grain, 77);
+    assert.equal(store.snapshot.round.ended_at, '2026-09-25T10:03:00.000Z');
+
+    roundHandler.fn({ new: round(0, 2) });
+    assert.equal(store.snapshot.round.id, 1);
+  } finally { store.dispose(); }
+});
+
+test('polling fallback reconciliation can recover state without Realtime delivery', async () => {
+  const statuses = [];
+  const client = fakeClient();
+  const store = new GameStore(client, { storage: memory(), onConnection: (status) => statuses.push(status) });
+  await store.start();
+  try {
+    client.subscription('CHANNEL_ERROR');
+    client.rows.rounds[0].grain_count = 1;
+    client.rows.grains = [{
+      id: 1, round_id: 1, number: 1, user_id: 'other', nickname: 'Polling',
+      request_id: '33333333-3333-4333-8333-333333333333', created_at: '2026-09-25T10:04:00.000Z',
+    }];
+    store.scheduleRefresh(0); // Same recovery path used by the 5-second fallback polling tick.
+    await sleep(40);
+    await store.refreshPromise;
+    assert.equal(store.snapshot.round.grain_count, 1);
+    assert.equal(store.snapshot.grains[0].nickname, 'Polling');
+    assert.ok(statuses.includes('polling'));
   } finally { store.dispose(); }
 });
 
@@ -127,15 +433,78 @@ test('physics uses independent population, no duplicate animation, and only DB c
   const response = { round_id: 1, request_id: 'request', grain_number: 1, replayed: false };
   bridge.confirm(response);
   bridge.confirm(response);
-  const updated = { ...initial, round: round(1), grains: [{ request_id: 'request', user_id: 'user' }] };
+  const updated = { ...initial, round: round(1), grains: [{ round_id: 1, number: 1, request_id: 'request', user_id: 'user' }] };
   bridge.update(updated);
   bridge.update(updated);
   assert.equal(scene.adds, 1);
   assert.equal(updated.round.grain_count, 1);
   assert.equal(scene.tips, 0);
-  bridge.update({ ...updated, round: { ...round(500), status: 'tipped', winner_grain: 123 } });
+  bridge.update({
+    ...updated,
+    round: { ...round(500), status: 'tipped', winner_grain: 123 },
+    grains: [...updated.grains, { round_id: 1, number: 500, request_id: 'other-500', user_id: 'other' }],
+  });
   assert.equal(scene.tips, 1);
   clearTimeout(bridge.settleTimer);
+});
+
+test('final RPC core animates grain before the tipped state is applied visually', () => {
+  const scene = { adds: 0, tips: 0, reset() {}, add() { this.adds++; }, tip() { this.tips++; } };
+  const bridge = new SceneSync(scene);
+  bridge.update({ round: round(499), grains: [], userId: 'user' });
+  bridge.update({ round: { ...round(500), status: 'tipped', winner_grain: 123 }, grains: [], userId: 'user' });
+  assert.equal(scene.adds, 0);
+  assert.equal(scene.tips, 0);
+  bridge.confirm({ round_id: 1, grain_number: 500, replayed: false });
+  assert.equal(scene.adds, 1);
+  assert.equal(scene.tips, 1);
+});
+
+test('repeated tipped snapshots without final row preserve pending tip until confirm', () => {
+  const scene = {
+    falling: false, adds: 0, tips: 0,
+    reset() {},
+    add() { if (!this.falling) this.adds++; },
+    tip() {
+      if (this.falling) return;
+      this.falling = true;
+      this.tips++;
+    },
+  };
+  const bridge = new SceneSync(scene);
+  bridge.update({ round: round(499), grains: [], userId: 'user' });
+
+  const tippedWithoutFinalRow = {
+    round: { ...round(500), status: 'tipped', winner_grain: 123 },
+    grains: [],
+    userId: 'user',
+  };
+  bridge.update(tippedWithoutFinalRow);
+  assert.equal(bridge.tipPending, true);
+  assert.equal(scene.tips, 0);
+
+  // A second tipped snapshot with the same count used to clear tipPending and tip too early.
+  bridge.update(tippedWithoutFinalRow);
+  assert.equal(bridge.tipPending, true);
+  assert.equal(scene.tips, 0);
+  assert.equal(scene.adds, 0);
+
+  const response = { round_id: 1, grain_number: 500, replayed: false };
+  bridge.confirm(response);
+  assert.equal(scene.adds, 1);
+  assert.equal(scene.tips, 1);
+  assert.equal(bridge.tipPending, false);
+
+  // Later metadata enrichment contains the real row; SandScene.tip() stays idempotent.
+  bridge.update({
+    ...tippedWithoutFinalRow,
+    grains: [{
+      id: 500, round_id: 1, number: 500, user_id: 'user', nickname: 'Игрок',
+      request_id: 'final-request', created_at: '2026-09-25T10:05:00.000Z',
+    }],
+  });
+  assert.equal(scene.adds, 1);
+  assert.equal(scene.tips, 1);
 });
 
 test('failed pending own request cannot animate from a realtime snapshot', () => {
@@ -143,7 +512,7 @@ test('failed pending own request cannot animate from a realtime snapshot', () =>
   const bridge = new SceneSync(scene);
   assert.doesNotThrow(() => bridge.ready()); // First empty worker reset precedes DB load.
   bridge.update({ round: round(), grains: [], userId: 'user' });
-  bridge.update({ round: round(1), grains: [{ request_id: 'pending', user_id: 'user' }], userId: 'user' }, 'pending');
+  bridge.update({ round: round(1), grains: [{ round_id: 1, number: 1, request_id: 'pending', user_id: 'user' }], userId: 'user' }, 'pending');
   assert.equal(scene.adds, 0);
   clearTimeout(bridge.settleTimer);
 });
