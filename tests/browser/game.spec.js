@@ -10,8 +10,8 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 function backend() {
   const state = {
     rounds: [openRound()], grains: [], signIns: 0, rpcCalls: [], sockets: [],
-    failNext: false, loseNext: false, lastRpcResponseAt: null,
-    delays: { rpc: 0, realtime: 0, selectOnce: 0 },
+    failNext: false, loseNext: false, lastRpcResponseAt: null, selectDelayOnce: 0,
+    delays: { rpc: 0, realtime: 0, reconciliation: 0 },
   };
   state.broadcast = (grain = null) => {
     const send = () => {
@@ -66,15 +66,16 @@ function backend() {
         if (!existing) state.broadcast(grain);
         if (state.loseNext) { state.loseNext = false; return route.abort('connectionfailed'); }
         if (state.delays.rpc) await sleep(state.delays.rpc);
+        state.selectDelayOnce = state.delays.reconciliation;
         state.lastRpcResponseAt = Date.now();
         return respond({ round_id: grain.round_id, grain_number: grain.number, pot_cents: grain.number * 25,
           round_closed: grain.number === 500, winner_grain: state.rounds.find((r) => r.id === grain.round_id).winner_grain, replayed: !!existing });
       }
       const table = target.pathname.split('/').at(-1);
       if (!['rounds', 'grains'].includes(table)) throw new Error(`Unexpected Supabase request: ${target.pathname}`);
-      if (state.delays.selectOnce) {
-        const wait = state.delays.selectOnce;
-        state.delays.selectOnce = 0;
+      if (state.selectDelayOnce) {
+        const wait = state.selectDelayOnce;
+        state.selectDelayOnce = 0;
         await sleep(wait);
       }
       let rows = [...state[table]];
@@ -164,7 +165,7 @@ test('RPC 400ms updates core immediately; Realtime 700ms enriches metadata befor
 
   db.delays.rpc = 400;
   db.delays.realtime = 700;
-  db.delays.selectOnce = 1500;
+  db.delays.reconciliation = 1500;
 
   await page.evaluate(() => {
     const trace = window.__fastPathTrace = {
