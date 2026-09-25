@@ -10,6 +10,29 @@ const roundFields = 'id,status,grain_count,price_cents,winner_grain,started_at,e
 const realtimeGrainSelect = ['id', 'round_id', 'number', 'nickname', 'created_at'];
 const grainKey = (roundId, number) => `${roundId}:${number}`;
 const validGrainNumber = (number) => Number.isInteger(number) && number > 0 && number <= ROUND_CAPACITY;
+const authoritativeCooldownMs = (payload, now = Date.now()) => {
+  const direct = Number(payload?.cooldown_remaining_ms ?? payload?.remaining_ms);
+  if (Number.isFinite(direct) && direct >= 0) return Math.ceil(direct);
+  const nextAllowedAt = Date.parse(payload?.next_allowed_at);
+  if (Number.isFinite(nextAllowedAt)) return Math.max(0, nextAllowedAt - now);
+  return null;
+};
+const cooldownFromError = (error, now = Date.now()) => {
+  let details = error?.details;
+  if (typeof details === 'string') {
+    try { details = JSON.parse(details); }
+    catch { details = null; }
+  }
+  return authoritativeCooldownMs(details, now);
+};
+const cooldownMessage = (remainingMs) => {
+  const seconds = Math.max(1, Math.ceil(remainingMs / 1000));
+  const mod10 = seconds % 10;
+  const mod100 = seconds % 100;
+  const unit = mod10 === 1 && mod100 !== 11 ? 'секунду' :
+    mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14) ? 'секунды' : 'секунд';
+  return `Между бросками нужно подождать ещё ${seconds} ${unit}.`;
+};
 const sameRound = (a, b) => a?.id === b?.id && a?.status === b?.status &&
   a?.grain_count === b?.grain_count && a?.price_cents === b?.price_cents &&
   a?.winner_grain === b?.winner_grain && a?.started_at === b?.started_at &&
@@ -30,7 +53,6 @@ export class GameStore {
     onConnection = () => {},
     throwRequest = null,
     cooldownStorage = null,
-    cooldownMs = 2000,
   } = {}) {
     this.client = client;
     this.storage = storage;
@@ -43,7 +65,6 @@ export class GameStore {
       try { this.cooldownStorage = globalThis.localStorage; }
       catch { this.cooldownStorage = null; }
     }
-    this.cooldownMs = cooldownMs;
     this.watchId = null;
     this.revision = 0;
     this.snapshot = null;
@@ -461,8 +482,11 @@ export class GameStore {
     }
   }
 
-  markCooldown(now = Date.now()) {
-    const until = now + this.cooldownMs;
+  markCooldown(durationMs, now = Date.now()) {
+    const duration = Number(durationMs);
+    const currentUntil = now + this.cooldownRemainingMs(now);
+    if (!Number.isFinite(duration) || duration <= 0) return currentUntil;
+    const until = Math.max(currentUntil, now + Math.ceil(duration));
     try { this.cooldownStorage?.setItem(this.cooldownKey, String(until)); }
     catch { /* Server rate-limit remains the final fallback. */ }
     return until;
@@ -490,14 +514,16 @@ export class GameStore {
 
   async throwGrainLocked() {
     const retryingAmbiguousRequest = Boolean(this.pending);
-    if (!retryingAmbiguousRequest && this.cooldownRemainingMs() > 0) {
+    const localCooldownMs = this.cooldownRemainingMs();
+    if (!retryingAmbiguousRequest && localCooldownMs > 0) {
       // A different tab for the same anonymous auth session may have thrown
       // while this tab waited for the cross-tab Web Lock.
       this.flushDeferredRealtime();
-      const cooldownError = new Error('Между бросками нужно подождать 2 секунды.');
+      const cooldownError = new Error(cooldownMessage(localCooldownMs));
       cooldownError.code = 'LOCAL_COOLDOWN';
       cooldownError.status = 429;
       cooldownError.ambiguous = false;
+      cooldownError.cooldownMs = localCooldownMs;
       throw cooldownError;
     }
 
@@ -515,22 +541,27 @@ export class GameStore {
 
     if (error) {
       const hardFailure = status >= 400 && status < 500 && status !== 408 && status !== 429;
-      if (error.code === 'P0001') this.markCooldown();
+      const serverCooldownMs = error.code === 'P0001' ? cooldownFromError(error) : null;
+      if (serverCooldownMs != null && serverCooldownMs > 0) this.markCooldown(serverCooldownMs);
       if (hardFailure) {
         this.clearPending();
         // A definite failure means none of the buffered rows can be ours.
         this.flushDeferredRealtime();
       }
-      const failure = new Error(error.code === 'P0001' ? 'Между бросками нужно подождать 2 секунды.' :
-        'Бросок не подтверждён. Нажмите ещё раз, чтобы безопасно повторить запрос.');
+      const failure = new Error(error.code === 'P0001'
+        ? (serverCooldownMs != null ? cooldownMessage(serverCooldownMs) : 'Между бросками нужно немного подождать.')
+        : 'Бросок не подтверждён. Нажмите ещё раз, чтобы безопасно повторить запрос.');
       failure.code = error.code || 'THROW_FAILED';
       failure.status = status;
       failure.ambiguous = status === 0 || status === 408 || status === 429 || status >= 500;
+      failure.cooldownMs = serverCooldownMs ?? 0;
       throw failure;
     }
 
+    const serverCooldownMs = authoritativeCooldownMs(data);
     if (!data?.round_id || !validGrainNumber(data.grain_number) ||
         !Number.isInteger(data.pot_cents) || data.pot_cents < 0 ||
+        serverCooldownMs == null ||
         (data.round_closed === true && !validGrainNumber(data.winner_grain))) {
       const failure = new Error('Неожиданный ответ throw_grain.');
       failure.code = 'INVALID_THROW_RESPONSE';
@@ -543,7 +574,7 @@ export class GameStore {
     const ownKey = grainKey(data.round_id, data.grain_number);
     this.confirmedOwnKeys.add(ownKey);
     this.clearPending();
-    this.markCooldown();
+    this.markCooldown(serverCooldownMs);
     this.watchId = data.round_id;
     const applied = this.applyRpcCore(data);
     if (!applied.applied) this.revision++;
