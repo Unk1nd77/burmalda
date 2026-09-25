@@ -145,7 +145,10 @@ async function refresh() {
 }
 
 async function throwMine({ propagate = false } = {}) {
-  if ($('throwButton').disabled) return null;
+  if ($('throwButton').disabled) {
+    if (propagate) throw new Error('Бросок сейчас недоступен.');
+    return null;
+  }
   timingMark('throw.click');
   busy = true;
   updateButton();
