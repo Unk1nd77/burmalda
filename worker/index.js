@@ -36,9 +36,8 @@ async function throwGrain(request, env) {
       apikey: env.SUPABASE_PUBLISHABLE_KEY,
       'content-type': 'application/json',
       accept: 'application/json',
-      'x-sand-worker-key': env.SAND_WORKER_SECRET,
     },
-    body: JSON.stringify({ p_request_id: requestId }),
+    body: JSON.stringify({ p_request_id: requestId, p_gateway_secret: env.SAND_WORKER_SECRET }),
   });
 
   const headers = new Headers();
