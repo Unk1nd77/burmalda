@@ -103,6 +103,20 @@ Privacy rollout специально разбит на две миграции.
 - Worker вызывает только `throw_grain(uuid, p_gateway_secret)`;
 - пользовательский Bearer JWT всё ещё определяет `auth.uid()`.
 
+### 007_progressive_throw_cooldown.sql — progressive anti-clicker policy
+
+Introduces the 2/4/8/15/30 second server-side cooldown tiers based on successful throws in the rolling one-minute window.
+
+### 008_authoritative_throw_cooldown.sql — authoritative cooldown contract
+
+- stores the accepted throw's `next_allowed_at` in private server state;
+- returns `cooldown_ms`, `cooldown_remaining_ms` and `next_allowed_at` on successful/replayed throws;
+- returns structured `remaining_ms` / `next_allowed_at` in the `P0001` error `DETAIL`;
+- keeps the Worker as a transparent pass-through, so cooldown metadata never needs to be duplicated in edge code;
+- lets all tabs persist the server-provided remaining duration in shared localStorage and display the same countdown.
+
+Apply 008 before deploying the frontend that requires the new cooldown response fields. The old frontend ignores the additive success fields and continues to work during the short rollout window.
+
 ### 004_restrict_grain_columns.sql — restrictive read phase
 
 Убирает table-level SELECT и возвращает authenticated только column-level SELECT на:
