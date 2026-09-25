@@ -365,7 +365,7 @@ export class GameStore {
       for (const grain of grains) {
         if (grain.is_mine === true) this.confirmedOwnKeys.add(grainKey(grain.round_id, grain.number));
       }
-      return { active: finalActive, round: verified, grains, previous, userId: this.userId };
+      return { active: finalActive, round: verified, grains, previous };
     }
 
     throw new Error('Раунд обновляется. Повторяем синхронизацию.');
@@ -462,7 +462,7 @@ export class GameStore {
       if (!applied.applied) this.revision++;
       timingMark('throw.ui-applied');
 
-      return { ...data, request_id: requestId };
+      return { ...data };
     } finally {
       this.inFlight = false;
       const deferredRound = this.deferredRealtimeRound;
