@@ -21,8 +21,12 @@ assert.ok(!/onlineCount|tipDemoButton|roundCountdown/.test(html), 'Fabricated de
 
 const privacyProjection = readFileSync('supabase/migrations/002_privacy_hardening.sql', 'utf8');
 const privacyRestriction = readFileSync('supabase/migrations/003_restrict_grain_columns.sql', 'utf8');
+const workerGateway = readFileSync('supabase/migrations/004_require_worker_gateway.sql', 'utf8');
 assert.match(privacyProjection, /list_public_grains/i);
 assert.doesNotMatch(privacyProjection, /REVOKE SELECT ON TABLE public\.grains/i);
 assert.match(privacyRestriction, /REVOKE SELECT ON TABLE public\.grains FROM anon, authenticated/i);
 assert.match(privacyRestriction, /GRANT SELECT \(id, round_id, number, nickname, created_at\)/i);
-console.log('Site/Worker syntax, DOM references and two-phase privacy migration contract: OK');
+assert.match(workerGateway, /x-sand-worker-key/i);
+assert.match(workerGateway, /vault\.decrypted_secrets/i);
+assert.match(workerGateway, /REVOKE EXECUTE ON FUNCTION sand_private\.throw_grain_impl/i);
+console.log('Site/Worker syntax, DOM references and staged security migration contract: OK');
