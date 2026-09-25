@@ -2,6 +2,7 @@ import { SandScene } from './sand-scene.js';
 import { getSupabaseClient } from './supabase-client.js';
 import { GameStore, ROUND_CAPACITY, potCents } from './game-store.js';
 import { SceneSync } from './scene-sync.js';
+import { timingMark } from './timing.js';
 
 const $ = (id) => document.getElementById(id);
 const money = (cents) => `$${(cents / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -127,6 +128,7 @@ async function refresh() {
 
 async function throwMine() {
   if ($('throwButton').disabled) return;
+  timingMark('throw.click');
   busy = true;
   updateButton();
   try {
