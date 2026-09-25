@@ -1,6 +1,6 @@
 import { timingMark } from './timing.js';
 
-// Contract: supabase/migrations/001_initial.sql + 002_privacy_hardening.sql.
+// Contract: 001_initial + 002_privacy_hardening + 008_authoritative_throw_cooldown.
 // This module never writes tables directly.
 export const ROUND_CAPACITY = 500;
 export const potCents = (round) => Number.isInteger(round.pot_cents)
