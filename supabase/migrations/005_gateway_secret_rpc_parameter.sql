@@ -1,8 +1,26 @@
--- Phase 3b additive: add a Worker-only RPC overload using a secret parameter.
--- Safe to apply while the current one-argument production path is still active.
--- The browser never receives p_gateway_secret; only the Cloudflare Worker sends it.
+-- Phase 3b additive recovery + Worker gateway overload.
+-- This supersedes the header transport introduced by 003.
+-- Safe to apply while the current one-argument production path is active.
 BEGIN;
 
+-- Restore the legacy one-argument path during staging. This keeps production
+-- available while the new Worker overload is tested against the same database.
+GRANT USAGE ON SCHEMA sand_private TO authenticated;
+GRANT EXECUTE ON FUNCTION sand_private.throw_grain_impl(uuid) TO authenticated;
+
+CREATE OR REPLACE FUNCTION public.throw_grain(p_request_id uuid)
+RETURNS jsonb
+LANGUAGE sql
+VOLATILE
+SECURITY INVOKER
+SET search_path = ''
+AS $$ SELECT sand_private.throw_grain_impl(p_request_id); $$;
+
+REVOKE ALL ON FUNCTION public.throw_grain(uuid) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.throw_grain(uuid) TO authenticated;
+
+-- Add the Worker-only overload. The browser never receives p_gateway_secret;
+-- only the Cloudflare Worker sends it while forwarding the real user JWT.
 CREATE OR REPLACE FUNCTION public.throw_grain(
   p_request_id uuid,
   p_gateway_secret text
