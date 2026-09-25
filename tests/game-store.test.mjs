@@ -209,6 +209,111 @@ test('RPC core is immediate while Realtime enriches metadata before slow reconci
   }
 });
 
+test('Realtime burst applies immediately and coalesces to one reconciliation', async () => {
+  const client = fakeClient(), store = new GameStore(client, { storage: memory() });
+  await store.start();
+  const originalRead = store.readSnapshot.bind(store);
+  let reads = 0;
+  store.readSnapshot = async () => { reads++; return originalRead(); };
+  try {
+    const rows = [1, 2, 3].map((number) => ({
+      id: number, round_id: 1, number, user_id: 'other', nickname: `Игрок-${number}`,
+      request_id: `00000000-0000-4000-8000-00000000000${number}`,
+      created_at: `2026-09-25T10:00:0${number}.000Z`,
+    }));
+    client.rows.rounds[0].grain_count = 3;
+    client.rows.grains = rows;
+    const handler = client.handlers.find(({ filter }) => filter.table === 'grains');
+    for (const row of rows) handler.fn({ new: structuredClone(row) });
+
+    assert.equal(store.snapshot.round.grain_count, 3);
+    assert.equal(store.snapshot.grains.length, 3);
+    await sleep(180);
+    assert.equal(reads, 1);
+    assert.equal(store.snapshot.grains.length, 3);
+  } finally { store.dispose(); }
+});
+
+test('grain-number gap triggers immediate reconciliation and restores missed metadata', async () => {
+  const client = fakeClient(), store = new GameStore(client, { storage: memory() });
+  await store.start();
+  try {
+    const rows = [1, 2, 3].map((number) => ({
+      id: number, round_id: 1, number, user_id: 'other', nickname: `Игрок-${number}`,
+      request_id: `10000000-0000-4000-8000-00000000000${number}`,
+      created_at: `2026-09-25T10:01:0${number}.000Z`,
+    }));
+    client.rows.rounds[0].grain_count = 3;
+    client.rows.grains = rows;
+    client.handlers.find(({ filter }) => filter.table === 'grains').fn({ new: structuredClone(rows[2]) });
+
+    // The confirmed #3 can advance core state immediately, while missing #1/#2 require recovery.
+    assert.equal(store.snapshot.round.grain_count, 3);
+    assert.deepEqual(store.snapshot.grains.map((g) => g.number), [3]);
+    await sleep(80);
+    await store.refreshPromise;
+    assert.deepEqual(store.snapshot.grains.map((g) => g.number), [3, 2, 1]);
+    assert.equal(store.snapshot.round.grain_count, 3);
+  } finally { store.dispose(); }
+});
+
+test('reconciliation corrects an artificially desynchronized local snapshot', async () => {
+  const client = fakeClient(), store = new GameStore(client, { storage: memory() });
+  await store.start();
+  try {
+    store.snapshot = {
+      ...store.snapshot,
+      round: { ...store.snapshot.round, grain_count: 7, pot_cents: 175 },
+      grains: [{ id: 99, round_id: 1, number: 7, user_id: 'ghost', nickname: 'ghost',
+        request_id: '99999999-9999-4999-8999-999999999999', created_at: '2026-09-25T10:02:00.000Z' }],
+    };
+    await store.refresh();
+    assert.equal(store.snapshot.round.grain_count, 0);
+    assert.equal(potCents(store.snapshot.round), 0);
+    assert.deepEqual(store.snapshot.grains, []);
+  } finally { store.dispose(); }
+});
+
+test('Realtime round close applies winner immediately and a new open round does not auto-switch view', async () => {
+  const client = fakeClient(), store = new GameStore(client, { storage: memory() });
+  await store.start();
+  try {
+    const roundHandler = client.handlers.find(({ filter }) => filter.table === 'rounds');
+    roundHandler.fn({ new: {
+      ...round(500, 1), status: 'tipped', winner_grain: 77,
+      ended_at: '2026-09-25T10:03:00.000Z',
+    } });
+    assert.equal(store.snapshot.round.id, 1);
+    assert.equal(store.snapshot.round.status, 'tipped');
+    assert.equal(store.snapshot.round.winner_grain, 77);
+    assert.equal(store.snapshot.round.ended_at, '2026-09-25T10:03:00.000Z');
+
+    roundHandler.fn({ new: round(0, 2) });
+    assert.equal(store.snapshot.round.id, 1);
+  } finally { store.dispose(); }
+});
+
+test('polling fallback reconciliation can recover state without Realtime delivery', async () => {
+  const statuses = [];
+  const client = fakeClient();
+  const store = new GameStore(client, { storage: memory(), onConnection: (status) => statuses.push(status) });
+  await store.start();
+  try {
+    client.subscription('CHANNEL_ERROR');
+    client.rows.rounds[0].grain_count = 1;
+    client.rows.grains = [{
+      id: 1, round_id: 1, number: 1, user_id: 'other', nickname: 'Polling',
+      request_id: '33333333-3333-4333-8333-333333333333', created_at: '2026-09-25T10:04:00.000Z',
+    }];
+    store.scheduleRefresh(0); // Same recovery path used by the 5-second fallback polling tick.
+    await sleep(40);
+    await store.refreshPromise;
+    assert.equal(store.snapshot.round.grain_count, 1);
+    assert.equal(store.snapshot.grains[0].nickname, 'Polling');
+    assert.ok(statuses.includes('polling'));
+  } finally { store.dispose(); }
+});
+
 test('500th grain preserves DB winner while new open round exists; next is read-only', async () => {
   const client = fakeClient(), store = new GameStore(client, { storage: memory() });
   await store.start();
