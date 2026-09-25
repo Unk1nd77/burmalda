@@ -102,13 +102,27 @@ function backend() {
   return state;
 }
 
-test('missing key: safe disabled UI without signup or fabricated game', async ({ page }) => {
+test('missing key: safe disabled UI without signup or fabricated game', async ({ page, context }) => {
   const errors = [];
+  let supabaseRequests = 0;
   page.on('pageerror', (error) => errors.push(error.message));
+
+  // The repository contains a real public publishable key. This test must create the
+  // missing-key condition explicitly instead of depending on repository configuration.
+  await context.route('**/supabase-config.js', (route) => route.fulfill({
+    contentType: 'text/javascript',
+    body: `export const SUPABASE_URL = '${url}'; export const SUPABASE_PUBLISHABLE_KEY = 'replace-me...';`,
+  }));
+  await context.route(url + '/**', (route) => {
+    supabaseRequests++;
+    return route.abort();
+  });
+
   await page.goto('/');
   await expect(page.locator('#statusHint')).toContainText('publishable key');
   await expect(page.locator('#throwButton')).toBeDisabled();
   await expect(page.locator('#potValue')).toHaveText('—');
+  expect(supabaseRequests).toBe(0);
   expect(errors).toEqual([]);
 });
 
@@ -221,16 +235,26 @@ test('RPC 400ms updates core immediately; Realtime 700ms enriches metadata befor
   const timing = await page.evaluate(() => {
     const trace = window.__sandJarTiming || [];
     const first = (name) => trace.find((entry) => entry.name === name)?.at ?? null;
-    const last = (name) => trace.findLast((entry) => entry.name === name)?.at ?? null;
     const realtimeAppliedIndex = trace.findIndex((entry) => entry.name === 'realtime.ui-applied');
     const realtimeReceived = realtimeAppliedIndex < 0 ? null :
       trace.slice(0, realtimeAppliedIndex).findLast((entry) => entry.name === 'realtime.received')?.at ?? null;
+
+    const reconcileDurations = [];
+    let reconcileStartedAt = null;
+    for (const entry of trace) {
+      if (entry.name === 'reconcile.start') reconcileStartedAt = entry.at;
+      else if (entry.name === 'reconcile.end' && reconcileStartedAt != null) {
+        reconcileDurations.push(entry.at - reconcileStartedAt);
+        reconcileStartedAt = null;
+      }
+    }
+
     return {
       names: trace.map((entry) => entry.name),
       clickToRpc: first('throw.rpc-confirmed') - first('throw.click'),
       rpcToUi: first('throw.ui-applied') - first('throw.rpc-confirmed'),
       realtimeToUi: first('realtime.ui-applied') - realtimeReceived,
-      reconcileDuration: last('reconcile.end') - last('reconcile.start'),
+      longestReconcileDuration: Math.max(0, ...reconcileDurations),
     };
   });
   for (const name of [
@@ -243,7 +267,7 @@ test('RPC 400ms updates core immediately; Realtime 700ms enriches metadata befor
   expect(timing.rpcToUi).toBeLessThan(100);
   expect(timing.realtimeToUi).toBeGreaterThanOrEqual(0);
   expect(timing.realtimeToUi).toBeLessThan(100);
-  expect(timing.reconcileDuration).toBeGreaterThanOrEqual(1400);
+  expect(timing.longestReconcileDuration).toBeGreaterThanOrEqual(1400);
 });
 
 test('own Realtime before RPC does not expose unconfirmed activity', async ({ page, context }) => {
