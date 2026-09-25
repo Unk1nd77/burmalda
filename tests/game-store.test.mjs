@@ -140,6 +140,55 @@ test('foreign Realtime INSERT is both core confirmation and metadata source', as
   } finally { store.dispose(); }
 });
 
+test('own Realtime arriving before RPC stays hidden until RPC confirmation', async () => {
+  const client = fakeClient();
+  const scene = { adds: 0, reset() {}, add() { this.adds++; }, tip() {} };
+  const bridge = new SceneSync(scene);
+  let store;
+  store = new GameStore(client, {
+    storage: memory(),
+    onSnapshot: (next) => bridge.update(next, store?.pending?.requestId),
+  });
+  await store.start();
+
+  let rpcResolve;
+  try {
+    client.rpc = (_name, args) => new Promise((resolve) => {
+      rpcResolve = resolve;
+      const grain = {
+        id: 1, round_id: 1, number: 1, user_id: 'user', nickname: 'Игрок-сервер',
+        request_id: args.p_request_id, created_at: '2026-09-25T10:00:00.000Z',
+      };
+      client.handlers.find(({ filter }) => filter.table === 'grains').fn({ new: structuredClone(grain) });
+    });
+
+    const pending = store.throwGrain();
+    await sleep(20);
+
+    // Realtime proves a DB row exists, but this tab's own throw is not confirmed until RPC resolves.
+    assert.equal(store.snapshot.round.grain_count, 0);
+    assert.equal(store.snapshot.grains.length, 0);
+    assert.equal(scene.adds, 0);
+
+    rpcResolve({ data: {
+      round_id: 1, grain_number: 1, pot_cents: 25,
+      round_closed: false, winner_grain: null, replayed: false,
+    }, status: 200 });
+
+    const response = await pending;
+    assert.equal(store.snapshot.round.grain_count, 1);
+    assert.equal(potCents(store.snapshot.round), 25);
+    assert.equal(store.snapshot.grains.length, 0);
+
+    bridge.confirm(response);
+    assert.equal(scene.adds, 1);
+    store.flushDeferredOwnRealtime(response);
+    assert.equal(store.snapshot.grains.length, 1);
+    assert.equal(store.snapshot.grains[0].nickname, 'Игрок-сервер');
+    assert.equal(scene.adds, 1);
+  } finally { store.dispose(); }
+});
+
 test('RPC core is immediate while Realtime enriches metadata before slow reconciliation', async () => {
   const client = fakeClient();
   const scene = { adds: 0, reset() {}, add() { this.adds++; }, tip() {} };
