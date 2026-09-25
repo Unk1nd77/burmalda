@@ -134,6 +134,9 @@ async function throwMine() {
   try {
     const result = await store.throwGrain();
     bridge.confirm(result); // Only after successful RPC, never optimistic.
+    // If our Realtime INSERT arrived before the RPC response, expose its real metadata only now,
+    // after core confirmation and the confirmed-grain animation have been applied.
+    store.flushDeferredOwnRealtime(result);
     showToast(`Песчинка #${result.grain_number} подтверждена${result.replayed ? ' · повтор без второго броска' : ''}`);
     coolingDown = true;
     clearTimeout(cooldownTimer);
