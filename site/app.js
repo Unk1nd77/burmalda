@@ -68,7 +68,7 @@ function renderHistory({ grains, round }) {
     $('activityList').append(li);
   }
   if (!grains.length) $('activityList').append(element('li', '', 'В этом раунде пока нет бросков.'));
-  const mine = grains.filter((grain) => grain.user_id === userId);
+  const mine = grains.filter((grain) => grain.is_mine === true);
   $('myList').replaceChildren();
   for (const grain of mine) {
     const li = document.createElement('li');
