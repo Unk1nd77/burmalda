@@ -1,7 +1,6 @@
 import { FLOOR, jarPose, innerRadius } from './sand-physics.mjs';
 export const CELL=.045;
 export const MAX_GRAINS=270000;
-export const CAPACITY=198000;
 const NX=224,NY=144,NZ=136,OX=-5.04,OZ=-3.06;
 const key=(x,y,z)=>x+NX*(y+NY*z);
 const sides=[[1,0],[-1,0],[0,1],[0,-1],[1,1],[-1,1],[1,-1],[-1,-1]];
@@ -71,19 +70,6 @@ export class CellularSand {
     if(y>=NY-1)return -1;
     this.count++;this.x[i]=x;this.y[i]=y;this.z[i]=z;this.phase[i]=0;
     this.grid[key(x,y,z)]=i+1;return i;
-  }
-  relocate(i) {
-    const [lx,ly,lz]=this.local(this.x[i],this.y[i],this.z[i]);
-    const y=Math.max(-1.5+CELL,ly),radius=innerRadius(y).radius-CELL;
-    const r=Math.hypot(lx,lz),ratio=Math.min(1,radius/Math.max(r,.0001));
-    const wx=this.pose.x+this.pose.c*lx*ratio-this.pose.s*y;
-    const wy=this.pose.y+this.pose.s*lx*ratio+this.pose.c*y;
-    const cx=Math.floor((wx-OX)/CELL),cy=Math.floor((wy-FLOOR)/CELL),cz=Math.floor((lz*ratio-OZ)/CELL);
-    for(let range=0;range<=4;range++)for(let dy=-range;dy<=range;dy++)
-      for(let dx=-range;dx<=range;dx++)for(let dz=-range;dz<=range;dz++) {
-        if(Math.max(Math.abs(dx),Math.abs(dy),Math.abs(dz))!==range)continue;
-        if(this.allowed(i,cx+dx,cy+dy,cz+dz)) {this.move(i,cx+dx,cy+dy,cz+dz);return;}
-      }
   }
   step(angle=this.pose.angle) {
     const rotating=Math.abs(angle-this.pose.angle)>.00001;
