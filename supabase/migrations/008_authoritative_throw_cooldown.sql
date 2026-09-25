@@ -112,10 +112,10 @@ BEGIN
     END IF;
   END IF;
 
-  v_remaining_ms := pg_catalog.greatest(
+  v_remaining_ms := GREATEST(
     0,
-    pg_catalog.ceil(
-      pg_catalog.extract(epoch FROM (v_next_allowed_at - v_now)) * 1000
+    CEIL(
+      EXTRACT(EPOCH FROM (v_next_allowed_at - v_now)) * 1000
     )::integer
   );
 
