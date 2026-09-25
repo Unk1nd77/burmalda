@@ -19,8 +19,10 @@ const ids = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map((match) => match[1
 for (const [, id] of app.matchAll(/\$\('([^']+)'\)/g)) assert.ok(ids.has(id), `Missing HTML element #${id}`);
 assert.ok(!/onlineCount|tipDemoButton|roundCountdown/.test(html), 'Fabricated demo controls must not return.');
 
-const privacyMigration = readFileSync('supabase/migrations/002_privacy_hardening.sql', 'utf8');
-assert.match(privacyMigration, /REVOKE SELECT ON TABLE public\.grains FROM anon, authenticated/i);
-assert.match(privacyMigration, /GRANT SELECT \(id, round_id, number, nickname, created_at\)/i);
-assert.match(privacyMigration, /list_public_grains/i);
-console.log('Site/Worker syntax, DOM references and privacy migration contract: OK');
+const privacyProjection = readFileSync('supabase/migrations/002_privacy_hardening.sql', 'utf8');
+const privacyRestriction = readFileSync('supabase/migrations/003_restrict_grain_columns.sql', 'utf8');
+assert.match(privacyProjection, /list_public_grains/i);
+assert.doesNotMatch(privacyProjection, /REVOKE SELECT ON TABLE public\.grains/i);
+assert.match(privacyRestriction, /REVOKE SELECT ON TABLE public\.grains FROM anon, authenticated/i);
+assert.match(privacyRestriction, /GRANT SELECT \(id, round_id, number, nickname, created_at\)/i);
+console.log('Site/Worker syntax, DOM references and two-phase privacy migration contract: OK');
