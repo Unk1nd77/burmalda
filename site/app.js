@@ -38,20 +38,22 @@ function syncCooldown() {
   if (remaining > 0) {
     cooldownTimer = setTimeout(() => {
       cooldownTimer = null;
-      updateButton();
-    }, remaining + 25);
+      syncCooldown();
+    }, Math.min(1000, remaining + 25));
   }
   updateButton();
 }
 
 function updateButton() {
-  const cooldownBlocked = cooldownRemainingMs() > 0 && !store?.pending;
+  const remaining = cooldownRemainingMs();
+  const cooldownBlocked = remaining > 0 && !store?.pending;
   const disabled = !store?.userId || !snapshot || !connected || busy || cooldownBlocked || !sceneReady || sceneFailed ||
     (snapshot.round.status !== 'open' && !store.pending);
   $('throwButton').disabled = disabled;
   $('modalThrow').disabled = disabled;
   $('throwButton').querySelector('strong').textContent = busy ? 'ОТПРАВЛЯЕМ…' :
-    store?.pending ? 'ПОВТОРИТЬ ЗАПРОС' : 'БРОСИТЬ ПЕСЧИНКУ';
+    store?.pending ? 'ПОВТОРИТЬ ЗАПРОС' :
+      cooldownBlocked ? `ПОДОЖДИТЕ ${Math.max(1, Math.ceil(remaining / 1000))} С` : 'БРОСИТЬ ПЕСЧИНКУ';
 }
 
 function connection(status) {
