@@ -3,8 +3,10 @@ import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY } from '../site/supabase-config.js';
 
-for (const file of readdirSync('site').filter((name) => /\.(m?js)$/.test(name))) {
-  execFileSync(process.execPath, ['--check', `site/${file}`], { stdio: 'inherit' });
+for (const directory of ['site', 'worker']) {
+  for (const file of readdirSync(directory).filter((name) => /\.(m?js)$/.test(name))) {
+    execFileSync(process.execPath, ['--check', `${directory}/${file}`], { stdio: 'inherit' });
+  }
 }
 assert.equal(SUPABASE_URL, 'https://owxsetpqaonywaiwsnrb.supabase.co');
 assert.ok(SUPABASE_PUBLISHABLE_KEY.startsWith('sb_publishable_'), 'Only a publishable browser key is allowed.');
@@ -16,4 +18,9 @@ const app = readFileSync('site/app.js', 'utf8');
 const ids = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map((match) => match[1]));
 for (const [, id] of app.matchAll(/\$\('([^']+)'\)/g)) assert.ok(ids.has(id), `Missing HTML element #${id}`);
 assert.ok(!/onlineCount|tipDemoButton|roundCountdown/.test(html), 'Fabricated demo controls must not return.');
-console.log('Site JavaScript syntax and DOM references: OK');
+
+const privacyMigration = readFileSync('supabase/migrations/002_privacy_hardening.sql', 'utf8');
+assert.match(privacyMigration, /REVOKE SELECT ON TABLE public\.grains FROM anon, authenticated/i);
+assert.match(privacyMigration, /GRANT SELECT \(id, round_id, number, nickname, created_at\)/i);
+assert.match(privacyMigration, /list_public_grains/i);
+console.log('Site/Worker syntax, DOM references and privacy migration contract: OK');
