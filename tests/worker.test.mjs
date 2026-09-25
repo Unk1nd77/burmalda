@@ -44,7 +44,7 @@ test('throw proxy fails closed when gateway secret is missing', async () => {
   assert.equal((await response.json()).code, 'GATEWAY_NOT_CONFIGURED');
 });
 
-test('throw proxy forwards only user auth, gateway secret, publishable key and request id', async () => {
+test('throw proxy forwards user auth, publishable key, request id and gateway secret in RPC body', async () => {
   const originalFetch = globalThis.fetch;
   let captured;
   globalThis.fetch = async (url, options) => {
@@ -65,8 +65,8 @@ test('throw proxy forwards only user auth, gateway secret, publishable key and r
     assert.equal(captured.url, 'https://example.supabase.co/rest/v1/rpc/throw_grain');
     assert.equal(captured.options.headers.authorization, 'Bearer user-jwt');
     assert.equal(captured.options.headers.apikey, 'sb_publishable_test');
-    assert.equal(captured.options.headers['x-sand-worker-key'], env.SAND_WORKER_SECRET);
-    assert.deepEqual(JSON.parse(captured.options.body), { p_request_id: requestId });
+    assert.equal(captured.options.headers['x-sand-worker-key'], undefined);
+    assert.deepEqual(JSON.parse(captured.options.body), { p_request_id: requestId, p_gateway_secret: env.SAND_WORKER_SECRET });
     assert.equal(response.headers.get('cache-control'), 'no-store');
   } finally {
     globalThis.fetch = originalFetch;
