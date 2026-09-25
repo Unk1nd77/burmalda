@@ -5,15 +5,30 @@ import { randomUUID } from 'node:crypto';
 const url = 'https://owxsetpqaonywaiwsnrb.supabase.co';
 const sdk = (await build({ stdin: { contents: "export { createClient } from '@supabase/supabase-js';", resolveDir: process.cwd() }, bundle: true, write: false, format: 'esm', platform: 'browser' })).outputFiles[0].text;
 const openRound = (id = 1) => ({ id, status: 'open', grain_count: 0, price_cents: 25, winner_grain: null, started_at: new Date().toISOString(), ended_at: null });
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function backend() {
-  const state = { rounds: [openRound()], grains: [], signIns: 0, rpcCalls: [], sockets: [], failNext: false, loseNext: false };
-  state.broadcast = () => {
-    for (const { ws, topic, joinRef } of state.sockets) {
-      ws.send(JSON.stringify([joinRef, null, topic, 'postgres_changes', { ids: [1], data: {
-        schema: 'public', table: 'rounds', type: 'UPDATE', record: state.rounds[0], old_record: {}, columns: [], commit_timestamp: new Date().toISOString(),
-      } }]));
-    }
+  const state = {
+    rounds: [openRound()], grains: [], signIns: 0, rpcCalls: [], sockets: [],
+    failNext: false, loseNext: false, lastRpcResponseAt: null,
+    delays: { rpc: 0, realtime: 0, selectOnce: 0 },
+  };
+  state.broadcast = (grain = null) => {
+    const send = () => {
+      for (const { ws, topic, joinRef } of state.sockets) {
+        if (grain) {
+          ws.send(JSON.stringify([joinRef, null, topic, 'postgres_changes', { ids: [2], data: {
+            schema: 'public', table: 'grains', type: 'INSERT', record: grain, old_record: {}, columns: [], commit_timestamp: new Date().toISOString(),
+          } }]));
+        }
+        ws.send(JSON.stringify([joinRef, null, topic, 'postgres_changes', { ids: [1], data: {
+          schema: 'public', table: 'rounds', type: 'UPDATE', record: state.rounds.find((r) => r.id === (grain?.round_id ?? state.rounds[0].id)) ?? state.rounds[0],
+          old_record: {}, columns: [], commit_timestamp: new Date().toISOString(),
+        } }]));
+      }
+    };
+    if (state.delays.realtime) setTimeout(send, state.delays.realtime);
+    else send();
   };
   state.add = (userId = 'other', requestId = randomUUID()) => {
     const round = state.rounds.find((r) => r.status === 'open');
@@ -48,13 +63,20 @@ function backend() {
         const userId = JSON.parse(Buffer.from(request.headers().authorization.split('.')[1], 'base64url').toString()).sub;
         const existing = state.grains.find((g) => g.request_id === requestId && g.user_id === userId);
         const grain = existing || state.add(userId, requestId);
-        state.broadcast();
+        if (!existing) state.broadcast(grain);
         if (state.loseNext) { state.loseNext = false; return route.abort('connectionfailed'); }
+        if (state.delays.rpc) await sleep(state.delays.rpc);
+        state.lastRpcResponseAt = Date.now();
         return respond({ round_id: grain.round_id, grain_number: grain.number, pot_cents: grain.number * 25,
           round_closed: grain.number === 500, winner_grain: state.rounds.find((r) => r.id === grain.round_id).winner_grain, replayed: !!existing });
       }
       const table = target.pathname.split('/').at(-1);
       if (!['rounds', 'grains'].includes(table)) throw new Error(`Unexpected Supabase request: ${target.pathname}`);
+      if (state.delays.selectOnce) {
+        const wait = state.delays.selectOnce;
+        state.delays.selectOnce = 0;
+        await sleep(wait);
+      }
       let rows = [...state[table]];
       for (const [key, value] of target.searchParams) if (value.startsWith('eq.')) rows = rows.filter((r) => String(r[key]) === value.slice(3));
       const order = target.searchParams.get('order')?.split('.')[0];
@@ -118,11 +140,80 @@ test('real SDK: two visitors, Realtime, reload, failed RPC, idempotent retry and
   await expect(page.locator('#toast')).toContainText('повтор без второго');
   expect(db.rpcCalls.at(-1)).toBe(db.rpcCalls.at(-2));
   expect(db.grains.length).toBe(2);
-  db.add(); db.broadcast();
+  const foreign = db.add(); db.broadcast(foreign);
   await expect(page.locator('#activityList')).toContainText('<img src=x onerror=alert(1)>');
   expect(await page.locator('#activityList img').count()).toBe(0);
   expect(errors).toEqual([]);
   await a.close(); await b.close();
+});
+
+test('RPC 400ms updates core immediately; Realtime 700ms enriches metadata before 1500ms reconciliation', async ({ page, context }) => {
+  await context.addInitScript(() => {
+    const original = Worker.prototype.postMessage;
+    Worker.prototype.postMessage = function (message, ...rest) {
+      if (message?.type === 'add' && window.__fastPathTrace && window.__fastPathTrace.animationAt == null) {
+        window.__fastPathTrace.animationAt = Date.now();
+      }
+      return original.call(this, message, ...rest);
+    };
+  });
+  const db = backend();
+  await db.mount(context);
+  await page.goto('/');
+  await expect(page.locator('#throwButton')).toBeEnabled();
+
+  db.delays.rpc = 400;
+  db.delays.realtime = 700;
+  db.delays.selectOnce = 1500;
+
+  await page.evaluate(() => {
+    const trace = window.__fastPathTrace = {
+      started: Date.now(),
+      countAt: null,
+      activityAt: null,
+      animationAt: null,
+    };
+    const count = document.getElementById('grainCount');
+    const activity = document.getElementById('activityList');
+    const captureCount = () => {
+      if (trace.countAt == null && count.textContent.trim() === '1') trace.countAt = Date.now();
+    };
+    const captureActivity = () => {
+      if (trace.activityAt == null && activity.textContent.includes('Ваша песчинка')) trace.activityAt = Date.now();
+    };
+    new MutationObserver(captureCount).observe(count, { childList: true, subtree: true, characterData: true });
+    new MutationObserver(captureActivity).observe(activity, { childList: true, subtree: true, characterData: true });
+    document.getElementById('throwButton').click();
+  });
+
+  await expect(page.locator('#grainCount')).toHaveText('1', { timeout: 1000 });
+  await expect(page.locator('#potValue')).toHaveText('$0.25');
+  const coreTrace = await page.evaluate(() => window.__fastPathTrace);
+  expect(coreTrace.countAt).not.toBeNull();
+  expect(coreTrace.animationAt).not.toBeNull();
+  expect(coreTrace.countAt - db.lastRpcResponseAt).toBeGreaterThanOrEqual(0);
+  expect(coreTrace.countAt - db.lastRpcResponseAt).toBeLessThan(100);
+  expect(coreTrace.animationAt - db.lastRpcResponseAt).toBeGreaterThanOrEqual(0);
+  expect(coreTrace.animationAt - db.lastRpcResponseAt).toBeLessThan(100);
+  expect(await page.locator('#activityList li').count()).toBe(1);
+  await expect(page.locator('#activityList')).toContainText('В этом раунде пока нет бросков.');
+
+  await expect(page.locator('#activityList')).toContainText('Ваша песчинка', { timeout: 1300 });
+  const enrichedTrace = await page.evaluate(() => window.__fastPathTrace);
+  expect(enrichedTrace.activityAt).not.toBeNull();
+  expect(enrichedTrace.activityAt - enrichedTrace.started).toBeGreaterThanOrEqual(600);
+  expect(enrichedTrace.activityAt - enrichedTrace.started).toBeLessThan(1300);
+  expect(enrichedTrace.countAt).toBeLessThan(enrichedTrace.activityAt);
+  expect(enrichedTrace.animationAt).toBeLessThan(enrichedTrace.activityAt);
+  expect(await page.locator('#activityList time').getAttribute('datetime')).toBe(db.grains[0].created_at);
+
+  // The delayed reconciliation finishes later and must not duplicate core or metadata.
+  await page.waitForTimeout(1500);
+  await expect(page.locator('#grainCount')).toHaveText(String(db.rounds[0].grain_count));
+  await expect(page.locator('#potValue')).toHaveText('$0.25');
+  expect(await page.locator('#activityList li').count()).toBe(1);
+  expect(await page.locator('#myList li').count()).toBe(1);
+  await expect(page.locator('#myCountBadge')).toHaveText('1');
 });
 
 test('final throw keeps old round and DB winner visible before joining new round', async ({ page, context }) => {
