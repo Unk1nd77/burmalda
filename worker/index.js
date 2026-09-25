@@ -8,12 +8,6 @@ const json = (body, status = 200) => new Response(JSON.stringify(body), {
   },
 });
 
-const secretFingerprint = async (secret) => {
-  const bytes = new TextEncoder().encode(secret || '');
-  const digest = await crypto.subtle.digest('SHA-256', bytes);
-  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
-};
-
 async function throwGrain(request, env) {
   if (request.method !== 'POST') return json({ code: 'METHOD_NOT_ALLOWED', message: 'POST required' }, 405);
 
@@ -55,12 +49,6 @@ async function throwGrain(request, env) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    if (url.pathname === '/api/_debug/secret-fingerprint') {
-      if (!url.hostname.startsWith('pr3-gateway-param-burmalda.')) {
-        return json({ code: 'NOT_FOUND', message: 'API route not found' }, 404);
-      }
-      return json({ fingerprint: await secretFingerprint(env.SAND_WORKER_SECRET) });
-    }
     if (url.pathname === '/api/throw-grain') return throwGrain(request, env);
     if (url.pathname.startsWith('/api/')) return json({ code: 'NOT_FOUND', message: 'API route not found' }, 404);
     return env.ASSETS.fetch(request);
