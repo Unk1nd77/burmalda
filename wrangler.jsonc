@@ -1,9 +1,18 @@
 {
   "name": "burmalda",
+  "main": "./worker/index.js",
   "compatibility_date": "2026-09-25",
+  "vars": {
+    "SUPABASE_URL": "https://owxsetpqaonywaiwsnrb.supabase.co",
+    "SUPABASE_PUBLISHABLE_KEY": "sb_publishable_pByrXo7IF8Y1-UvgV7QJFw_Y0xWymNt"
+  },
   "assets": {
     "directory": "./site",
-    "not_found_handling": "single-page-application"
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": [
+      "/api/*"
+    ]
   },
   "previews": {}
 }
