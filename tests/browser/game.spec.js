@@ -216,11 +216,32 @@ test('RPC 400ms updates core immediately; Realtime 700ms enriches metadata befor
   expect(await page.locator('#myList li').count()).toBe(1);
   await expect(page.locator('#myCountBadge')).toHaveText('1');
 
-  const timingNames = await page.evaluate(() => (window.__sandJarTiming || []).map((entry) => entry.name));
+  const timing = await page.evaluate(() => {
+    const trace = window.__sandJarTiming || [];
+    const first = (name) => trace.find((entry) => entry.name === name)?.at ?? null;
+    const last = (name) => trace.findLast((entry) => entry.name === name)?.at ?? null;
+    const realtimeAppliedIndex = trace.findIndex((entry) => entry.name === 'realtime.ui-applied');
+    const realtimeReceived = realtimeAppliedIndex < 0 ? null :
+      trace.slice(0, realtimeAppliedIndex).findLast((entry) => entry.name === 'realtime.received')?.at ?? null;
+    return {
+      names: trace.map((entry) => entry.name),
+      clickToRpc: first('throw.rpc-confirmed') - first('throw.click'),
+      rpcToUi: first('throw.ui-applied') - first('throw.rpc-confirmed'),
+      realtimeToUi: first('realtime.ui-applied') - realtimeReceived,
+      reconcileDuration: last('reconcile.end') - last('reconcile.start'),
+    };
+  });
   for (const name of [
     'throw.click', 'throw.rpc-confirmed', 'throw.ui-applied',
     'realtime.received', 'realtime.ui-applied', 'reconcile.start', 'reconcile.end',
-  ]) expect(timingNames).toContain(name);
+  ]) expect(timing.names).toContain(name);
+  expect(timing.clickToRpc).toBeGreaterThanOrEqual(350);
+  expect(timing.clickToRpc).toBeLessThan(900);
+  expect(timing.rpcToUi).toBeGreaterThanOrEqual(0);
+  expect(timing.rpcToUi).toBeLessThan(100);
+  expect(timing.realtimeToUi).toBeGreaterThanOrEqual(0);
+  expect(timing.realtimeToUi).toBeLessThan(100);
+  expect(timing.reconcileDuration).toBeGreaterThanOrEqual(1400);
 });
 
 test('two users throwing nearly simultaneously stay deduplicated on both clients', async ({ browser }) => {
