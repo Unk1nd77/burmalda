@@ -163,8 +163,19 @@ export class GameStore {
       return false;
     }
     const current = this.snapshot.round;
-    const round = { ...current, ...row };
-    if (Number.isInteger(row.grain_count)) round.pot_cents = row.grain_count * round.price_cents;
+    const nextCount = Number.isInteger(row.grain_count)
+      ? Math.max(current.grain_count, row.grain_count) : current.grain_count;
+    // Realtime delivery can be out of order. Never let an older round event undo a newer
+    // server-confirmed core state; full reconciliation is allowed to correct downward later.
+    const round = {
+      ...current,
+      ...row,
+      grain_count: nextCount,
+      status: current.status === 'tipped' || row.status === 'tipped' ? 'tipped' : current.status,
+      winner_grain: row.winner_grain ?? current.winner_grain,
+      ended_at: row.ended_at ?? current.ended_at,
+    };
+    round.pot_cents = nextCount * round.price_cents;
     const changed = !sameRound(current, round) ||
       current.price_cents !== round.price_cents || current.ended_at !== round.ended_at ||
       potCents(current) !== potCents(round);
