@@ -12,7 +12,7 @@ const json = (body, status = 200, headers = {}) => new Response(JSON.stringify(b
 const unavailable = () => json({ code: 'SECURITY_UNAVAILABLE', message: 'Проверка безопасности временно недоступна.' }, 503);
 
 const redactText = (value, sensitive = []) => {
-  let text = String(value ?? '').replace(/Bearer\\s+\\S+/gi, 'Bearer [REDACTED]');
+  let text = String(value ?? '').replace(/Bearer\s+\S+/gi, 'Bearer [REDACTED]');
   for (const item of sensitive) {
     if (typeof item === 'string' && item) text = text.split(item).join('[REDACTED]');
   }
