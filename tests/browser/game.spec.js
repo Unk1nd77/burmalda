@@ -88,7 +88,8 @@ function backend() {
       contentType: 'text/javascript', body: `
         let serial = 0;
         globalThis.turnstile = {
-          ready: fn => fn(), remove: () => {},
+          ready: () => { throw new Error('Turnstile ready() is invalid with async/defer loading'); },
+          remove: () => {},
           render: (container, options) => {
             globalThis.__challengeOptions = {action: options.action, cData: options.cData};
             const token = 'test-token-' + (++serial) + '-' + crypto.randomUUID() + '-' + options.cData;

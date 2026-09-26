@@ -18,7 +18,9 @@ function loadSdk() {
       script.src = SCRIPT_URL;
       script.async = true;
       script.onload = () => {
-        if (globalThis.turnstile) globalThis.turnstile.ready(() => finish());
+        // onload runs after this async script has executed. The real SDK rejects
+        // ready() for async/defer loading; it is only for synchronously loaded SDKs.
+        if (globalThis.turnstile) finish();
         else finish(new Error('Turnstile недоступен.'));
       };
       script.onerror = () => finish(new Error('Проверка безопасности заблокирована или нет связи.'));
