@@ -25,6 +25,10 @@ const cooldownFromError = (error, now = Date.now()) => {
   }
   return authoritativeCooldownMs(details, now);
 };
+const rateLimitMsFromError = (error) => {
+  const seconds = Number(error?.retry_after_seconds);
+  return Number.isFinite(seconds) && seconds >= 0 ? Math.ceil(seconds * 1000) : null;
+};
 const cooldownMessage = (remainingMs) => {
   const seconds = Math.max(1, Math.ceil(remainingMs / 1000));
   const mod10 = seconds % 10;
@@ -101,6 +105,7 @@ export class GameStore {
     this.userId = session.user.id;
     this.pendingKey = `sand-jar:pending:${this.userId}`;
     this.cooldownKey = `sand-jar:cooldown:${this.userId}`;
+    this.rateLimitKey = `sand-jar:rate-limit:${this.userId}`;
     try { this.pending = JSON.parse(this.storage?.getItem(this.pendingKey) || 'null'); }
     catch { this.pending = null; }
     if (this.pending && !/^[\da-f-]{36}$/i.test(this.pending.requestId)) this.pending = null;
@@ -488,7 +493,27 @@ export class GameStore {
     if (!Number.isFinite(duration) || duration <= 0) return currentUntil;
     const until = Math.max(currentUntil, now + Math.ceil(duration));
     try { this.cooldownStorage?.setItem(this.cooldownKey, String(until)); }
-    catch { /* Server rate-limit remains the final fallback. */ }
+    catch { /* Server cooldown remains the final fallback. */ }
+    return until;
+  }
+
+  rateLimitRemainingMs(now = Date.now()) {
+    if (!this.rateLimitKey || !this.cooldownStorage) return 0;
+    try {
+      const until = Number(this.cooldownStorage.getItem(this.rateLimitKey));
+      return Number.isFinite(until) ? Math.max(0, until - now) : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  markRateLimit(durationMs, now = Date.now()) {
+    const duration = Number(durationMs);
+    const currentUntil = now + this.rateLimitRemainingMs(now);
+    if (!Number.isFinite(duration) || duration <= 0) return currentUntil;
+    const until = Math.max(currentUntil, now + Math.ceil(duration));
+    try { this.cooldownStorage?.setItem(this.rateLimitKey, String(until)); }
+    catch { /* Edge rate limit remains authoritative. */ }
     return until;
   }
 
@@ -514,6 +539,17 @@ export class GameStore {
 
   async throwGrainLocked() {
     const retryingAmbiguousRequest = Boolean(this.pending);
+    const localRateLimitMs = this.rateLimitRemainingMs();
+    if (localRateLimitMs > 0) {
+      const rateLimitError = new Error(
+        `Слишком много запросов с этой сети. Повторите через ${Math.max(1, Math.ceil(localRateLimitMs / 1000))} с.`);
+      rateLimitError.code = 'LOCAL_RATE_LIMIT';
+      rateLimitError.status = 429;
+      rateLimitError.ambiguous = false;
+      rateLimitError.retryAfterMs = localRateLimitMs;
+      throw rateLimitError;
+    }
+
     const localCooldownMs = this.cooldownRemainingMs();
     if (!retryingAmbiguousRequest && localCooldownMs > 0) {
       // A different tab for the same anonymous auth session may have thrown
@@ -544,10 +580,13 @@ export class GameStore {
         'RATE_LIMITED', 'SECURITY_UNAVAILABLE'].includes(error.code);
       const hardFailure = status >= 400 && status < 500 && status !== 408 && status !== 429;
       const serverCooldownMs = error.code === 'P0001' ? cooldownFromError(error) : null;
+      const ingressRateLimitMs = error.code === 'RATE_LIMITED' ? rateLimitMsFromError(error) : null;
       if (serverCooldownMs != null && serverCooldownMs > 0) this.markCooldown(serverCooldownMs);
-      // A rejected retry (even an expired JWT) cannot disprove a previous commit.
-      // Keep that UUID through challenge/auth failures, including across reloads.
-      if (hardFailure && !retryingAmbiguousRequest) {
+      if (ingressRateLimitMs != null && ingressRateLimitMs > 0) this.markRateLimit(ingressRateLimitMs);
+      // A rejected retry cannot disprove a previous ambiguous commit, so preserve
+      // its UUID. A fresh request rejected by the edge rate limiter never reached
+      // Siteverify/RPC and can be discarded safely.
+      if ((hardFailure || error.code === 'RATE_LIMITED') && !retryingAmbiguousRequest) {
         this.clearPending();
         // A definite failure means none of the buffered rows can be ours.
         this.flushDeferredRealtime();
@@ -560,6 +599,7 @@ export class GameStore {
       failure.status = status;
       failure.ambiguous = !securityFailure && (status === 0 || status === 408 || status === 429 || status >= 500);
       failure.cooldownMs = serverCooldownMs ?? 0;
+      failure.retryAfterMs = ingressRateLimitMs ?? 0;
       throw failure;
     }
 

@@ -1,3 +1,16 @@
+const retryAfterSeconds = (response, payload, now = Date.now()) => {
+  const direct = Number(payload?.retry_after_seconds);
+  if (Number.isFinite(direct) && direct >= 0) return Math.ceil(direct);
+
+  const header = response.headers.get('retry-after');
+  if (!header) return null;
+  const seconds = Number(header);
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.ceil(seconds);
+
+  const at = Date.parse(header);
+  return Number.isFinite(at) ? Math.max(0, Math.ceil((at - now) / 1000)) : null;
+};
+
 export function createThrowRequest(client, challenge) {
   return async function throwRequest(requestId) {
     let token;
@@ -32,11 +45,11 @@ export function createThrowRequest(client, challenge) {
     catch { payload = null; }
 
     if (!response.ok) {
-      return {
-        data: null,
-        error: payload && typeof payload === 'object' ? payload : { message: `HTTP ${response.status}` },
-        status: response.status,
-      };
+      const normalizedError = payload && typeof payload === 'object'
+        ? { ...payload } : { message: `HTTP ${response.status}` };
+      const retryAfter = retryAfterSeconds(response, normalizedError);
+      if (retryAfter != null) normalizedError.retry_after_seconds = retryAfter;
+      return { data: null, error: normalizedError, status: response.status };
     }
     return { data: payload, error: null, status: response.status };
   };

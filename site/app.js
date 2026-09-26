@@ -34,9 +34,19 @@ function cooldownRemainingMs() {
   return store?.cooldownRemainingMs?.() ?? 0;
 }
 
+function rateLimitRemainingMs() {
+  return store?.rateLimitRemainingMs?.() ?? 0;
+}
+
+function submissionWaitRemainingMs() {
+  const ingress = rateLimitRemainingMs();
+  const dbCooldown = store?.pending ? 0 : cooldownRemainingMs();
+  return Math.max(ingress, dbCooldown);
+}
+
 function syncCooldown() {
   clearTimeout(cooldownTimer);
-  const remaining = cooldownRemainingMs();
+  const remaining = submissionWaitRemainingMs();
   if (remaining > 0) {
     cooldownTimer = setTimeout(() => {
       cooldownTimer = null;
@@ -47,15 +57,18 @@ function syncCooldown() {
 }
 
 function updateButton() {
-  const remaining = cooldownRemainingMs();
-  const cooldownBlocked = remaining > 0 && !store?.pending;
-  const disabled = !store?.userId || !snapshot || !connected || busy || cooldownBlocked || !sceneReady || sceneFailed ||
-    (snapshot.round.status !== 'open' && !store.pending);
+  const cooldownRemaining = cooldownRemainingMs();
+  const rateLimitRemaining = rateLimitRemainingMs();
+  const cooldownBlocked = cooldownRemaining > 0 && !store?.pending;
+  const rateLimitBlocked = rateLimitRemaining > 0;
+  const waitRemaining = Math.max(rateLimitRemaining, cooldownBlocked ? cooldownRemaining : 0);
+  const disabled = !store?.userId || !snapshot || !connected || busy || cooldownBlocked || rateLimitBlocked ||
+    !sceneReady || sceneFailed || (snapshot.round.status !== 'open' && !store.pending);
   $('throwButton').disabled = disabled;
   $('modalThrow').disabled = disabled;
   $('throwButton').querySelector('strong').textContent = busy ? 'ОТПРАВЛЯЕМ…' :
-    store?.pending ? 'ПОВТОРИТЬ ЗАПРОС' :
-      cooldownBlocked ? `ПОДОЖДИТЕ ${Math.max(1, Math.ceil(remaining / 1000))} С` : 'БРОСИТЬ ПЕСЧИНКУ';
+    waitRemaining > 0 ? `ПОДОЖДИТЕ ${Math.max(1, Math.ceil(waitRemaining / 1000))} С` :
+      store?.pending ? 'ПОВТОРИТЬ ЗАПРОС' : 'БРОСИТЬ ПЕСЧИНКУ';
 }
 
 function connection(status) {
@@ -210,7 +223,7 @@ $('notifyButton').addEventListener('click', () => {
 window.addEventListener('online', () => { if (store?.userId) void refresh(); else void initialize(); });
 window.addEventListener('offline', () => connection('offline'));
 window.addEventListener('storage', (event) => {
-  if (event.key && event.key === store?.cooldownKey) syncCooldown();
+  if (event.key && (event.key === store?.cooldownKey || event.key === store?.rateLimitKey)) syncCooldown();
 });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) void refresh(); });
 

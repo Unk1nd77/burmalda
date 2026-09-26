@@ -200,6 +200,45 @@ test('upstream transport failure is ambiguous 502; fresh challenge can replay SA
   assert.equal(JSON.parse(retry[0].options.body).response, 'fresh-token');
 });
 
+test('dependency failures log stable operation names while redacting request credentials and secrets', async (t) => {
+  const logs = [];
+  t.mock.method(console, 'error', (...args) => logs.push(args));
+  let mode = 'siteverify-network';
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    if (mode === 'siteverify-network') {
+      throw new Error(`siteverify ${env.TURNSTILE_SECRET_KEY} test-token`);
+    }
+    if (mode === 'siteverify-http') return new Response('do-not-log-body', { status: 502 });
+    if (String(url).includes('/siteverify')) return Response.json(valid);
+    throw new Error(`rpc ${env.SAND_WORKER_SECRET} Bearer user-jwt`);
+  });
+
+  const limiterResponse = await worker.fetch(request(), {
+    ...env,
+    THROW_RATE_LIMITER: { limit: async () => { throw new Error('limiter unavailable'); } },
+  });
+  assert.equal(limiterResponse.status, 503);
+
+  assert.equal((await worker.fetch(request(), env)).status, 503);
+  mode = 'siteverify-http';
+  assert.equal((await worker.fetch(request(), env)).status, 503);
+  mode = 'supabase-network';
+  assert.equal((await worker.fetch(request(), env)).status, 502);
+
+  const serialized = JSON.stringify(logs);
+  for (const operation of [
+    'rate_limiter.limit',
+    'turnstile.siteverify.fetch',
+    'turnstile.siteverify.http',
+    'supabase.throw_grain.fetch',
+  ]) assert.ok(serialized.includes(operation), operation);
+  assert.ok(serialized.includes('"status":502'));
+  for (const secret of [env.TURNSTILE_SECRET_KEY, 'test-token', env.SAND_WORKER_SECRET, 'Bearer user-jwt']) {
+    assert.equal(serialized.includes(secret), false, `log leaked ${secret}`);
+  }
+  assert.equal(serialized.includes('[REDACTED]'), true);
+});
+
 test('client config exposes only sitekey independently of private config; reads are not limited', async () => {
   const failingLimiter = { limit: () => { throw new Error('must not be called'); } };
   const response = await worker.fetch(new Request('https://app.test/api/client-config'), { ...env, THROW_RATE_LIMITER: failingLimiter });

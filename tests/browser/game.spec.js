@@ -299,7 +299,15 @@ test('IP throttle gives actionable feedback and does not animate or confirm', as
   await page.locator('#throwButton').click();
   await expect(page.locator('#toast')).toContainText('Подождите минуту');
   await expect(page.locator('#grainCount')).toHaveText('0');
+  await expect(page.locator('#throwButton')).toBeDisabled();
+  await expect(page.locator('#throwButton').locator('strong')).toContainText(/ПОДОЖДИТЕ 60 С|ПОДОЖДИТЕ 59 С/);
   expect(db.grains).toHaveLength(0);
+
+  // The response body intentionally omits retry_after_seconds: this verifies
+  // the client propagates Retry-After and persists the ingress wait.
+  await page.reload();
+  await expect(page.locator('#throwButton')).toBeDisabled();
+  await expect(page.locator('#throwButton').locator('strong')).toContainText(/ПОДОЖДИТЕ/);
 });
 
 test('missing key: safe disabled UI without signup or fabricated game', async ({ page, context }) => {
