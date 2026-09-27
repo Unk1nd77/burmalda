@@ -1,3 +1,5 @@
+import { timingMark } from './timing.js';
+
 const retryAfterSeconds = (response, payload, now = Date.now()) => {
   const direct = Number(payload?.retry_after_seconds);
   if (Number.isFinite(direct) && direct >= 0) return Math.ceil(direct);
@@ -27,6 +29,7 @@ export function createThrowRequest(client, challenge) {
 
     let response;
     try {
+      timingMark('throw.request-start');
       response = await fetch('/api/throw-grain', {
         method: 'POST',
         headers: {
@@ -37,12 +40,14 @@ export function createThrowRequest(client, challenge) {
         signal: AbortSignal.timeout(20000),
       });
     } catch (error) {
+      timingMark('throw.request-error');
       return { data: null, error: { message: error?.message || 'Network error' }, status: 0 };
     }
 
     let payload;
     try { payload = await response.json(); }
     catch { payload = null; }
+    timingMark('throw.response-received');
 
     if (!response.ok) {
       const normalizedError = payload && typeof payload === 'object'

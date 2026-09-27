@@ -7,7 +7,7 @@ import { timingMark } from './timing.js';
 import { createTurnstile } from './turnstile.js';
 
 const $ = (id) => document.getElementById(id);
-const challenge = createTurnstile($('turnstileContainer'), $('securityStatus'));
+const challenge = createTurnstile($('turnstileContainer'), $('securityStatus'), { onChange: updateButton });
 const money = (cents) => `$${(cents / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 let store, snapshot, bridge, busy = false, connected = false, sceneReady = false, sceneFailed = false;
 let toastTimer, cooldownTimer, watching = false;
@@ -66,7 +66,7 @@ function updateButton() {
     !sceneReady || sceneFailed || (snapshot.round.status !== 'open' && !store.pending);
   $('throwButton').disabled = disabled;
   $('modalThrow').disabled = disabled;
-  $('throwButton').querySelector('strong').textContent = busy ? 'ОТПРАВЛЯЕМ…' :
+  $('throwButton').querySelector('strong').textContent = busy ? (challenge.waiting ? 'ПРОВЕРЯЕМ…' : 'ОТПРАВЛЯЕМ…') :
     waitRemaining > 0 ? `ПОДОЖДИТЕ ${Math.max(1, Math.ceil(waitRemaining / 1000))} С` :
       store?.pending ? 'ПОВТОРИТЬ ЗАПРОС' : 'БРОСИТЬ ПЕСЧИНКУ';
 }
@@ -161,6 +161,10 @@ async function refresh() {
   catch (error) { connection('offline'); showToast(error.message || 'Не удалось прочитать состояние игры.'); }
 }
 
+function prepareNextThrow() {
+  if (store?.userId && !busy && navigator.onLine) challenge.prefetch(store.nextThrowRequestId());
+}
+
 async function throwMine({ propagate = false } = {}) {
   if ($('throwButton').disabled) {
     if (propagate) throw new Error('Бросок сейчас недоступен.');
@@ -188,6 +192,7 @@ async function throwMine({ propagate = false } = {}) {
     return null;
   } finally {
     busy = false;
+    prepareNextThrow();
     updateButton();
   }
 }
@@ -220,12 +225,12 @@ $('notifyButton').addEventListener('click', () => {
   $('notifyButton').querySelector('strong').textContent = watching ? 'Вы следите за банкой' : 'Следить за банкой';
   $('notifyButton').querySelector('small').textContent = 'Уведомление в этой вкладке';
 });
-window.addEventListener('online', () => { if (store?.userId) void refresh(); else void initialize(); });
-window.addEventListener('offline', () => connection('offline'));
+window.addEventListener('online', () => { if (store?.userId) { void refresh(); prepareNextThrow(); } else void initialize(); });
+window.addEventListener('offline', () => { connection('offline'); challenge.suspend(); });
 window.addEventListener('storage', (event) => {
   if (event.key && (event.key === store?.cooldownKey || event.key === store?.rateLimitKey)) syncCooldown();
 });
-document.addEventListener('visibilitychange', () => { if (!document.hidden) void refresh(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { void refresh(); prepareNextThrow(); } });
 
 let initializing;
 function initialize() {
@@ -243,8 +248,7 @@ function initialize() {
       const saved = sessionStorage.getItem('sand-jar:round');
       if (saved && /^\d+$/.test(saved)) store.watchId = Number(saved);
       await store.start();
-      // Warm the SDK/config without issuing tokens or blocking read-only visitors.
-      void challenge.prepare().catch(() => {});
+      prepareNextThrow();
       syncCooldown();
     } catch (error) {
       connection('offline');

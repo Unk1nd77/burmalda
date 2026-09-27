@@ -86,6 +86,30 @@ test('restores session once, or creates one anonymous session on first visit', a
   }
 });
 
+test('prepared UUID is memory-only, respects cooldown, and becomes pending only on click', async () => {
+  const client = fakeClient(), storage = memory();
+  const store = new GameStore(client, { storage, cooldownStorage: memory() });
+  try {
+    await store.start();
+    const prepared = store.nextThrowRequestId();
+    assert.equal(store.nextThrowRequestId(), prepared);
+    assert.equal(store.pending, null);
+    assert.equal(storage.getItem(store.pendingKey), undefined);
+    store.markCooldown(2000);
+    await assert.rejects(store.throwGrain(), (error) => error.code === 'LOCAL_COOLDOWN');
+    assert.equal(client.requests.length, 0);
+    assert.equal(store.pending, null);
+    store.cooldownStorage.removeItem(store.cooldownKey);
+    client.reply = { error: { message: 'lost' }, status: 0 };
+    await assert.rejects(store.throwGrain());
+    assert.equal(client.requests[0].p_request_id, prepared);
+    assert.equal(store.nextThrowRequestId(), prepared);
+    assert.equal(JSON.parse(storage.getItem(store.pendingKey)).requestId, prepared);
+    store.clearPending();
+    assert.notEqual(store.nextThrowRequestId(), prepared);
+  } finally { store.dispose(); }
+});
+
 test('lost RPC response retains UUID across reload; replay does not create new request', async () => {
   const client = fakeClient(), storage = memory();
   const first = new GameStore(client, { storage });

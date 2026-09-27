@@ -73,6 +73,7 @@ export class GameStore {
     this.revision = 0;
     this.snapshot = null;
     this.pending = null;
+    this.preparedRequestId = null;
     this.inFlight = false;
     this.deferredRealtimeRound = null;
     this.deferredRealtimeGrains = new Map();
@@ -517,6 +518,12 @@ export class GameStore {
     return until;
   }
 
+  nextThrowRequestId() {
+    // Preparation is memory-only: it is not a submitted/ambiguous request and
+    // must never bypass the cooldown or be restored as pending after a reload.
+    return this.pending?.requestId ?? (this.preparedRequestId ??= crypto.randomUUID());
+  }
+
   async throwGrain() {
     if (this.inFlight) throw new Error('Бросок уже отправляется.');
     if (!this.userId) throw new Error('Сессия ещё не готова.');
@@ -564,12 +571,13 @@ export class GameStore {
     }
 
     if (!this.pending) {
-      this.pending = { requestId: crypto.randomUUID() };
+      this.pending = { requestId: this.nextThrowRequestId() };
       try { this.storage.setItem(this.pendingKey, JSON.stringify(this.pending)); }
       catch {
         this.pending = null;
         throw new Error('Разрешите локальное хранилище для безопасного броска.');
       }
+      this.preparedRequestId = null;
     }
 
     const requestId = this.pending.requestId;

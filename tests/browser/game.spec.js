@@ -89,18 +89,22 @@ function backend() {
     await context.route('https://challenges.cloudflare.com/**', (route) => route.fulfill({
       contentType: 'text/javascript', body: `
         let serial = 0;
+        const widgets = new Map();
         globalThis.turnstile = {
           ready: () => { throw new Error('Turnstile ready() is invalid with async/defer loading'); },
-          remove: () => {},
+          remove: (id) => { clearTimeout(widgets.get(id)); widgets.delete(id); },
           render: (container, options) => {
             globalThis.__challengeOptions = {action: options.action, cData: options.cData};
+            globalThis.__challengeCallbacks = options;
+            globalThis.__challengeRenders = (globalThis.__challengeRenders || 0) + 1;
             const token = 'test-token-' + (++serial) + '-' + crypto.randomUUID() + '-' + options.cData;
-            setTimeout(() => {
+            const id = String(serial);
+            widgets.set(id, setTimeout(() => {
               const mode = globalThis.__challengeMode || 'success';
               if (mode === 'success') options.callback(token);
-              else options[mode + '-callback']();
-            }, globalThis.__challengeDelay || 0);
-            return String(serial);
+              else if (mode !== 'manual') options[mode + '-callback']();
+            }, globalThis.__challengeDelay || 0));
+            return id;
           }
         };`,
     }));
@@ -116,6 +120,8 @@ function backend() {
       });
       const { request_id: requestId, turnstile_token: token } = request.postDataJSON();
       expect(token).toMatch(/^test-token-/);
+      expect(token.endsWith(requestId)).toBe(true);
+      expect(state.challengeTokens).not.toContain(token);
       state.challengeTokens.push(token);
       state.rpcCalls.push(requestId);
       if (state.failNext) {
@@ -230,27 +236,38 @@ function backend() {
   return state;
 }
 
-test('Turnstile waits for validation; failed/expired challenges never send a throw; retry uses a fresh token', async ({ page, context }) => {
+test('background challenge refreshes before click; ready throw does not wait for another challenge', async ({ page, context }) => {
   const db = backend();
   await db.mount(context);
+  await context.addInitScript(() => { globalThis.__challengeMode = 'manual'; });
   await page.goto('/');
   await expect(page.locator('#throwButton')).toBeEnabled();
-  for (const mode of ['error', 'expired', 'timeout', 'unsupported']) {
-    await page.evaluate((value) => { globalThis.__challengeMode = value; }, mode);
-    await page.locator('#throwButton').click();
-    await expect(page.locator('#toast')).toContainText('Проверка не пройдена');
-    await expect(page.locator('#throwButton')).toBeEnabled();
+  await expect.poll(() => page.evaluate(() => globalThis.__challengeRenders)).toBe(1);
+  const preparedId = await page.evaluate(() => globalThis.__challengeOptions.cData);
+  for (const mode of ['error', 'expired', 'timeout']) {
+    await page.evaluate((value) => { globalThis.__challengeCallbacks[value + '-callback'](); }, mode);
     expect(db.rpcCalls).toHaveLength(0);
     await expect(page.locator('#grainCount')).toHaveText('0');
   }
-  await page.evaluate(() => { globalThis.__challengeMode = 'success'; globalThis.__challengeDelay = 1200; });
+  await page.evaluate(() => {
+    const options = globalThis.__challengeCallbacks;
+    options.callback('test-token-prefetched-' + options.cData);
+  });
+  await expect(page.locator('#securityStatus')).toContainText('Проверка пройдена');
+  expect(await page.evaluate(() => Object.keys(sessionStorage).some((key) => key.startsWith('sand-jar:pending:')))).toBe(false);
   await page.locator('#throwButton').click();
-  await expect(page.locator('#securityStatus')).toContainText('Проверяем');
-  await expect(page.locator('#throwButton')).toBeDisabled();
-  expect(db.rpcCalls).toHaveLength(0);
   await expect(page.locator('#grainCount')).toHaveText('1');
-  expect(await page.evaluate(() => globalThis.__challengeOptions)).toEqual({ action: 'throw_grain', cData: db.rpcCalls[0] });
+  expect(db.rpcCalls).toEqual([preparedId]);
   expect(db.challengeTokens).toHaveLength(1);
+  await expect.poll(() => page.evaluate(() => globalThis.__challengeRenders)).toBe(2);
+  expect(await page.evaluate(() => globalThis.__challengeOptions.cData)).not.toBe(preparedId);
+  const trace = await page.evaluate(() => globalThis.__sandJarTiming);
+  const first = (name) => trace.findIndex((entry) => entry.name === name);
+  expect(first('challenge.ready')).toBeLessThan(first('throw.click'));
+  expect(first('throw.click')).toBeLessThan(first('throw.request-start'));
+  expect(first('throw.request-start')).toBeLessThan(first('throw.rpc-confirmed'));
+  // The second challenge is deliberately unresolved: it cannot delay confirmation.
+  expect(db.grains).toHaveLength(1);
 });
 
 test('lost response + challenge failure + reload retains idempotency UUID and reacquires a token', async ({ page, context }) => {
@@ -261,9 +278,12 @@ test('lost response + challenge failure + reload retains idempotency UUID and re
   await page.locator('#throwButton').click();
   await expect(page.locator('#throwButton')).toContainText('ПОВТОРИТЬ');
   const id = db.rpcCalls[0];
-  await page.evaluate(() => { globalThis.__challengeMode = 'error'; });
+  await expect(page.locator('#securityStatus')).toContainText('Проверка пройдена');
+  await page.evaluate(() => { globalThis.__challengeCallbacks['expired-callback'](); });
   await page.locator('#throwButton').click();
-  await expect(page.locator('#toast')).toContainText('Проверка не пройдена');
+  await expect(page.locator('#throwButton')).toContainText('ПРОВЕРЯЕМ');
+  await page.evaluate(() => { globalThis.__challengeCallbacks['error-callback'](); });
+  await expect(page.locator('#toast')).toContainText('временно недоступна');
   await expect(page.locator('#throwButton')).toContainText('ПОВТОРИТЬ');
   await page.reload();
   await expect(page.locator('#throwButton')).toContainText('ПОВТОРИТЬ');

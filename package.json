@@ -9,7 +9,7 @@
     "dev:site": "wrangler dev --local --port 8787",
     "lint": "eslint .",
     "check:site": "node scripts/check-site.mjs",
-    "test:site": "node --test tests/game-store.test.mjs tests/worker.test.mjs",
+    "test:site": "node --test tests/game-store.test.mjs tests/worker.test.mjs tests/turnstile.test.mjs",
     "test:browser": "playwright test",
     "test": "npm run test:site && npm run test:browser",
     "deploy:check": "node scripts/check-site.mjs --require-config && wrangler deploy --dry-run",
