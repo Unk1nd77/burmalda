@@ -56,7 +56,6 @@ export class GameStore {
     onSnapshot = () => {},
     onConnection = () => {},
     throwRequest = null,
-    requestIdFactory = () => crypto.randomUUID(),
     cooldownStorage = null,
   } = {}) {
     this.client = client;
@@ -65,7 +64,6 @@ export class GameStore {
     this.onConnection = onConnection;
     this.throwRequest = throwRequest ?? ((requestId) =>
       this.client.rpc('throw_grain', { p_request_id: requestId }));
-    this.requestIdFactory = requestIdFactory;
     this.cooldownStorage = cooldownStorage;
     if (!this.cooldownStorage) {
       try { this.cooldownStorage = globalThis.localStorage; }
@@ -566,11 +564,7 @@ export class GameStore {
     }
 
     if (!this.pending) {
-      const requestId = this.requestIdFactory();
-      if (typeof requestId !== 'string' || !/^[\da-f-]{36}$/i.test(requestId)) {
-        throw new Error('Не удалось подготовить идентификатор броска.');
-      }
-      this.pending = { requestId };
+      this.pending = { requestId: crypto.randomUUID() };
       try { this.storage.setItem(this.pendingKey, JSON.stringify(this.pending)); }
       catch {
         this.pending = null;
@@ -582,8 +576,7 @@ export class GameStore {
     const { data, error, status } = await this.throwRequest(requestId);
 
     if (error) {
-      const securityFailure = ['TURNSTILE_CLIENT_ERROR', 'TURNSTILE_REQUIRED', 'TURNSTILE_REJECTED',
-        'RATE_LIMITED', 'SECURITY_UNAVAILABLE'].includes(error.code);
+      const definiteIngressFailure = error.code === 'RATE_LIMITED';
       const hardFailure = status >= 400 && status < 500 && status !== 408 && status !== 429;
       const serverCooldownMs = error.code === 'P0001' ? cooldownFromError(error) : null;
       const ingressRateLimitMs = error.code === 'RATE_LIMITED' ? rateLimitMsFromError(error) : null;
@@ -591,7 +584,7 @@ export class GameStore {
       if (ingressRateLimitMs != null && ingressRateLimitMs > 0) this.markRateLimit(ingressRateLimitMs);
       // A rejected retry cannot disprove a previous ambiguous commit, so preserve
       // its UUID. A fresh request rejected by the edge rate limiter never reached
-      // Siteverify/RPC and can be discarded safely.
+      // the database RPC and can be discarded safely.
       if ((hardFailure || error.code === 'RATE_LIMITED') && !retryingAmbiguousRequest) {
         this.clearPending();
         // A definite failure means none of the buffered rows can be ours.
@@ -599,11 +592,11 @@ export class GameStore {
       }
       const failure = new Error(error.code === 'P0001'
         ? (serverCooldownMs != null ? cooldownMessage(serverCooldownMs) : 'Между бросками нужно немного подождать.')
-        : securityFailure ? error.message
+        : definiteIngressFailure ? error.message
           : 'Бросок не подтверждён. Нажмите ещё раз, чтобы безопасно повторить запрос.');
       failure.code = error.code || 'THROW_FAILED';
       failure.status = status;
-      failure.ambiguous = !securityFailure && (status === 0 || status === 408 || status === 429 || status >= 500);
+      failure.ambiguous = !definiteIngressFailure && (status === 0 || status === 408 || status === 429 || status >= 500);
       failure.cooldownMs = serverCooldownMs ?? 0;
       failure.retryAfterMs = ingressRateLimitMs ?? 0;
       throw failure;
