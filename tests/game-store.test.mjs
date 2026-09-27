@@ -86,6 +86,35 @@ test('restores session once, or creates one anonymous session on first visit', a
   }
 });
 
+test('prefetched request UUID stays ephemeral until click and is promoted exactly once', async () => {
+  const client = fakeClient(), storage = memory(), ids = [];
+  const store = new GameStore(client, {
+    storage,
+    throwRequest: async (id) => {
+      ids.push(id);
+      return { data: {
+        round_id: 1, grain_number: 1, pot_cents: 25,
+        round_closed: false, winner_grain: null, replayed: false, ...cooldown(),
+      }, status: 200 };
+    },
+  });
+  await store.start();
+  try {
+    const prepared = store.prepareRequestId();
+    assert.equal(store.prepareRequestId(), prepared);
+    assert.equal(storage.getItem(store.pendingKey), null);
+
+    await store.throwGrain();
+    assert.deepEqual(ids, [prepared]);
+    assert.equal(store.pending, null);
+    assert.equal(storage.getItem(store.pendingKey), null);
+
+    const next = store.prepareRequestId();
+    assert.notEqual(next, prepared);
+    assert.equal(storage.getItem(store.pendingKey), null);
+  } finally { store.dispose(); }
+});
+
 test('lost RPC response retains UUID across reload; replay does not create new request', async () => {
   const client = fakeClient(), storage = memory();
   const first = new GameStore(client, { storage });
