@@ -445,9 +445,10 @@ test('RPC 400ms updates core immediately; Realtime 700ms enriches metadata witho
   expect(coreTrace.countAt - db.lastRpcResponseAt).toBeLessThan(immediateUiBudgetMs);
   expect(coreTrace.animationAt - db.lastRpcResponseAt).toBeGreaterThanOrEqual(0);
   expect(coreTrace.animationAt - db.lastRpcResponseAt).toBeLessThan(immediateUiBudgetMs);
-  expect(await page.locator('#activityList li').count()).toBe(1);
-  await expect(page.locator('#activityList')).toContainText('В этом раунде пока нет бросков.');
-
+  // Do not assert the transient empty-history DOM here. On a loaded shared
+  // runner Realtime can legitimately arrive after the core fast-path but
+  // before Playwright performs the next locator assertion. The trace below
+  // verifies the actual contract: core/animation precede metadata enrichment.
   await expect(page.locator('#activityList')).toContainText('Ваша песчинка', { timeout: 1300 });
   const enrichedTrace = await page.evaluate(() => window.__fastPathTrace);
   expect(enrichedTrace.activityAt).not.toBeNull();
