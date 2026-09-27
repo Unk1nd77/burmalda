@@ -113,6 +113,7 @@ async function throwGrain(request, env) {
     return json({ code: 'GATEWAY_NOT_CONFIGURED', message: 'Worker gateway is not configured' }, 503);
   }
   let siteverifyResponse;
+  const siteverifyStarted = performance.now();
   try {
     siteverifyResponse = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
       method: 'POST',
@@ -137,6 +138,7 @@ async function throwGrain(request, env) {
     logDependencyFailure('turnstile.siteverify.decode', error, [env.TURNSTILE_SECRET_KEY, token]);
     return unavailable();
   }
+  const siteverifyMs = performance.now() - siteverifyStarted;
   if (validation?.success !== true || validation.action !== 'throw_grain' ||
       validation.hostname !== new URL(request.url).hostname || validation.cdata !== requestId) {
     return json({ code: 'TURNSTILE_REJECTED', message: 'Проверка безопасности не пройдена или устарела. Повторите бросок.' }, 403);
@@ -145,6 +147,7 @@ async function throwGrain(request, env) {
   // Supabase verifies the original user's JWT; no decoded claims are trusted here.
   // No retry here: an upstream timeout may already have committed. The client keeps its UUID.
   let upstream;
+  const upstreamStarted = performance.now();
   try {
     upstream = await fetch(`${env.SUPABASE_URL}/rest/v1/rpc/throw_grain`, {
       method: 'POST',
@@ -163,9 +166,12 @@ async function throwGrain(request, env) {
     return json({ code: 'UPSTREAM_UNAVAILABLE', message: 'Бросок не подтверждён. Повторите тот же запрос.' }, 502);
   }
 
+  const upstreamMs = performance.now() - upstreamStarted;
   const headers = new Headers();
   headers.set('content-type', upstream.headers.get('content-type') || 'application/json; charset=utf-8');
   headers.set('cache-control', 'no-store');
+  headers.set('server-timing',
+    `turnstile;dur=${siteverifyMs.toFixed(1)}, supabase;dur=${upstreamMs.toFixed(1)}`);
   return new Response(upstream.body, { status: upstream.status, headers });
 }
 
