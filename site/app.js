@@ -147,6 +147,7 @@ function render(data) {
   renderHistory(data);
   bridge.update(data, Boolean(store.pending));
   if (tipped) document.querySelector('.jar-stage').classList.add('tipping');
+  if (tipped && !store?.pending) challenge.cancel();
   if (tipped && (sandScene.finished || sceneFailed)) showWinner();
   updateButton();
 }
@@ -254,16 +255,12 @@ function initialize() {
           onConnection: connection,
           throwRequest,
         });
-        // Start the next Managed challenge immediately. The token is normally
-        // ready before the throw button becomes usable, so CAPTCHA latency stays
-        // off the click → RPC critical path.
-        warmChallenge();
       }
       const saved = sessionStorage.getItem('sand-jar:round');
       if (saved && /^\d+$/.test(saved)) store.watchId = Number(saved);
       await store.start();
-      // start() may restore an older ambiguous UUID; rebind the prefetched
-      // challenge to that exact request before the user retries.
+      // Only render a challenge once the initial round is known. Closed rounds
+      // must not surface an interactive CAPTCHA under a disabled throw button.
       warmChallenge();
       syncCooldown();
     } catch (error) {
