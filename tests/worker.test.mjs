@@ -43,6 +43,7 @@ test('success: edge rate limit → Siteverify → RPC, preserving user JWT and c
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), result);
   assert.equal(response.headers.get('cache-control'), 'no-store');
+  assert.match(response.headers.get('server-timing') || '', /turnstile;dur=.*supabase;dur=/);
   assert.equal(calls.length, 2);
   assert.deepEqual(JSON.parse(calls[0].options.body), {
     secret: env.TURNSTILE_SECRET_KEY, response: 'test-token', remoteip: '203.0.113.10',
