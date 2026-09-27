@@ -102,16 +102,16 @@ test('prefetched request UUID stays ephemeral until click and is promoted exactl
   try {
     const prepared = store.prepareRequestId();
     assert.equal(store.prepareRequestId(), prepared);
-    assert.equal(storage.getItem(store.pendingKey), null);
+    assert.equal(storage.getItem(store.pendingKey), undefined);
 
     await store.throwGrain();
     assert.deepEqual(ids, [prepared]);
     assert.equal(store.pending, null);
-    assert.equal(storage.getItem(store.pendingKey), null);
+    assert.equal(storage.getItem(store.pendingKey), undefined);
 
     const next = store.prepareRequestId();
     assert.notEqual(next, prepared);
-    assert.equal(storage.getItem(store.pendingKey), null);
+    assert.equal(storage.getItem(store.pendingKey), undefined);
   } finally { store.dispose(); }
 });
 
