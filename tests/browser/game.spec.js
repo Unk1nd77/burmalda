@@ -98,8 +98,10 @@ function backend() {
             const token = 'test-token-' + (++serial) + '-' + crypto.randomUUID() + '-' + options.cData;
             setTimeout(() => {
               const mode = globalThis.__challengeMode || 'success';
-              if (mode === 'success') options.callback(token);
-              else options[mode + '-callback']?.();
+              if (mode === 'success') {
+                options.callback(token);
+                globalThis.__challengeCompletedFor = options.cData;
+              } else options[mode + '-callback']?.();
             }, globalThis.__challengeDelay || 0);
             return String(serial);
           }
@@ -238,16 +240,24 @@ test('Turnstile prefetches a request-bound token before click and hard challenge
   await page.goto('/');
   await expect(page.locator('#throwButton')).toBeEnabled();
 
-  // Priming begins after initialization, before the user clicks.
+  // Priming begins after initialization, before the user clicks. Wait for
+  // the mocked Cloudflare callback rather than sleeping an arbitrary duration.
   await expect.poll(() => page.evaluate(() => globalThis.__challengeRenderCount || 0)).toBeGreaterThan(0);
-  await page.waitForTimeout(1000);
+  await expect.poll(() => page.evaluate(() => globalThis.__challengeCompletedFor || null)).not.toBeNull();
 
-  const started = Date.now();
   await page.locator('#throwButton').click();
   await expect(page.locator('#grainCount')).toHaveText('1', { timeout: 1000 });
-  expect(Date.now() - started).toBeLessThan(process.env.CI ? 700 : 400);
   expect(await page.evaluate(() => globalThis.__challengeOptions.action)).toBe('throw_grain');
   expect(db.challengeTokens).toHaveLength(1);
+
+  const challengeWaitMs = await page.evaluate(() => {
+    const trace = window.__sandJarTiming || [];
+    const start = trace.find((entry) => entry.name === 'throw.challenge-wait-start')?.at;
+    const end = trace.find((entry) => entry.name === 'throw.challenge-wait-end')?.at;
+    return start == null || end == null ? null : end - start;
+  });
+  expect(challengeWaitMs).not.toBeNull();
+  expect(challengeWaitMs).toBeLessThan(immediateUiBudgetMs);
 
   // A consumed token is never reused: the next request is primed with a new binding.
   const firstToken = db.challengeTokens[0];
@@ -424,6 +434,8 @@ test('RPC 400ms updates core immediately; Realtime 700ms enriches metadata witho
   await db.mount(context);
   await page.goto('/?debugTiming=1');
   await expect(page.locator('#throwButton')).toBeEnabled();
+  // This test measures RPC → UI behavior, not Turnstile startup.
+  await expect.poll(() => page.evaluate(() => globalThis.__challengeCompletedFor || null)).not.toBeNull();
 
   db.delays.rpc = 400;
   db.delays.realtime = 700;
