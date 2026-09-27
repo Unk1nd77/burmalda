@@ -255,47 +255,60 @@ function backend() {
   return state;
 }
 
-test('Turnstile waits for validation; failed/expired challenges never send a throw; retry uses a fresh token', async ({ page, context }) => {
+test('Turnstile prefetches and auto-recovers before click; click reuses the ready token', async ({ page, context }) => {
+  await context.addInitScript(() => {
+    globalThis.__challengeMode = 'error';
+    globalThis.__challengeDelay = 40;
+  });
+  const db = backend();
+  await db.mount(context);
+  await page.goto('/?debugTiming=1');
+  await expect(page.locator('#throwButton')).toBeEnabled();
+
+  await expect.poll(() => page.evaluate(() => globalThis.__challengeRenders?.length || 0)).toBeGreaterThan(0);
+  await expect.poll(() => page.evaluate(() =>
+    (globalThis.__sandJarTiming || []).some((entry) => entry.name === 'turnstile.token-ready'))).toBe(true);
+
+  const firstRender = await page.evaluate(() => globalThis.__challengeRenders[0]);
+  expect(firstRender.action).toBe('throw_grain');
+  expect(firstRender.retry).toBe('auto');
+  expect(firstRender.retryInterval).toBe(1000);
+  expect(firstRender.refreshExpired).toBe('auto');
+  expect(firstRender.refreshTimeout).toBe('auto');
+
+  await page.locator('#throwButton').click();
+  await expect(page.locator('#grainCount')).toHaveText('1');
+  expect(db.rpcCalls).toHaveLength(1);
+  expect(firstRender.cData).toBe(db.rpcCalls[0]);
+  expect(db.challengeTokens).toHaveLength(1);
+
+  const timing = await page.evaluate(() => globalThis.__sandJarTiming || []);
+  const ready = timing.find((entry) => entry.name === 'turnstile.token-ready')?.at;
+  const click = timing.find((entry) => entry.name === 'throw.click')?.at;
+  expect(ready).toBeLessThanOrEqual(click);
+});
+
+test('lost response + reload retains idempotency UUID and reacquires a fresh token', async ({ page, context }) => {
   const db = backend();
   await db.mount(context);
   await page.goto('/');
   await expect(page.locator('#throwButton')).toBeEnabled();
-  for (const mode of ['error', 'expired', 'timeout', 'unsupported']) {
-    await page.evaluate((value) => { globalThis.__challengeMode = value; }, mode);
-    await page.locator('#throwButton').click();
-    await expect(page.locator('#toast')).toContainText('Проверка не пройдена');
-    await expect(page.locator('#throwButton')).toBeEnabled();
-    expect(db.rpcCalls).toHaveLength(0);
-    await expect(page.locator('#grainCount')).toHaveText('0');
-  }
-  await page.evaluate(() => { globalThis.__challengeMode = 'success'; globalThis.__challengeDelay = 1200; });
-  await page.locator('#throwButton').click();
-  await expect(page.locator('#securityStatus')).toContainText('Проверяем');
-  await expect(page.locator('#throwButton')).toBeDisabled();
-  expect(db.rpcCalls).toHaveLength(0);
-  await expect(page.locator('#grainCount')).toHaveText('1');
-  expect(await page.evaluate(() => globalThis.__challengeOptions)).toEqual({ action: 'throw_grain', cData: db.rpcCalls[0] });
-  expect(db.challengeTokens).toHaveLength(1);
-});
 
-test('lost response + challenge failure + reload retains idempotency UUID and reacquires a token', async ({ page, context }) => {
-  const db = backend();
-  await db.mount(context);
-  await page.goto('/');
   db.loseNext = true;
   await page.locator('#throwButton').click();
   await expect(page.locator('#throwButton')).toContainText('ПОВТОРИТЬ');
   const id = db.rpcCalls[0];
-  await page.evaluate(() => { globalThis.__challengeMode = 'error'; });
-  await page.locator('#throwButton').click();
-  await expect(page.locator('#toast')).toContainText('Проверка не пройдена');
-  await expect(page.locator('#throwButton')).toContainText('ПОВТОРИТЬ');
+  const firstToken = db.challengeTokens[0];
+
   await page.reload();
   await expect(page.locator('#throwButton')).toContainText('ПОВТОРИТЬ');
+  await expect.poll(() => page.evaluate(() => globalThis.__challengeRenders?.at(-1)?.cData || null)).toBe(id);
+
   await page.locator('#throwButton').click();
   await expect(page.locator('#toast')).toContainText('повтор без второго');
   expect(db.rpcCalls).toEqual([id, id]);
-  expect(db.challengeTokens[0]).not.toBe(db.challengeTokens[1]);
+  expect(db.challengeTokens).toHaveLength(2);
+  expect(db.challengeTokens[1]).not.toBe(firstToken);
   expect(db.grains).toHaveLength(1);
 });
 
