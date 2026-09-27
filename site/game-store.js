@@ -56,6 +56,7 @@ export class GameStore {
     onSnapshot = () => {},
     onConnection = () => {},
     throwRequest = null,
+    requestIdFactory = () => crypto.randomUUID(),
     cooldownStorage = null,
   } = {}) {
     this.client = client;
@@ -64,6 +65,7 @@ export class GameStore {
     this.onConnection = onConnection;
     this.throwRequest = throwRequest ?? ((requestId) =>
       this.client.rpc('throw_grain', { p_request_id: requestId }));
+    this.requestIdFactory = requestIdFactory;
     this.cooldownStorage = cooldownStorage;
     if (!this.cooldownStorage) {
       try { this.cooldownStorage = globalThis.localStorage; }
@@ -564,7 +566,11 @@ export class GameStore {
     }
 
     if (!this.pending) {
-      this.pending = { requestId: crypto.randomUUID() };
+      const requestId = this.requestIdFactory();
+      if (typeof requestId !== 'string' || !/^[\da-f-]{36}$/i.test(requestId)) {
+        throw new Error('Не удалось подготовить идентификатор броска.');
+      }
+      this.pending = { requestId };
       try { this.storage.setItem(this.pendingKey, JSON.stringify(this.pending)); }
       catch {
         this.pending = null;
