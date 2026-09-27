@@ -1,6 +1,7 @@
 import { timingMark } from './timing.js';
 
 const SCRIPT_URL = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+const CLICK_TOKEN_WAIT_MS = 15000;
 let sdkPromise;
 
 function loadSdk() {
@@ -33,9 +34,36 @@ function loadSdk() {
 }
 
 function deferred() {
-  let resolve, reject;
-  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
-  return { promise, resolve, reject };
+  let resolvePromise, rejectPromise;
+  const wait = { settled: false };
+  wait.promise = new Promise((resolve, reject) => {
+    resolvePromise = resolve;
+    rejectPromise = reject;
+  });
+  wait.resolve = (value) => {
+    if (wait.settled) return;
+    wait.settled = true;
+    resolvePromise(value);
+  };
+  wait.reject = (error) => {
+    if (wait.settled) return;
+    wait.settled = true;
+    rejectPromise(error);
+  };
+  // Background prefetch intentionally does not always await this promise.
+  wait.promise.catch(() => {});
+  return wait;
+}
+
+function withTimeout(promise, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(
+      'Проверка безопасности не успела завершиться. Попробуйте бросить ещё раз.')), timeoutMs);
+    promise.then(
+      (value) => { clearTimeout(timer); resolve(value); },
+      (error) => { clearTimeout(timer); reject(error); },
+    );
+  });
 }
 
 export function createTurnstile(container, status) {
@@ -67,10 +95,30 @@ export function createTurnstile(container, status) {
     if (clearStatus) status.textContent = '';
   };
 
+  const rejectAndRemove = (state, error, { clearStatus = true } = {}) => {
+    if (!state) return;
+    state.failed = true;
+    state.token = null;
+    if (state.wait.settled) state.wait = deferred();
+    state.wait.reject(error);
+    removeState(state, { clearStatus });
+  };
+
+  const refreshWaitAfterInvalidation = (state) => {
+    state.token = null;
+    // If a previous token already settled the deferred, future callers need a
+    // fresh waiter. If a click is already waiting, keep that same unresolved
+    // promise so the automatic retry can settle it.
+    if (state.wait.settled) state.wait = deferred();
+  };
+
   const ensure = (requestId) => {
     if (current?.requestId === requestId) return current;
 
-    removeState(current);
+    if (current) {
+      rejectAndRemove(current, new Error('Проверка безопасности заменена новым запросом.'));
+    }
+
     const state = {
       requestId,
       sdk: null,
@@ -87,15 +135,10 @@ export function createTurnstile(container, status) {
       if (current !== state) return;
       state.sdk = loaded.sdk;
 
-      const resetWait = () => {
-        if (!state.token) state.wait = deferred();
-      };
       const fatal = (message) => {
-        if (state.failed) return;
-        state.failed = true;
+        if (state.failed || current !== state) return;
         const error = new Error(message);
-        state.wait.reject(error);
-        removeState(state, { clearStatus: false });
+        rejectAndRemove(state, error, { clearStatus: false });
         status.textContent = message;
       };
 
@@ -121,20 +164,17 @@ export function createTurnstile(container, status) {
           },
           'error-callback': () => {
             if (current !== state || state.failed) return;
-            state.token = null;
-            resetWait();
+            refreshWaitAfterInvalidation(state);
             status.textContent = 'Проверка временно не прошла · повторяем автоматически…';
           },
           'expired-callback': () => {
             if (current !== state || state.failed) return;
-            state.token = null;
-            resetWait();
+            refreshWaitAfterInvalidation(state);
             status.textContent = 'Обновляем проверку безопасности…';
           },
           'timeout-callback': () => {
             if (current !== state || state.failed) return;
-            state.token = null;
-            resetWait();
+            refreshWaitAfterInvalidation(state);
             status.textContent = 'Проверка истекла · запускаем ещё раз…';
           },
           'unsupported-callback': () => fatal('Этот браузер не поддерживает проверку безопасности.'),
@@ -150,39 +190,60 @@ export function createTurnstile(container, status) {
       }
     })().catch((error) => {
       if (current === state) {
-        state.failed = true;
-        state.wait.reject(error);
-        removeState(state, { clearStatus: false });
+        rejectAndRemove(state, error, { clearStatus: false });
         status.textContent = error.message || 'Проверка безопасности недоступна.';
       }
     });
 
     // Background preparation should never create an unhandled rejection.
     state.start.catch(() => {});
-    state.wait.promise.catch(() => {});
     return state;
   };
 
   const prepareToken = (requestId) => {
     const state = ensure(requestId);
-    return state.wait.promise;
+    return state.token ? Promise.resolve(state.token) : state.wait.promise;
   };
 
   const getToken = async (requestId) => {
     const state = ensure(requestId);
-    if (state.failed) throw new Error('Проверка безопасности недоступна.');
-    const token = state.token || await state.wait.promise;
-    if (current !== state || state.requestId !== requestId || typeof token !== 'string' || !token) {
-      throw new Error('Проверка безопасности устарела. Повторите бросок.');
-    }
+    const deadline = Date.now() + CLICK_TOKEN_WAIT_MS;
 
-    // Siteverify tokens are single-use. Consume this widget/token pair now;
-    // a fresh widget is prefetched for the next request (or same UUID replay).
-    state.token = null;
-    timingMark('turnstile.token-consumed');
-    removeState(state);
-    return token;
+    while (true) {
+      if (state.failed) throw new Error('Проверка безопасности недоступна.');
+      if (current !== state || state.requestId !== requestId) {
+        throw new Error('Проверка безопасности устарела. Повторите бросок.');
+      }
+
+      let token = state.token;
+      if (!token) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          throw new Error('Проверка безопасности не успела завершиться. Попробуйте бросить ещё раз.');
+        }
+        token = await withTimeout(state.wait.promise, remaining);
+      }
+
+      // A token can be invalidated between promise resolution and this turn of
+      // the event loop. In that case follow the current auto-refresh waiter.
+      if (current !== state || state.requestId !== requestId) {
+        throw new Error('Проверка безопасности устарела. Повторите бросок.');
+      }
+      if (!state.token || state.token !== token) continue;
+
+      // Siteverify tokens are single-use. Consume this widget/token pair now;
+      // a fresh widget is prefetched for the next request (or same UUID replay).
+      state.token = null;
+      timingMark('turnstile.token-consumed');
+      removeState(state);
+      return token;
+    }
   };
 
-  return { prepare, prepareToken, getToken };
+  const cancel = () => {
+    if (!current) return;
+    rejectAndRemove(current, new Error('Проверка безопасности отменена.'));
+  };
+
+  return { prepare, prepareToken, getToken, cancel };
 }
