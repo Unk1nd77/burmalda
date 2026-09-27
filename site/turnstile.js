@@ -122,6 +122,7 @@ export function createTurnstile(container, status) {
           'error-callback': () => {
             if (current !== state || state.failed) return;
             state.token = null;
+            resetWait();
             status.textContent = 'Проверка временно не прошла · повторяем автоматически…';
           },
           'expired-callback': () => {
