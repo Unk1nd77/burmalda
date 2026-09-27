@@ -73,6 +73,7 @@ export class GameStore {
     this.revision = 0;
     this.snapshot = null;
     this.pending = null;
+    this.nextRequestId = null;
     this.inFlight = false;
     this.deferredRealtimeRound = null;
     this.deferredRealtimeGrains = new Map();
@@ -517,6 +518,12 @@ export class GameStore {
     return until;
   }
 
+  prepareRequestId() {
+    if (this.pending?.requestId) return this.pending.requestId;
+    this.nextRequestId ??= crypto.randomUUID();
+    return this.nextRequestId;
+  }
+
   async throwGrain() {
     if (this.inFlight) throw new Error('Бросок уже отправляется.');
     if (!this.userId) throw new Error('Сессия ещё не готова.');
@@ -564,7 +571,9 @@ export class GameStore {
     }
 
     if (!this.pending) {
-      this.pending = { requestId: crypto.randomUUID() };
+      const requestId = this.prepareRequestId();
+      this.nextRequestId = null;
+      this.pending = { requestId };
       try { this.storage.setItem(this.pendingKey, JSON.stringify(this.pending)); }
       catch {
         this.pending = null;
