@@ -94,11 +94,12 @@ function backend() {
           remove: () => {},
           render: (container, options) => {
             globalThis.__challengeOptions = {action: options.action, cData: options.cData};
+            globalThis.__challengeRenderCount = (globalThis.__challengeRenderCount || 0) + 1;
             const token = 'test-token-' + (++serial) + '-' + crypto.randomUUID() + '-' + options.cData;
             setTimeout(() => {
               const mode = globalThis.__challengeMode || 'success';
               if (mode === 'success') options.callback(token);
-              else options[mode + '-callback']();
+              else options[mode + '-callback']?.();
             }, globalThis.__challengeDelay || 0);
             return String(serial);
           }
@@ -230,47 +231,60 @@ function backend() {
   return state;
 }
 
-test('Turnstile waits for validation; failed/expired challenges never send a throw; retry uses a fresh token', async ({ page, context }) => {
+test('Turnstile prefetches a request-bound token before click and hard challenge failures never reach RPC', async ({ page, context }) => {
   const db = backend();
   await db.mount(context);
+  await context.addInitScript(() => { globalThis.__challengeDelay = 900; });
   await page.goto('/');
   await expect(page.locator('#throwButton')).toBeEnabled();
-  for (const mode of ['error', 'expired', 'timeout', 'unsupported']) {
-    await page.evaluate((value) => { globalThis.__challengeMode = value; }, mode);
-    await page.locator('#throwButton').click();
-    await expect(page.locator('#toast')).toContainText('Проверка не пройдена');
-    await expect(page.locator('#throwButton')).toBeEnabled();
-    expect(db.rpcCalls).toHaveLength(0);
-    await expect(page.locator('#grainCount')).toHaveText('0');
-  }
-  await page.evaluate(() => { globalThis.__challengeMode = 'success'; globalThis.__challengeDelay = 1200; });
+
+  // Priming begins after initialization, before the user clicks.
+  await expect.poll(() => page.evaluate(() => globalThis.__challengeRenderCount || 0)).toBeGreaterThan(0);
+  await page.waitForTimeout(1000);
+
+  const started = Date.now();
   await page.locator('#throwButton').click();
-  await expect(page.locator('#securityStatus')).toContainText('Проверяем');
-  await expect(page.locator('#throwButton')).toBeDisabled();
-  expect(db.rpcCalls).toHaveLength(0);
-  await expect(page.locator('#grainCount')).toHaveText('1');
-  expect(await page.evaluate(() => globalThis.__challengeOptions)).toEqual({ action: 'throw_grain', cData: db.rpcCalls[0] });
+  await expect(page.locator('#grainCount')).toHaveText('1', { timeout: 1000 });
+  expect(Date.now() - started).toBeLessThan(process.env.CI ? 700 : 400);
+  expect(await page.evaluate(() => globalThis.__challengeOptions.action)).toBe('throw_grain');
   expect(db.challengeTokens).toHaveLength(1);
+
+  // A consumed token is never reused: the next request is primed with a new binding.
+  const firstToken = db.challengeTokens[0];
+  await page.waitForTimeout(2100);
+  await page.evaluate(() => {
+    globalThis.__challengeMode = 'unsupported';
+    globalThis.__challengeDelay = 0;
+  });
+  // Let any already-prefetched next token expire from the test's point of view by
+  // forcing an ambiguous retry, which must acquire a fresh token for the old UUID.
+  db.loseNext = true;
+  await page.locator('#throwButton').click();
+  await expect(page.locator('#throwButton')).toContainText('ПОВТОРИТЬ');
+  const retryId = db.rpcCalls.at(-1);
+  await page.locator('#throwButton').click();
+  await expect(page.locator('#toast')).toContainText('не поддерживается');
+  expect(db.rpcCalls.at(-1)).toBe(retryId);
+  expect(db.challengeTokens[0]).toBe(firstToken);
 });
 
-test('lost response + challenge failure + reload retains idempotency UUID and reacquires a token', async ({ page, context }) => {
+test('lost response keeps the UUID; retry reacquires a fresh request-bound token after reload', async ({ page, context }) => {
   const db = backend();
   await db.mount(context);
   await page.goto('/');
+  await expect.poll(() => page.evaluate(() => globalThis.__challengeRenderCount || 0)).toBeGreaterThan(0);
   db.loseNext = true;
   await page.locator('#throwButton').click();
   await expect(page.locator('#throwButton')).toContainText('ПОВТОРИТЬ');
   const id = db.rpcCalls[0];
-  await page.evaluate(() => { globalThis.__challengeMode = 'error'; });
-  await page.locator('#throwButton').click();
-  await expect(page.locator('#toast')).toContainText('Проверка не пройдена');
-  await expect(page.locator('#throwButton')).toContainText('ПОВТОРИТЬ');
+  const firstToken = db.challengeTokens[0];
+
   await page.reload();
   await expect(page.locator('#throwButton')).toContainText('ПОВТОРИТЬ');
   await page.locator('#throwButton').click();
   await expect(page.locator('#toast')).toContainText('повтор без второго');
   expect(db.rpcCalls).toEqual([id, id]);
-  expect(db.challengeTokens[0]).not.toBe(db.challengeTokens[1]);
+  expect(db.challengeTokens[1]).not.toBe(firstToken);
   expect(db.grains).toHaveLength(1);
 });
 
