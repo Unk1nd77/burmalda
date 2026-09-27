@@ -1,11 +1,10 @@
 # Sand Jar deployment
 
-## Следующий rollout: Turnstile + IP rate limiting
+## Защита fast path
 
-Инструкция и обязательные проверки: [SECURITY-ROLLOUT.md](./SECURITY-ROLLOUT.md).
-Не публиковать эту версию с пустым `TURNSTILE_SITE_KEY` или без
-`TURNSTILE_SECRET_KEY`: броски намеренно блокируются (fail closed).
-Новые SQL-миграции для этого PR не нужны.
+Бросок не зависит от CAPTCHA или внешней anti-bot проверки. В latency-sensitive
+пути остаются только Cloudflare ingress rate limit, Worker gateway и PostgreSQL
+cooldown/idempotency. Turnstile отложен до входа или будущего checkout/payment flow.
 
 Актуальная production-схема: Cloudflare Worker + static assets из `site/` + Supabase.
 
