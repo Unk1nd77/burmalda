@@ -239,12 +239,14 @@ function initialize() {
         onSnapshot: render,
         onConnection: connection,
         throwRequest: createThrowRequest(client, challenge),
+        requestIdFactory: () => challenge.reserveRequestId(),
       });
       const saved = sessionStorage.getItem('sand-jar:round');
       if (saved && /^\d+$/.test(saved)) store.watchId = Number(saved);
       await store.start();
-      // Warm the SDK/config without issuing tokens or blocking read-only visitors.
-      void challenge.prepare().catch(() => {});
+      // Start the Managed challenge before the user clicks so a fresh
+      // request-bound token is normally ready outside the throw critical path.
+      void challenge.prime().catch(() => {});
       syncCooldown();
     } catch (error) {
       connection('offline');
