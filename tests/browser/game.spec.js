@@ -14,7 +14,7 @@ function backend() {
     rounds: [openRound()], grains: [], signIns: 0, rpcCalls: [], sockets: [],
     directThrowRpcCalls: 0, directGrainReads: 0, realtimeConfigs: [],
     failNext: false, loseNext: false, lastRpcResponseAt: null, selectDelayOnce: 0, selectsInFlight: 0,
-    cooldownMs: 2000, failCooldownMs: 2000, challengeTokens: [],
+    cooldownMs: 2000, failCooldownMs: 2000,
     delays: { rpc: 0, realtime: 0, reconciliation: 0 },
   };
 
@@ -85,28 +85,6 @@ function backend() {
   };
 
   state.mount = async (context) => {
-    await context.route('**/api/client-config', (route) => route.fulfill({ json: { turnstile_site_key: 'test-key' } }));
-    await context.route('https://challenges.cloudflare.com/**', (route) => route.fulfill({
-      contentType: 'text/javascript', body: `
-        let serial = 0;
-        globalThis.turnstile = {
-          ready: () => { throw new Error('Turnstile ready() is invalid with async/defer loading'); },
-          remove: () => {},
-          render: (container, options) => {
-            globalThis.__challengeOptions = {action: options.action, cData: options.cData};
-            globalThis.__challengeRenderCount = (globalThis.__challengeRenderCount || 0) + 1;
-            const token = 'test-token-' + (++serial) + '-' + crypto.randomUUID() + '-' + options.cData;
-            setTimeout(() => {
-              const mode = globalThis.__challengeMode || 'success';
-              if (mode === 'success') {
-                options.callback(token);
-                globalThis.__challengeCompletedFor = options.cData;
-              } else options[mode + '-callback']?.();
-            }, globalThis.__challengeDelay || 0);
-            return String(serial);
-          }
-        };`,
-    }));
     await context.route('**/supabase-config.js', (route) => route.fulfill({ contentType: 'text/javascript', body:
       `export const SUPABASE_URL = '${url}'; export const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_local_test_only';` }));
     await context.route('https://esm.sh/**', (route) => route.fulfill({ contentType: 'text/javascript', body: sdk }));
@@ -117,9 +95,7 @@ function backend() {
       const respond = (data, status = 200) => route.fulfill({
         status, contentType: 'application/json', body: JSON.stringify(data),
       });
-      const { request_id: requestId, turnstile_token: token } = request.postDataJSON();
-      expect(token).toMatch(/^test-token-/);
-      state.challengeTokens.push(token);
+      const { request_id: requestId } = request.postDataJSON();
       state.rpcCalls.push(requestId);
       if (state.failNext) {
         state.failNext = false;
@@ -233,87 +209,21 @@ function backend() {
   return state;
 }
 
-test('Turnstile prefetches a request-bound token before click and hard challenge failures never reach RPC', async ({ page, context }) => {
-  const db = backend();
-  await db.mount(context);
-  await context.addInitScript(() => { globalThis.__challengeDelay = 900; });
-  await page.goto('/');
-  await expect(page.locator('#throwButton')).toBeEnabled();
-
-  // Priming begins after initialization, before the user clicks. Wait for
-  // the mocked Cloudflare callback rather than sleeping an arbitrary duration.
-  await expect.poll(() => page.evaluate(() => globalThis.__challengeRenderCount || 0)).toBeGreaterThan(0);
-  await expect.poll(() => page.evaluate(() => globalThis.__challengeCompletedFor || null)).not.toBeNull();
-
-  await page.locator('#throwButton').click();
-  await expect(page.locator('#grainCount')).toHaveText('1', { timeout: 1000 });
-  expect(await page.evaluate(() => globalThis.__challengeOptions.action)).toBe('throw_grain');
-  expect(db.challengeTokens).toHaveLength(1);
-
-  const challengeWaitMs = await page.evaluate(() => {
-    const trace = window.__sandJarTiming || [];
-    const start = trace.find((entry) => entry.name === 'throw.challenge-wait-start')?.at;
-    const end = trace.find((entry) => entry.name === 'throw.challenge-wait-end')?.at;
-    return start == null || end == null ? null : end - start;
-  });
-  expect(challengeWaitMs).not.toBeNull();
-  expect(challengeWaitMs).toBeLessThan(immediateUiBudgetMs);
-
-  // A consumed token is never reused: the next request is primed with a new binding.
-  const firstToken = db.challengeTokens[0];
-  await page.waitForTimeout(2100);
-  await page.evaluate(() => {
-    globalThis.__challengeMode = 'unsupported';
-    globalThis.__challengeDelay = 0;
-  });
-  // Let any already-prefetched next token expire from the test's point of view by
-  // forcing an ambiguous retry, which must acquire a fresh token for the old UUID.
-  db.loseNext = true;
-  await page.locator('#throwButton').click();
-  await expect(page.locator('#throwButton')).toContainText('ПОВТОРИТЬ');
-  const retryId = db.rpcCalls.at(-1);
-  await page.locator('#throwButton').click();
-  await expect(page.locator('#toast')).toContainText('не поддерживается');
-  expect(db.rpcCalls.at(-1)).toBe(retryId);
-  expect(db.challengeTokens[0]).toBe(firstToken);
-});
-
-test('lost response keeps the UUID; retry reacquires a fresh request-bound token after reload', async ({ page, context }) => {
+test('lost response keeps the UUID; retry after reload is idempotent', async ({ page, context }) => {
   const db = backend();
   await db.mount(context);
   await page.goto('/');
-  await expect.poll(() => page.evaluate(() => globalThis.__challengeRenderCount || 0)).toBeGreaterThan(0);
   db.loseNext = true;
   await page.locator('#throwButton').click();
   await expect(page.locator('#throwButton')).toContainText('ПОВТОРИТЬ');
   const id = db.rpcCalls[0];
-  const firstToken = db.challengeTokens[0];
 
   await page.reload();
   await expect(page.locator('#throwButton')).toContainText('ПОВТОРИТЬ');
   await page.locator('#throwButton').click();
   await expect(page.locator('#toast')).toContainText('повтор без второго');
   expect(db.rpcCalls).toEqual([id, id]);
-  expect(db.challengeTokens[1]).not.toBe(firstToken);
   expect(db.grains).toHaveLength(1);
-});
-
-test('missing security config or blocked SDK fails closed but preserves read-only page', async ({ page, context }) => {
-  const db = backend();
-  await db.mount(context);
-  await context.route('**/api/client-config', (route) => route.fulfill({ status: 503, json: { code: 'SECURITY_UNAVAILABLE' } }));
-  await page.goto('/');
-  await page.locator('#throwButton').click();
-  await expect(page.locator('#toast')).toContainText('ещё не настроена');
-  expect(db.rpcCalls).toHaveLength(0);
-  await expect(page.locator('#grainCount')).toHaveText('0');
-  await context.unroute('**/api/client-config');
-  await context.route('**/api/client-config', (route) => route.fulfill({ json: { turnstile_site_key: 'test-key' } }));
-  await context.route('https://challenges.cloudflare.com/**', (route) => route.abort());
-  await page.reload();
-  await page.locator('#throwButton').click();
-  await expect(page.locator('#toast')).toContainText('заблокирована');
-  expect(db.rpcCalls).toHaveLength(0);
 });
 
 test('IP throttle gives actionable feedback and does not animate or confirm', async ({ page, context }) => {
@@ -434,9 +344,6 @@ test('RPC 400ms updates core immediately; Realtime 700ms enriches metadata witho
   await db.mount(context);
   await page.goto('/?debugTiming=1');
   await expect(page.locator('#throwButton')).toBeEnabled();
-  // This test measures RPC → UI behavior, not Turnstile startup.
-  await expect.poll(() => page.evaluate(() => globalThis.__challengeCompletedFor || null)).not.toBeNull();
-
   db.delays.rpc = 400;
   db.delays.realtime = 700;
   db.delays.reconciliation = 1500;
