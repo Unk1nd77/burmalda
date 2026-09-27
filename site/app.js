@@ -9,7 +9,7 @@ import { createTurnstile } from './turnstile.js';
 const $ = (id) => document.getElementById(id);
 const challenge = createTurnstile($('turnstileContainer'), $('securityStatus'));
 const money = (cents) => `$${(cents / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-let store, snapshot, bridge, busy = false, connected = false, sceneReady = false, sceneFailed = false;
+let store, throwRequest, snapshot, bridge, busy = false, connected = false, sceneReady = false, sceneFailed = false;
 let toastTimer, cooldownTimer, watching = false;
 const sandScene = new SandScene($('jarCanvas'), {
   state: ({ ready, reset }) => {
@@ -36,6 +36,13 @@ function cooldownRemainingMs() {
 
 function rateLimitRemainingMs() {
   return store?.rateLimitRemainingMs?.() ?? 0;
+}
+
+function warmChallenge() {
+  if (!store || !throwRequest?.prepare) return;
+  if (!store.pending && snapshot?.round?.status && snapshot.round.status !== 'open') return;
+  const requestId = store.prepareRequestId();
+  void throwRequest.prepare(requestId).catch(() => {});
 }
 
 function submissionWaitRemainingMs() {
@@ -189,12 +196,17 @@ async function throwMine({ propagate = false } = {}) {
   } finally {
     busy = false;
     updateButton();
+    warmChallenge();
   }
 }
 
 async function nextRound() {
   if (busy || !store) return;
-  try { await store.followActive(); document.title = 'Sand Jar — живая банка'; }
+  try {
+    await store.followActive();
+    document.title = 'Sand Jar — живая банка';
+    warmChallenge();
+  }
   catch (error) { connection('offline'); showToast(error.message); }
 }
 
@@ -234,17 +246,25 @@ function initialize() {
     try {
       // Auth is shared via localStorage; pending throws are isolated per tab.
       const client = await getSupabaseClient();
-      store ??= new GameStore(client, {
-        storage: sessionStorage,
-        onSnapshot: render,
-        onConnection: connection,
-        throwRequest: createThrowRequest(client, challenge),
-      });
+      if (!store) {
+        throwRequest = createThrowRequest(client, challenge);
+        store = new GameStore(client, {
+          storage: sessionStorage,
+          onSnapshot: render,
+          onConnection: connection,
+          throwRequest,
+        });
+        // Start the next Managed challenge immediately. The token is normally
+        // ready before the throw button becomes usable, so CAPTCHA latency stays
+        // off the click → RPC critical path.
+        warmChallenge();
+      }
       const saved = sessionStorage.getItem('sand-jar:round');
       if (saved && /^\d+$/.test(saved)) store.watchId = Number(saved);
       await store.start();
-      // Warm the SDK/config without issuing tokens or blocking read-only visitors.
-      void challenge.prepare().catch(() => {});
+      // start() may restore an older ambiguous UUID; rebind the prefetched
+      // challenge to that exact request before the user retries.
+      warmChallenge();
       syncCooldown();
     } catch (error) {
       connection('offline');
