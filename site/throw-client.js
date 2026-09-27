@@ -13,17 +13,8 @@ const retryAfterSeconds = (response, payload, now = Date.now()) => {
   return Number.isFinite(at) ? Math.max(0, Math.ceil((at - now) / 1000)) : null;
 };
 
-export function createThrowRequest(client, challenge) {
+export function createThrowRequest(client) {
   return async function throwRequest(requestId) {
-    let token;
-    timingMark('throw.challenge-wait-start');
-    try { token = await challenge.getToken(requestId); }
-    catch (error) {
-      timingMark('throw.challenge-wait-end');
-      return { data: null, error: { code: 'TURNSTILE_CLIENT_ERROR', message: error.message }, status: 403 };
-    }
-    timingMark('throw.challenge-wait-end');
-    // Re-read the session after a potentially interactive challenge (JWT may have refreshed).
     const { data: sessionData, error: sessionError } = await client.auth.getSession();
     const accessToken = sessionData?.session?.access_token;
     if (sessionError || !accessToken) {
@@ -39,8 +30,8 @@ export function createThrowRequest(client, challenge) {
           authorization: `Bearer ${accessToken}`,
           'content-type': 'application/json',
         },
-        body: JSON.stringify({ request_id: requestId, turnstile_token: token }),
-        signal: AbortSignal.timeout(20000),
+        body: JSON.stringify({ request_id: requestId }),
+        signal: AbortSignal.timeout(15000),
       });
       timingMark('throw.http-end');
     } catch (error) {
