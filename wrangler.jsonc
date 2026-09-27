@@ -5,8 +5,7 @@
 
   "vars": {
     "SUPABASE_URL": "https://owxsetpqaonywaiwsnrb.supabase.co",
-    "SUPABASE_PUBLISHABLE_KEY": "sb_publishable_pByrXo7IF8Y1-UvgV7QJFw_Y0xWymNt",
-    "TURNSTILE_SITE_KEY": "0x4AAAAAAFDyKMV7stC4DLaO"
+    "SUPABASE_PUBLISHABLE_KEY": "sb_publishable_pByrXo7IF8Y1-UvgV7QJFw_Y0xWymNt"
   },
 
   "ratelimits": [
@@ -32,8 +31,7 @@
   "previews": {
     "vars": {
       "SUPABASE_URL": "https://owxsetpqaonywaiwsnrb.supabase.co",
-      "SUPABASE_PUBLISHABLE_KEY": "sb_publishable_pByrXo7IF8Y1-UvgV7QJFw_Y0xWymNt",
-      "TURNSTILE_SITE_KEY": "0x4AAAAAAFDyOYrGi6aH44T9"
+      "SUPABASE_PUBLISHABLE_KEY": "sb_publishable_pByrXo7IF8Y1-UvgV7QJFw_Y0xWymNt"
     },
 
     "ratelimits": [
@@ -50,8 +48,7 @@
 
   "secrets": {
     "required": [
-      "SAND_WORKER_SECRET",
-      "TURNSTILE_SECRET_KEY"
+      "SAND_WORKER_SECRET"
     ]
   }
 }

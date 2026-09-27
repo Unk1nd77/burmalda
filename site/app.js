@@ -4,10 +4,8 @@ import { createThrowRequest } from './throw-client.js';
 import { GameStore, ROUND_CAPACITY, potCents } from './game-store.js';
 import { SceneSync } from './scene-sync.js';
 import { timingMark } from './timing.js';
-import { createTurnstile } from './turnstile.js';
 
 const $ = (id) => document.getElementById(id);
-const challenge = createTurnstile($('turnstileContainer'), $('securityStatus'));
 const money = (cents) => `$${(cents / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 let store, snapshot, bridge, busy = false, connected = false, sceneReady = false, sceneFailed = false;
 let toastTimer, cooldownTimer, watching = false;
@@ -238,13 +236,11 @@ function initialize() {
         storage: sessionStorage,
         onSnapshot: render,
         onConnection: connection,
-        throwRequest: createThrowRequest(client, challenge),
+        throwRequest: createThrowRequest(client),
       });
       const saved = sessionStorage.getItem('sand-jar:round');
       if (saved && /^\d+$/.test(saved)) store.watchId = Number(saved);
       await store.start();
-      // Warm the SDK/config without issuing tokens or blocking read-only visitors.
-      void challenge.prepare().catch(() => {});
       syncCooldown();
     } catch (error) {
       connection('offline');

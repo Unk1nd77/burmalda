@@ -1,3 +1,5 @@
+import { timingMark } from './timing.js';
+
 const retryAfterSeconds = (response, payload, now = Date.now()) => {
   const direct = Number(payload?.retry_after_seconds);
   if (Number.isFinite(direct) && direct >= 0) return Math.ceil(direct);
@@ -11,14 +13,8 @@ const retryAfterSeconds = (response, payload, now = Date.now()) => {
   return Number.isFinite(at) ? Math.max(0, Math.ceil((at - now) / 1000)) : null;
 };
 
-export function createThrowRequest(client, challenge) {
+export function createThrowRequest(client) {
   return async function throwRequest(requestId) {
-    let token;
-    try { token = await challenge.getToken(requestId); }
-    catch (error) {
-      return { data: null, error: { code: 'TURNSTILE_CLIENT_ERROR', message: error.message }, status: 403 };
-    }
-    // Re-read the session after a potentially interactive challenge (JWT may have refreshed).
     const { data: sessionData, error: sessionError } = await client.auth.getSession();
     const accessToken = sessionData?.session?.access_token;
     if (sessionError || !accessToken) {
@@ -27,16 +23,19 @@ export function createThrowRequest(client, challenge) {
 
     let response;
     try {
+      timingMark('throw.http-start');
       response = await fetch('/api/throw-grain', {
         method: 'POST',
         headers: {
           authorization: `Bearer ${accessToken}`,
           'content-type': 'application/json',
         },
-        body: JSON.stringify({ request_id: requestId, turnstile_token: token }),
-        signal: AbortSignal.timeout(20000),
+        body: JSON.stringify({ request_id: requestId }),
+        signal: AbortSignal.timeout(15000),
       });
+      timingMark('throw.http-end');
     } catch (error) {
+      timingMark('throw.http-end');
       return { data: null, error: { message: error?.message || 'Network error' }, status: 0 };
     }
 

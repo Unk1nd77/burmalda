@@ -117,7 +117,7 @@ test('lost RPC response retains UUID across reload; replay does not create new r
   } finally { second.dispose(); }
 });
 
-test('security failures during an ambiguous retry retain UUID across reload and never confirm a grain', async () => {
+test('definite API rejection during an ambiguous retry retains UUID for safe replay', async () => {
   const client = fakeClient(), storage = memory(), ids = [];
   let reply = { status: 0, error: { message: 'lost response' } };
   const throwRequest = async (id) => { ids.push(id); return reply; };
@@ -126,16 +126,15 @@ test('security failures during an ambiguous retry retain UUID across reload and 
   await assert.rejects(first.throwGrain());
   const id = first.pending.requestId;
   first.dispose();
+
   const second = new GameStore(client, { storage, throwRequest });
   try {
     await second.start();
-    for (const [code, status] of [['TURNSTILE_CLIENT_ERROR', 403], ['TURNSTILE_REJECTED', 403],
-      ['TURNSTILE_REQUIRED', 403], ['SECURITY_UNAVAILABLE', 503], ['PGRST301', 401]]) {
-      reply = { status, error: { code, message: 'Security check' } };
-      await assert.rejects(second.throwGrain(), (error) => error.code === code && !error.ambiguous);
-      assert.equal(second.pending.requestId, id);
-      assert.equal(second.snapshot.round.grain_count, 0);
-    }
+    reply = { status: 401, error: { code: 'PGRST301', message: 'JWT expired' } };
+    await assert.rejects(second.throwGrain(), (error) => error.code === 'PGRST301' && !error.ambiguous);
+    assert.equal(second.pending.requestId, id);
+    assert.equal(second.snapshot.round.grain_count, 0);
+
     reply = { status: 200, data: { round_id: 1, grain_number: 1, pot_cents: 25, replayed: true, ...cooldown() } };
     await second.throwGrain();
     assert.ok(ids.every((value) => value === id));
@@ -143,7 +142,6 @@ test('security failures during an ambiguous retry retain UUID across reload and 
     assert.equal(second.snapshot.round.grain_count, 1);
   } finally { second.dispose(); }
 });
-
 test('fresh request rejected by ingress rate limit clears UUID and blocks immediate resubmission', async () => {
   const client = fakeClient(), shared = memory();
   let calls = 0;
