@@ -98,7 +98,7 @@ test('lost RPC response retains UUID across reload; replay does not create new r
   try {
     await second.start();
     client.reply = { data: { round_id: 1, grain_number: 1, pot_cents: 25, replayed: true, ...cooldown() } };
-    const reply = await second.throwGrain();
+    await second.throwGrain();
     assert.equal(client.requests[1].p_request_id, id);
     assert.equal(second.pending, null);
     assert.equal(second.snapshot.grains.length, 0); // Replay core must not invent an activity row.
@@ -115,6 +115,89 @@ test('lost RPC response retains UUID across reload; replay does not create new r
     assert.equal('user_id' in second.snapshot.grains[0], false);
     assert.equal('request_id' in second.snapshot.grains[0], false);
   } finally { second.dispose(); }
+});
+
+test('security failures during an ambiguous retry retain UUID across reload and never confirm a grain', async () => {
+  const client = fakeClient(), storage = memory(), ids = [];
+  let reply = { status: 0, error: { message: 'lost response' } };
+  const throwRequest = async (id) => { ids.push(id); return reply; };
+  const first = new GameStore(client, { storage, throwRequest });
+  await first.start();
+  await assert.rejects(first.throwGrain());
+  const id = first.pending.requestId;
+  first.dispose();
+  const second = new GameStore(client, { storage, throwRequest });
+  try {
+    await second.start();
+    for (const [code, status] of [['TURNSTILE_CLIENT_ERROR', 403], ['TURNSTILE_REJECTED', 403],
+      ['TURNSTILE_REQUIRED', 403], ['SECURITY_UNAVAILABLE', 503], ['PGRST301', 401]]) {
+      reply = { status, error: { code, message: 'Security check' } };
+      await assert.rejects(second.throwGrain(), (error) => error.code === code && !error.ambiguous);
+      assert.equal(second.pending.requestId, id);
+      assert.equal(second.snapshot.round.grain_count, 0);
+    }
+    reply = { status: 200, data: { round_id: 1, grain_number: 1, pot_cents: 25, replayed: true, ...cooldown() } };
+    await second.throwGrain();
+    assert.ok(ids.every((value) => value === id));
+    assert.equal(second.pending, null);
+    assert.equal(second.snapshot.round.grain_count, 1);
+  } finally { second.dispose(); }
+});
+
+test('fresh request rejected by ingress rate limit clears UUID and blocks immediate resubmission', async () => {
+  const client = fakeClient(), shared = memory();
+  let calls = 0;
+  const store = new GameStore(client, {
+    storage: memory(), cooldownStorage: shared,
+    throwRequest: async () => {
+      calls++;
+      return { data: null, status: 429, error: {
+        code: 'RATE_LIMITED', message: 'Подождите минуту.', retry_after_seconds: 60,
+      } };
+    },
+  });
+  await store.start();
+  try {
+    await assert.rejects(store.throwGrain(), (error) =>
+      error.code === 'RATE_LIMITED' && error.retryAfterMs === 60000 && error.ambiguous === false);
+    assert.equal(store.pending, null);
+    assert.ok(store.rateLimitRemainingMs() > 59000);
+
+    await assert.rejects(store.throwGrain(), (error) =>
+      error.code === 'LOCAL_RATE_LIMIT' && error.status === 429);
+    assert.equal(calls, 1);
+  } finally { store.dispose(); }
+});
+
+test('ingress rate limit preserves an older ambiguous UUID but blocks replay until the wait expires', async () => {
+  const client = fakeClient(), storage = memory(), shared = memory(), ids = [];
+  let reply = { data: null, status: 0, error: { message: 'lost response' } };
+  const store = new GameStore(client, {
+    storage, cooldownStorage: shared,
+    throwRequest: async (id) => { ids.push(id); return reply; },
+  });
+  await store.start();
+  try {
+    await assert.rejects(store.throwGrain());
+    const id = store.pending.requestId;
+
+    reply = { data: null, status: 429, error: {
+      code: 'RATE_LIMITED', message: 'Подождите минуту.', retry_after_seconds: 60,
+    } };
+    await assert.rejects(store.throwGrain(), (error) => error.code === 'RATE_LIMITED');
+    assert.equal(store.pending.requestId, id);
+    assert.ok(store.rateLimitRemainingMs() > 59000);
+
+    await assert.rejects(store.throwGrain(), (error) => error.code === 'LOCAL_RATE_LIMIT');
+    assert.deepEqual(ids, [id, id]);
+
+    shared.removeItem(store.rateLimitKey);
+    reply = { data: { round_id: 1, grain_number: 1, pot_cents: 25,
+      round_closed: false, winner_grain: null, replayed: true, ...cooldown() }, status: 200 };
+    await store.throwGrain();
+    assert.deepEqual(ids, [id, id, id]);
+    assert.equal(store.pending, null);
+  } finally { store.dispose(); }
 });
 
 test('double click guarded; no snapshot update while RPC is unconfirmed', async () => {

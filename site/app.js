@@ -4,8 +4,10 @@ import { createThrowRequest } from './throw-client.js';
 import { GameStore, ROUND_CAPACITY, potCents } from './game-store.js';
 import { SceneSync } from './scene-sync.js';
 import { timingMark } from './timing.js';
+import { createTurnstile } from './turnstile.js';
 
 const $ = (id) => document.getElementById(id);
+const challenge = createTurnstile($('turnstileContainer'), $('securityStatus'));
 const money = (cents) => `$${(cents / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 let store, snapshot, bridge, busy = false, connected = false, sceneReady = false, sceneFailed = false;
 let toastTimer, cooldownTimer, watching = false;
@@ -32,9 +34,19 @@ function cooldownRemainingMs() {
   return store?.cooldownRemainingMs?.() ?? 0;
 }
 
+function rateLimitRemainingMs() {
+  return store?.rateLimitRemainingMs?.() ?? 0;
+}
+
+function submissionWaitRemainingMs() {
+  const ingress = rateLimitRemainingMs();
+  const dbCooldown = store?.pending ? 0 : cooldownRemainingMs();
+  return Math.max(ingress, dbCooldown);
+}
+
 function syncCooldown() {
   clearTimeout(cooldownTimer);
-  const remaining = cooldownRemainingMs();
+  const remaining = submissionWaitRemainingMs();
   if (remaining > 0) {
     cooldownTimer = setTimeout(() => {
       cooldownTimer = null;
@@ -45,15 +57,18 @@ function syncCooldown() {
 }
 
 function updateButton() {
-  const remaining = cooldownRemainingMs();
-  const cooldownBlocked = remaining > 0 && !store?.pending;
-  const disabled = !store?.userId || !snapshot || !connected || busy || cooldownBlocked || !sceneReady || sceneFailed ||
-    (snapshot.round.status !== 'open' && !store.pending);
+  const cooldownRemaining = cooldownRemainingMs();
+  const rateLimitRemaining = rateLimitRemainingMs();
+  const cooldownBlocked = cooldownRemaining > 0 && !store?.pending;
+  const rateLimitBlocked = rateLimitRemaining > 0;
+  const waitRemaining = Math.max(rateLimitRemaining, cooldownBlocked ? cooldownRemaining : 0);
+  const disabled = !store?.userId || !snapshot || !connected || busy || cooldownBlocked || rateLimitBlocked ||
+    !sceneReady || sceneFailed || (snapshot.round.status !== 'open' && !store.pending);
   $('throwButton').disabled = disabled;
   $('modalThrow').disabled = disabled;
   $('throwButton').querySelector('strong').textContent = busy ? 'ОТПРАВЛЯЕМ…' :
-    store?.pending ? 'ПОВТОРИТЬ ЗАПРОС' :
-      cooldownBlocked ? `ПОДОЖДИТЕ ${Math.max(1, Math.ceil(remaining / 1000))} С` : 'БРОСИТЬ ПЕСЧИНКУ';
+    waitRemaining > 0 ? `ПОДОЖДИТЕ ${Math.max(1, Math.ceil(waitRemaining / 1000))} С` :
+      store?.pending ? 'ПОВТОРИТЬ ЗАПРОС' : 'БРОСИТЬ ПЕСЧИНКУ';
 }
 
 function connection(status) {
@@ -208,7 +223,7 @@ $('notifyButton').addEventListener('click', () => {
 window.addEventListener('online', () => { if (store?.userId) void refresh(); else void initialize(); });
 window.addEventListener('offline', () => connection('offline'));
 window.addEventListener('storage', (event) => {
-  if (event.key && event.key === store?.cooldownKey) syncCooldown();
+  if (event.key && (event.key === store?.cooldownKey || event.key === store?.rateLimitKey)) syncCooldown();
 });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) void refresh(); });
 
@@ -223,11 +238,13 @@ function initialize() {
         storage: sessionStorage,
         onSnapshot: render,
         onConnection: connection,
-        throwRequest: createThrowRequest(client),
+        throwRequest: createThrowRequest(client, challenge),
       });
       const saved = sessionStorage.getItem('sand-jar:round');
       if (saved && /^\d+$/.test(saved)) store.watchId = Number(saved);
       await store.start();
+      // Warm the SDK/config without issuing tokens or blocking read-only visitors.
+      void challenge.prepare().catch(() => {});
       syncCooldown();
     } catch (error) {
       connection('offline');

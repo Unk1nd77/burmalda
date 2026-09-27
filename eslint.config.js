@@ -31,4 +31,9 @@ export default defineConfig([
       globals: globals.node,
     },
   },
+  {
+    // Playwright callbacks execute in the browser, while the harness runs in Node.
+    files: ['tests/browser/**/*.js'],
+    languageOptions: { globals: globals.browser },
+  },
 ]);

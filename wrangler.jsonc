@@ -2,10 +2,24 @@
   "name": "burmalda",
   "main": "./worker/index.js",
   "compatibility_date": "2026-09-25",
+
   "vars": {
     "SUPABASE_URL": "https://owxsetpqaonywaiwsnrb.supabase.co",
-    "SUPABASE_PUBLISHABLE_KEY": "sb_publishable_pByrXo7IF8Y1-UvgV7QJFw_Y0xWymNt"
+    "SUPABASE_PUBLISHABLE_KEY": "sb_publishable_pByrXo7IF8Y1-UvgV7QJFw_Y0xWymNt",
+    "TURNSTILE_SITE_KEY": "0x4AAAAAAFDyKMV7stC4DLaO"
   },
+
+  "ratelimits": [
+    {
+      "name": "THROW_RATE_LIMITER",
+      "namespace_id": "229401",
+      "simple": {
+        "limit": 30,
+        "period": 60
+      }
+    }
+  ],
+
   "assets": {
     "directory": "./site",
     "binding": "ASSETS",
@@ -14,15 +28,30 @@
       "/api/*"
     ]
   },
+
   "previews": {
     "vars": {
       "SUPABASE_URL": "https://owxsetpqaonywaiwsnrb.supabase.co",
-      "SUPABASE_PUBLISHABLE_KEY": "sb_publishable_pByrXo7IF8Y1-UvgV7QJFw_Y0xWymNt"
-    }
+      "SUPABASE_PUBLISHABLE_KEY": "sb_publishable_pByrXo7IF8Y1-UvgV7QJFw_Y0xWymNt",
+      "TURNSTILE_SITE_KEY": "0x4AAAAAAFDyOYrGi6aH44T9"
+    },
+
+    "ratelimits": [
+      {
+        "name": "THROW_RATE_LIMITER",
+        "namespace_id": "229402",
+        "simple": {
+          "limit": 30,
+          "period": 60
+        }
+      }
+    ]
   },
+
   "secrets": {
     "required": [
-      "SAND_WORKER_SECRET"
+      "SAND_WORKER_SECRET",
+      "TURNSTILE_SECRET_KEY"
     ]
   }
 }

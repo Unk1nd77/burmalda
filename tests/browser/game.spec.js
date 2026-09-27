@@ -12,7 +12,7 @@ function backend() {
     rounds: [openRound()], grains: [], signIns: 0, rpcCalls: [], sockets: [],
     directThrowRpcCalls: 0, directGrainReads: 0, realtimeConfigs: [],
     failNext: false, loseNext: false, lastRpcResponseAt: null, selectDelayOnce: 0, selectsInFlight: 0,
-    cooldownMs: 2000, failCooldownMs: 2000,
+    cooldownMs: 2000, failCooldownMs: 2000, challengeTokens: [],
     delays: { rpc: 0, realtime: 0, reconciliation: 0 },
   };
 
@@ -83,6 +83,25 @@ function backend() {
   };
 
   state.mount = async (context) => {
+    await context.route('**/api/client-config', (route) => route.fulfill({ json: { turnstile_site_key: 'test-key' } }));
+    await context.route('https://challenges.cloudflare.com/**', (route) => route.fulfill({
+      contentType: 'text/javascript', body: `
+        let serial = 0;
+        globalThis.turnstile = {
+          ready: () => { throw new Error('Turnstile ready() is invalid with async/defer loading'); },
+          remove: () => {},
+          render: (container, options) => {
+            globalThis.__challengeOptions = {action: options.action, cData: options.cData};
+            const token = 'test-token-' + (++serial) + '-' + crypto.randomUUID() + '-' + options.cData;
+            setTimeout(() => {
+              const mode = globalThis.__challengeMode || 'success';
+              if (mode === 'success') options.callback(token);
+              else options[mode + '-callback']();
+            }, globalThis.__challengeDelay || 0);
+            return String(serial);
+          }
+        };`,
+    }));
     await context.route('**/supabase-config.js', (route) => route.fulfill({ contentType: 'text/javascript', body:
       `export const SUPABASE_URL = '${url}'; export const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_local_test_only';` }));
     await context.route('https://esm.sh/**', (route) => route.fulfill({ contentType: 'text/javascript', body: sdk }));
@@ -93,7 +112,9 @@ function backend() {
       const respond = (data, status = 200) => route.fulfill({
         status, contentType: 'application/json', body: JSON.stringify(data),
       });
-      const { request_id: requestId } = request.postDataJSON();
+      const { request_id: requestId, turnstile_token: token } = request.postDataJSON();
+      expect(token).toMatch(/^test-token-/);
+      state.challengeTokens.push(token);
       state.rpcCalls.push(requestId);
       if (state.failNext) {
         state.failNext = false;
@@ -206,6 +227,88 @@ function backend() {
 
   return state;
 }
+
+test('Turnstile waits for validation; failed/expired challenges never send a throw; retry uses a fresh token', async ({ page, context }) => {
+  const db = backend();
+  await db.mount(context);
+  await page.goto('/');
+  await expect(page.locator('#throwButton')).toBeEnabled();
+  for (const mode of ['error', 'expired', 'timeout', 'unsupported']) {
+    await page.evaluate((value) => { globalThis.__challengeMode = value; }, mode);
+    await page.locator('#throwButton').click();
+    await expect(page.locator('#toast')).toContainText('Проверка не пройдена');
+    await expect(page.locator('#throwButton')).toBeEnabled();
+    expect(db.rpcCalls).toHaveLength(0);
+    await expect(page.locator('#grainCount')).toHaveText('0');
+  }
+  await page.evaluate(() => { globalThis.__challengeMode = 'success'; globalThis.__challengeDelay = 1200; });
+  await page.locator('#throwButton').click();
+  await expect(page.locator('#securityStatus')).toContainText('Проверяем');
+  await expect(page.locator('#throwButton')).toBeDisabled();
+  expect(db.rpcCalls).toHaveLength(0);
+  await expect(page.locator('#grainCount')).toHaveText('1');
+  expect(await page.evaluate(() => globalThis.__challengeOptions)).toEqual({ action: 'throw_grain', cData: db.rpcCalls[0] });
+  expect(db.challengeTokens).toHaveLength(1);
+});
+
+test('lost response + challenge failure + reload retains idempotency UUID and reacquires a token', async ({ page, context }) => {
+  const db = backend();
+  await db.mount(context);
+  await page.goto('/');
+  db.loseNext = true;
+  await page.locator('#throwButton').click();
+  await expect(page.locator('#throwButton')).toContainText('ПОВТОРИТЬ');
+  const id = db.rpcCalls[0];
+  await page.evaluate(() => { globalThis.__challengeMode = 'error'; });
+  await page.locator('#throwButton').click();
+  await expect(page.locator('#toast')).toContainText('Проверка не пройдена');
+  await expect(page.locator('#throwButton')).toContainText('ПОВТОРИТЬ');
+  await page.reload();
+  await expect(page.locator('#throwButton')).toContainText('ПОВТОРИТЬ');
+  await page.locator('#throwButton').click();
+  await expect(page.locator('#toast')).toContainText('повтор без второго');
+  expect(db.rpcCalls).toEqual([id, id]);
+  expect(db.challengeTokens[0]).not.toBe(db.challengeTokens[1]);
+  expect(db.grains).toHaveLength(1);
+});
+
+test('missing security config or blocked SDK fails closed but preserves read-only page', async ({ page, context }) => {
+  const db = backend();
+  await db.mount(context);
+  await context.route('**/api/client-config', (route) => route.fulfill({ status: 503, json: { code: 'SECURITY_UNAVAILABLE' } }));
+  await page.goto('/');
+  await page.locator('#throwButton').click();
+  await expect(page.locator('#toast')).toContainText('ещё не настроена');
+  expect(db.rpcCalls).toHaveLength(0);
+  await expect(page.locator('#grainCount')).toHaveText('0');
+  await context.unroute('**/api/client-config');
+  await context.route('**/api/client-config', (route) => route.fulfill({ json: { turnstile_site_key: 'test-key' } }));
+  await context.route('https://challenges.cloudflare.com/**', (route) => route.abort());
+  await page.reload();
+  await page.locator('#throwButton').click();
+  await expect(page.locator('#toast')).toContainText('заблокирована');
+  expect(db.rpcCalls).toHaveLength(0);
+});
+
+test('IP throttle gives actionable feedback and does not animate or confirm', async ({ page, context }) => {
+  const db = backend();
+  await db.mount(context);
+  await context.route('**/api/throw-grain', (route) => route.fulfill({ status: 429,
+    headers: { 'retry-after': '60' }, json: { code: 'RATE_LIMITED', message: 'Слишком много запросов с этой сети. Подождите минуту.' } }));
+  await page.goto('/');
+  await page.locator('#throwButton').click();
+  await expect(page.locator('#toast')).toContainText('Подождите минуту');
+  await expect(page.locator('#grainCount')).toHaveText('0');
+  await expect(page.locator('#throwButton')).toBeDisabled();
+  await expect(page.locator('#throwButton').locator('strong')).toContainText(/ПОДОЖДИТЕ 60 С|ПОДОЖДИТЕ 59 С/);
+  expect(db.grains).toHaveLength(0);
+
+  // The response body intentionally omits retry_after_seconds: this verifies
+  // the client propagates Retry-After and persists the ingress wait.
+  await page.reload();
+  await expect(page.locator('#throwButton')).toBeDisabled();
+  await expect(page.locator('#throwButton').locator('strong')).toContainText(/ПОДОЖДИТЕ/);
+});
 
 test('missing key: safe disabled UI without signup or fabricated game', async ({ page, context }) => {
   const errors = [];

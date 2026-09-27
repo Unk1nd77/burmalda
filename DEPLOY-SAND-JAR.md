@@ -1,5 +1,12 @@
 # Sand Jar deployment
 
+## Следующий rollout: Turnstile + IP rate limiting
+
+Инструкция и обязательные проверки: [SECURITY-ROLLOUT.md](./SECURITY-ROLLOUT.md).
+Не публиковать эту версию с пустым `TURNSTILE_SITE_KEY` или без
+`TURNSTILE_SECRET_KEY`: броски намеренно блокируются (fail closed).
+Новые SQL-миграции для этого PR не нужны.
+
 Актуальная production-схема: Cloudflare Worker + static assets из `site/` + Supabase.
 
 ## Структура
