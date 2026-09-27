@@ -89,18 +89,43 @@ function backend() {
     await context.route('https://challenges.cloudflare.com/**', (route) => route.fulfill({
       contentType: 'text/javascript', body: `
         let serial = 0;
+        globalThis.__challengeRenders = globalThis.__challengeRenders || [];
         globalThis.turnstile = {
           ready: () => { throw new Error('Turnstile ready() is invalid with async/defer loading'); },
           remove: () => {},
           render: (container, options) => {
-            globalThis.__challengeOptions = {action: options.action, cData: options.cData};
-            const token = 'test-token-' + (++serial) + '-' + crypto.randomUUID() + '-' + options.cData;
+            const id = ++serial;
+            const mode = globalThis.__challengeModes?.shift() || globalThis.__challengeMode || 'success';
+            const config = {
+              id, action: options.action, cData: options.cData, mode,
+              retry: options.retry, retryInterval: options['retry-interval'],
+              refreshExpired: options['refresh-expired'], refreshTimeout: options['refresh-timeout'],
+            };
+            globalThis.__challengeOptions = config;
+            globalThis.__challengeRenders.push(config);
+            const token = () => 'test-token-' + id + '-' + crypto.randomUUID() + '-' + options.cData;
+            const succeed = () => options.callback(token());
             setTimeout(() => {
-              const mode = globalThis.__challengeMode || 'success';
-              if (mode === 'success') options.callback(token);
-              else options[mode + '-callback']();
+              if (mode === 'success') return succeed();
+              if (mode === 'unsupported') return options['unsupported-callback']();
+              if (mode === 'error') {
+                options['error-callback']();
+                if (options.retry === 'auto') setTimeout(succeed, 20);
+                return;
+              }
+              if (mode === 'expired') {
+                options['expired-callback']();
+                if (options['refresh-expired'] === 'auto') setTimeout(succeed, 20);
+                return;
+              }
+              if (mode === 'timeout') {
+                options['timeout-callback']();
+                if (options['refresh-timeout'] === 'auto') setTimeout(succeed, 20);
+                return;
+              }
+              options['error-callback']();
             }, globalThis.__challengeDelay || 0);
-            return String(serial);
+            return String(id);
           }
         };`,
     }));
