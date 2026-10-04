@@ -31,7 +31,8 @@
       </a>
       <div class="top-actions">
         <button class="text-button" id="howButton" type="button">Как это работает</button>
-        <span class="demo-pill"><i></i> Демо · без оплаты</span>
+        <button class="account-button" id="accountButton" type="button">Подключить кошелёк</button>
+        <span class="demo-pill"><i></i> Тест · оплата в TON</span>
       </div>
     </header>
 
@@ -81,11 +82,12 @@
           <button class="throw-button" id="throwButton" type="button" disabled>
             <span class="button-copy">
               <strong>БРОСИТЬ ПЕСЧИНКУ</strong>
-              <small id="throwPrice">тестовый бросок · без оплаты</small>
+              <small id="throwPrice">загружаем баланс…</small>
             </span>
             <span class="button-icon" aria-hidden="true">↓</span>
           </button>
           <p id="actionHint">Она останется в банке до конца раунда</p>
+          <button class="buy-button" id="buyButton" type="button">Купить песчинки</button>
         </div>
       </section>
 
@@ -118,7 +120,7 @@
     </main>
 
     <footer>
-      <span>Прототип механики · реальные средства не используются</span>
+      <span>Тестовая версия · песчинки покупаются за TON</span>
       <button id="resetButton" type="button">Обновить состояние</button>
     </footer>
 
@@ -132,7 +134,27 @@
         <div><span>3</span><p><strong>Узнайте результат</strong>На 500-м броске сервер выбирает победителя среди песчинок раунда. Физика — визуализация, не способ выбора победителя.</p></div>
       </div>
       <button class="modal-primary" id="modalThrow" type="button" disabled>Понятно, бросить песчинку</button>
-      <p class="modal-note">В этой версии всё работает в демонстрационном режиме без оплаты.</p>
+      <p class="modal-note">Каждый бросок тратит одну купленную песчинку.</p>
+    </dialog>
+
+    <dialog class="modal" id="accountModal">
+      <button class="modal-close" id="closeAccount" type="button" aria-label="Закрыть">×</button>
+      <p class="eyebrow">ИГРОК</p>
+      <h2>Ваш кошелёк</h2>
+      <p class="modal-text">Купленные песчинки привязаны к этому кошельку. Подключите его в другом браузере — баланс будет тот же.</p>
+      <p class="wallet-address" id="accountCurrent"></p>
+      <button class="modal-primary" id="accountDisconnect" type="button">Отключить кошелёк</button>
+    </dialog>
+
+    <dialog class="modal" id="shopModal">
+      <button class="modal-close" id="closeShop" type="button" aria-label="Закрыть">×</button>
+      <p class="eyebrow">ПЕСЧИНКИ</p>
+      <h2>Купить песчинки</h2>
+      <div class="shop-packs" id="shopPacks"></div>
+      <div id="shopPayment" hidden>
+        <p class="shop-summary" id="shopSummary"></p>
+        <p class="modal-text shop-waiting">Перевод отправлен. Ждём зачисления — обычно в течение пары минут, окно закроется само.</p>
+      </div>
     </dialog>
 
     <div class="winner-overlay" id="winnerOverlay" aria-live="assertive">

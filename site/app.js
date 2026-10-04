@@ -4,11 +4,13 @@ import { createThrowRequest } from './throw-client.js';
 import { GameStore, ROUND_CAPACITY, potCents } from './game-store.js';
 import { SceneSync } from './scene-sync.js';
 import { timingMark } from './timing.js';
+import { createShop } from './shop.js';
+import { createAccount } from './account.js';
 
 const $ = (id) => document.getElementById(id);
 const money = (cents) => `$${(cents / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 let store, snapshot, bridge, busy = false, connected = false, sceneReady = false, sceneFailed = false;
-let toastTimer, cooldownTimer, watching = false;
+let toastTimer, cooldownTimer, watching = false, shop = null, account = null;
 const sandScene = new SandScene($('jarCanvas'), {
   state: ({ ready, reset }) => {
     if (reset) { sceneReady = ready; bridge?.ready(); updateButton(); }
@@ -54,14 +56,23 @@ function syncCooldown() {
   updateButton();
 }
 
+// Purchased grains left; null while unknown (the server enforces it on throw).
+function grainBalance() {
+  return shop?.balance() ?? null;
+}
+
 function updateButton() {
+  const balance = grainBalance();
+  $('throwPrice').textContent = balance == null ? 'загружаем баланс…'
+    : balance > 0 ? `у вас песчинок: ${balance}` : 'песчинок нет · купите, чтобы бросить';
   const cooldownRemaining = cooldownRemainingMs();
   const rateLimitRemaining = rateLimitRemainingMs();
   const cooldownBlocked = cooldownRemaining > 0 && !store?.pending;
   const rateLimitBlocked = rateLimitRemaining > 0;
   const waitRemaining = Math.max(rateLimitRemaining, cooldownBlocked ? cooldownRemaining : 0);
   const disabled = !store?.userId || !snapshot || !connected || busy || cooldownBlocked || rateLimitBlocked ||
-    !sceneReady || sceneFailed || (snapshot.round.status !== 'open' && !store.pending);
+    !sceneReady || sceneFailed || (snapshot.round.status !== 'open' && !store.pending) ||
+    (balance === 0 && !store.pending);
   $('throwButton').disabled = disabled;
   $('modalThrow').disabled = disabled;
   $('throwButton').querySelector('strong').textContent = busy ? 'ОТПРАВЛЯЕМ…' :
@@ -126,7 +137,6 @@ function render(data) {
   $('potValue').textContent = money(potCents(round));
   $('grainCount').textContent = round.grain_count.toLocaleString('ru-RU');
   $('roundNumber').textContent = `#${String(round.id).padStart(4, '0')}`;
-  $('throwPrice').textContent = `тестовый бросок · ${money(round.price_cents)} · без оплаты`;
   $('previousPot').textContent = previous ? money(potCents(previous)) : '—';
   $('previousWinner').textContent = previous ? `раунд #${previous.id} · песчинка #${previous.winner_grain}` : 'завершённых раундов нет';
   const fill = round.grain_count / ROUND_CAPACITY;
@@ -148,7 +158,7 @@ function showWinner() {
   const winner = grains.find((grain) => grain.number === round.winner_grain);
   $('winnerGrain').textContent = `#${round.winner_grain}`;
   $('winnerTitle').textContent = winner?.is_mine === true ? 'Ваша песчинка победила!' : `Песчинка #${round.winner_grain} победила`;
-  $('winnerCopy').textContent = `Раунд #${round.id} · результат из БД. Демо без денежных выплат.`;
+  $('winnerCopy').textContent = `Раунд #${round.id} · результат из БД. Без денежных выплат.`;
   $('winnerPot').textContent = money(potCents(round));
   $('winnerOverlay').classList.add('show');
   if (watching) document.title = `Раунд #${round.id} завершён — Sand Jar`;
@@ -170,6 +180,7 @@ async function throwMine({ propagate = false } = {}) {
   try {
     const result = await store.throwGrain();
     bridge.confirm(result); // Only after successful RPC, never optimistic.
+    if (Number.isInteger(result.grain_balance)) shop?.setBalance(result.grain_balance);
     // If our Realtime INSERT arrived before the RPC response, expose its real metadata only now,
     // after core confirmation and the confirmed-grain animation have been applied.
     store.flushDeferredRealtime(result);
@@ -179,6 +190,7 @@ async function throwMine({ propagate = false } = {}) {
   } catch (error) {
     showToast(error.message || 'Не удалось отправить бросок.');
     syncCooldown();
+    if (error?.code === 'PT402') { shop?.setBalance(0); shop?.open(); }
     // Only ambiguous transport/server failures need an immediate reconciliation:
     // the write may have committed even though its response was lost.
     if (error?.ambiguous) store?.scheduleRefresh(0);
@@ -241,6 +253,15 @@ function initialize() {
       const saved = sessionStorage.getItem('sand-jar:round');
       if (saved && /^\d+$/.test(saved)) store.watchId = Number(saved);
       await store.start();
+      // Connecting or dropping a wallet changes whose grains this session spends.
+      try {
+        account ??= await createAccount({ client, showToast, onChange: (balance) => {
+          if (Number.isInteger(balance)) shop?.setBalance(balance);
+          else void shop?.refresh();
+        } });
+      } catch { /* TON Connect did not load: the game stays viewable, buying is unavailable. */ }
+      shop ??= createShop({ client, account, showToast, onBalance: updateButton });
+      void shop.refresh();
       syncCooldown();
     } catch (error) {
       connection('offline');
@@ -270,8 +291,8 @@ if (document.modelContext?.registerTool) {
           status: snapshot.round.status, winnerGrain: snapshot.round.winner_grain, connected,
           myGrains: snapshot.grains.filter((g) => g.is_mine === true).map((g) => g.number) };
       } },
-    { name: 'throw_demo_grain', title: 'Бросить тестовую песчинку',
-      description: 'Записать бесплатный тестовый бросок через Worker → Supabase throw_grain. Без платежей.',
+    { name: 'throw_demo_grain', title: 'Бросить песчинку',
+      description: 'Бросить одну купленную песчинку через Worker → Supabase throw_grain. Тратит баланс песчинок.',
       annotations: { readOnlyHint: false, untrustedContentHint: true },
       async execute(input) {
         validate(input);

@@ -267,6 +267,19 @@ footer button { font-size: .69rem; color: #777970; }
 .rule-list strong { color: var(--text); display: block; margin-bottom: 2px; }
 .modal-primary { width: 100%; margin-top: 26px; border: 0; border-radius: 14px; background: var(--sand); color: #18130b; padding: 15px; font-weight: 800; cursor: pointer; }
 .modal-note { text-align: center; color: var(--muted); font-size: .67rem; margin: 10px 0 0; }
+.buy-button { margin-top: 10px; border: 1px solid rgba(246,184,63,.35); border-radius: 999px; background: transparent; color: var(--sand); padding: 8px 16px; font: inherit; font-size: .78rem; font-weight: 700; cursor: pointer; }
+.buy-button:hover { background: rgba(246,184,63,.1); }
+.modal [hidden] { display: none; }
+.account-button { border: 1px solid var(--line); border-radius: 999px; background: transparent; color: var(--text); padding: 8px 14px; font: inherit; font-size: .75rem; font-weight: 700; cursor: pointer; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.account-button:hover { border-color: var(--sand); }
+.modal-text { margin: 0 0 16px; color: var(--muted); font-size: .85rem; line-height: 1.5; }
+.modal-text strong { color: var(--text); }
+.wallet-address { margin: 0 0 4px; padding: 12px; border-radius: 10px; background: rgba(255,255,255,.05); font-family: ui-monospace, monospace; font-size: .78rem; overflow-wrap: anywhere; }
+.shop-packs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+.shop-pack { border: 1px solid var(--line); border-radius: 14px; background: rgba(255,255,255,.04); color: var(--text); padding: 18px 8px; font: inherit; font-weight: 800; cursor: pointer; }
+.shop-pack:hover { border-color: var(--sand); color: var(--sand); }
+.shop-summary { margin: 0; text-align: center; font-weight: 800; }
+.shop-waiting { margin: 14px 0 0; text-align: center; }
 
 .winner-overlay { position: fixed; inset: 0; z-index: 20; display: none; place-items: center; background: rgba(5,6,5,.78); backdrop-filter: blur(12px); padding: 20px; }
 .winner-overlay.show { display: grid; animation: fadeIn .35s ease; }
