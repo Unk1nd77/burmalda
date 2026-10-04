@@ -1,6 +1,6 @@
 import { timingMark } from './timing.js';
 
-// Contract: 001_initial + 002_privacy_hardening + 008_authoritative_throw_cooldown.
+// Contract: 001_initial + 002_privacy_hardening + 008_authoritative_throw_cooldown + 010_paid_throws.
 // This module never writes tables directly.
 export const ROUND_CAPACITY = 500;
 export const potCents = (round) => Number.isInteger(round.pot_cents)
@@ -593,6 +593,7 @@ export class GameStore {
       const failure = new Error(error.code === 'P0001'
         ? (serverCooldownMs != null ? cooldownMessage(serverCooldownMs) : 'Между бросками нужно немного подождать.')
         : definiteIngressFailure ? error.message
+          : error.code === 'PT402' ? 'Песчинки закончились. Купите ещё, чтобы бросить.'
           : 'Бросок не подтверждён. Нажмите ещё раз, чтобы безопасно повторить запрос.');
       failure.code = error.code || 'THROW_FAILED';
       failure.status = status;

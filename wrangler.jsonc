@@ -2,6 +2,8 @@
   "name": "burmalda",
   "main": "./worker/index.js",
   "compatibility_date": "2026-09-25",
+  // @ton/core (wallet proof and transfer payloads) needs Buffer.
+  "compatibility_flags": ["nodejs_compat"],
 
   "workers_dev": true,
 
@@ -12,9 +14,18 @@
     }
   ],
 
+  // Scans the TON wallet for incoming grain payments.
+  "triggers": {
+    "crons": ["* * * * *"]
+  },
+
   "vars": {
     "SUPABASE_URL": "https://owxsetpqaonywaiwsnrb.supabase.co",
-    "SUPABASE_PUBLISHABLE_KEY": "sb_publishable_pByrXo7IF8Y1-UvgV7QJFw_Y0xWymNt"
+    "SUPABASE_PUBLISHABLE_KEY": "sb_publishable_pByrXo7IF8Y1-UvgV7QJFw_Y0xWymNt",
+    // Payments stay off (503) until TON_WALLET_ADDRESS is set.
+    "PAYMENT_PROVIDER": "ton",
+    "TON_WALLET_ADDRESS": "UQBa_1fOykt0_waF-ltqo1dGIMfEaVoXx9EQl4m2uIvDlGHc",
+    "GRAIN_PRICE_NANOTON": "10000000"
   },
 
   "ratelimits": [

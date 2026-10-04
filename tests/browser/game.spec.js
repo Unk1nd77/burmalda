@@ -14,7 +14,8 @@ function backend() {
     rounds: [openRound()], grains: [], signIns: 0, rpcCalls: [], sockets: [],
     directThrowRpcCalls: 0, directGrainReads: 0, realtimeConfigs: [],
     failNext: false, loseNext: false, lastRpcResponseAt: null, selectDelayOnce: 0, selectsInFlight: 0,
-    cooldownMs: 2000, failCooldownMs: 2000,
+    cooldownMs: 2000, failCooldownMs: 2000, balance: 1000, checkouts: [],
+    walletLinks: [], walletUnlinks: 0, transfers: [], rejectLink: false,
     delays: { rpc: 0, realtime: 0, reconciliation: 0 },
   };
 
@@ -89,6 +90,47 @@ function backend() {
       `export const SUPABASE_URL = '${url}'; export const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_local_test_only';` }));
     await context.route('https://esm.sh/**', (route) => route.fulfill({ contentType: 'text/javascript', body: sdk }));
 
+    // Stand-in for @tonconnect/ui: "connecting" picks window.__tonWallet at once
+    // and returns the challenge as its proof; transfers are recorded, not sent.
+    await context.route('https://esm.sh/@tonconnect/**', (route) => route.fulfill({ contentType: 'text/javascript', body: `
+      const KEY = 'fake-ton-wallet';
+      export const toUserFriendlyAddress = (raw) => 'UQ' + raw.slice(2, 10).toUpperCase() + 'xxxxxxxx' + raw.slice(-4).toUpperCase();
+      export class TonConnectUI {
+        constructor(options) {
+          this.manifestUrl = options.manifestUrl;
+          this.listeners = [];
+          this.request = null;
+          this.wallet = JSON.parse(localStorage.getItem(KEY) || 'null');
+          this.connectionRestored = Promise.resolve(Boolean(this.wallet));
+          window.__ton = this;
+        }
+        onStatusChange(listener) { this.listeners.push(listener); }
+        setConnectRequestParameters(request) { this.request = request; }
+        emit(extra = {}) { for (const listener of this.listeners) listener(this.wallet ? { ...this.wallet, ...extra } : null); }
+        async openModal() {
+          const address = window.__tonWallet || '0:' + 'ab'.repeat(32);
+          this.wallet = { account: { address, chain: '-239', publicKey: 'cd'.repeat(32), walletStateInit: 'state-init' } };
+          localStorage.setItem(KEY, JSON.stringify(this.wallet));
+          this.emit({ connectItems: { tonProof: { name: 'ton_proof', proof: { timestamp: 1, domain: { lengthBytes: 9, value: location.host }, payload: this.request?.value?.tonProof, signature: 'sig' } } } });
+        }
+        async disconnect() { this.wallet = null; localStorage.removeItem(KEY); this.emit(); }
+        async sendTransaction(transaction) {
+          if (window.__tonReject) throw new Error('User rejected');
+          await window.__recordTransfer(transaction);
+          return { boc: 'boc' };
+        }
+      }` }));
+    await context.exposeFunction('__recordTransfer', (transaction) => { state.transfers.push(transaction); });
+    const walletReply = (route, data, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data) });
+    await context.route('**/api/wallet/challenge', (route) => walletReply(route, { payload: 'challenge-payload' }));
+    await context.route('**/api/wallet/link', (route) => {
+      const body = route.request().postDataJSON();
+      if (state.rejectLink) return walletReply(route, { code: 'INVALID_WALLET_PROOF', message: 'Wallet proof rejected: bad signature' }, 403);
+      state.walletLinks.push({ userId: authUser(route.request()), address: body.address, payload: body.proof.payload });
+      return walletReply(route, { wallet: body.address, grain_balance: state.balance });
+    });
+    await context.route('**/api/wallet/unlink', (route) => { state.walletUnlinks++; return walletReply(route, { wallet: null }); });
+
     // Browser writes must use the same-origin Worker endpoint, never Supabase RPC directly.
     await context.route('**/api/throw-grain', async (route) => {
       const request = route.request();
@@ -113,6 +155,9 @@ function backend() {
 
       const userId = authUser(request);
       const existing = state.grains.find((g) => g.request_id === requestId && g.user_id === userId);
+      // Migration 010: a new throw spends one purchased grain, a replay does not.
+      if (!existing && state.balance <= 0) return respond({ code: 'PT402', message: 'No grains left' }, 402);
+      if (!existing) state.balance--;
       const grain = existing || state.add(userId, requestId);
       if (!existing) state.broadcast(grain);
       if (state.loseNext) {
@@ -132,7 +177,20 @@ function backend() {
         cooldown_ms: state.cooldownMs,
         cooldown_remaining_ms: state.cooldownMs,
         next_allowed_at: new Date(Date.now() + state.cooldownMs).toISOString(),
+        grain_balance: state.balance,
       });
+    });
+
+    await context.route('**/api/checkout', (route) => {
+      const { grains } = route.request().postDataJSON();
+      const paymentId = randomUUID();
+      state.checkouts.push({ paymentId, grains });
+      return route.fulfill({ status: 201, contentType: 'application/json', body: JSON.stringify({
+        payment_id: paymentId, provider: 'ton', grains,
+        address: 'UQTestWalletAddress', amount_nanoton: String(grains * 10000000), amount_ton: String(grains / 100),
+        comment: paymentId, payload: `payload-${paymentId}`,
+        pay_url: `ton://transfer/UQTestWalletAddress?amount=${grains * 10000000}&text=${paymentId}`,
+      }) });
     });
 
     // Every Supabase HTTP and WS request is intercepted; no live DB or auth writes.
@@ -142,21 +200,27 @@ function backend() {
         status, contentType: 'application/json', body: JSON.stringify(data),
       });
 
+      const session = (id, email = null) => {
+        const exp = Math.floor(Date.now() / 1000) + 3600;
+        const jwt = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url') + '.' +
+          Buffer.from(JSON.stringify({ sub: id, exp, role: 'authenticated', is_anonymous: !email })).toString('base64url') + '.signature';
+        return {
+          access_token: jwt, token_type: 'bearer', expires_in: 3600, expires_at: exp, refresh_token: randomUUID(),
+          user: { id, aud: 'authenticated', role: 'authenticated', is_anonymous: !email, ...(email ? { email } : {}) },
+        };
+      };
+
       if (target.pathname === '/auth/v1/signup') {
         state.signIns++;
-        const id = randomUUID(), exp = Math.floor(Date.now() / 1000) + 3600;
-        const jwt = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url') + '.' +
-          Buffer.from(JSON.stringify({ sub: id, exp, role: 'authenticated' })).toString('base64url') + '.signature';
-        return respond({
-          access_token: jwt, token_type: 'bearer', expires_in: 3600, expires_at: exp,
-          refresh_token: randomUUID(), user: { id, aud: 'authenticated', role: 'authenticated', is_anonymous: true },
-        });
+        return respond(session(randomUUID()));
       }
 
       if (target.pathname === '/rest/v1/rpc/throw_grain') {
         state.directThrowRpcCalls++;
         return respond({ code: 'DIRECT_RPC_DISABLED', message: 'Use Worker endpoint' }, 403);
       }
+
+      if (target.pathname === '/rest/v1/rpc/get_my_grain_balance') return respond(state.balance);
 
       if (target.pathname === '/rest/v1/rpc/list_public_grains') {
         await delayedSelect();
@@ -593,4 +657,101 @@ test('final throw keeps old round and DB winner visible before joining new round
   await expect(page.locator('#throwButton')).toBeEnabled();
   await page.screenshot({ path: 'test-results/new-round.png', animations: 'disabled' });
   expect(errors).toEqual([]);
+});
+
+test('empty balance blocks the throw; connecting a wallet and paying in TON refills it', async ({ page, context }) => {
+  const db = backend();
+  db.balance = 0;
+  await db.mount(context);
+  await page.goto('/');
+  await expect(page.locator('#throwPrice')).toContainText('песчинок нет');
+  await expect(page.locator('#throwButton')).toBeDisabled();
+  await expect(page.locator('#accountButton')).toHaveText('Подключить кошелёк');
+
+  // Buying starts with connecting a wallet; its proof is sent to the Worker.
+  await page.locator('#buyButton').click();
+  await expect(page.locator('#accountButton')).toHaveText('UQAB…ABAB');
+  expect(db.walletLinks).toHaveLength(1);
+  expect(db.walletLinks[0]).toMatchObject({ address: `0:${'ab'.repeat(32)}`, payload: 'challenge-payload' });
+
+  await expect(page.locator('#shopModal')).toBeVisible();
+  await page.getByRole('button', { name: '10 песчинок' }).click();
+  await expect(page.locator('#shopSummary')).toHaveText('10 песчинок · 0.1 TON');
+  await expect(page.locator('#shopPacks')).toBeHidden();
+  const { paymentId } = db.checkouts[0];
+  expect(db.checkouts).toEqual([{ paymentId, grains: 10 }]);
+  // One transfer, with the amount and the payment comment filled in for the player.
+  expect(db.transfers).toHaveLength(1);
+  expect(db.transfers[0].messages).toEqual([{ address: 'UQTestWalletAddress', amount: '100000000', payload: `payload-${paymentId}` }]);
+
+  // The wallet scan credits the balance server-side; the dialog polls it.
+  db.balance = 10;
+  await expect(page.locator('#toast')).toContainText('Оплата получена', { timeout: 15000 });
+  await expect(page.locator('#shopModal')).toBeHidden();
+  await expect(page.locator('#throwPrice')).toHaveText('у вас песчинок: 10');
+
+  await page.locator('#throwButton').click();
+  await expect(page.locator('#toast')).toContainText('Песчинка #1 подтверждена');
+  await expect(page.locator('#throwPrice')).toHaveText('у вас песчинок: 9');
+  expect(db.grains).toHaveLength(1);
+});
+
+test('a rejected transfer or a rejected wallet proof leaves nothing bought or linked', async ({ page, context }) => {
+  const db = backend();
+  db.balance = 0;
+  db.rejectLink = true;
+  await db.mount(context);
+  await page.goto('/');
+  // The shop and wallet buttons are wired once the game has started.
+  await expect(page.locator('#throwPrice')).toContainText('песчинок нет');
+
+  await page.locator('#buyButton').click();
+  await expect(page.locator('#toast')).toContainText('Wallet proof rejected');
+  await expect(page.locator('#accountButton')).toHaveText('Подключить кошелёк');
+  await expect(page.locator('#shopModal')).toBeHidden();
+
+  db.rejectLink = false;
+  await page.locator('#buyButton').click();
+  await expect(page.locator('#shopModal')).toBeVisible();
+  await page.evaluate(() => { window.__tonReject = true; });
+  await page.getByRole('button', { name: '50 песчинок' }).click();
+  await expect(page.locator('#toast')).toContainText('Перевод не подтверждён');
+  await expect(page.locator('#shopPacks')).toBeVisible();
+  expect(db.transfers).toHaveLength(0);
+});
+
+test('server-side "no grains" answer starts the purchase instead of retrying', async ({ page, context }) => {
+  const db = backend();
+  db.balance = 1;
+  await db.mount(context);
+  await page.goto('/');
+  await expect(page.locator('#throwPrice')).toHaveText('у вас песчинок: 1');
+  db.balance = 0; // Spent in another tab: the page still believes it has one.
+  await page.locator('#throwButton').click();
+  await expect(page.locator('#toast')).toContainText('Песчинки закончились');
+  // No wallet yet, so the purchase begins by connecting one, then shows the packs.
+  await expect(page.locator('#shopModal')).toBeVisible();
+  await expect(page.locator('#throwPrice')).toContainText('песчинок нет');
+  expect(db.walletLinks).toHaveLength(1);
+  expect(db.grains).toHaveLength(0);
+});
+
+test('a connected wallet survives a reload and can be disconnected', async ({ page, context }) => {
+  const db = backend();
+  await db.mount(context);
+  await page.goto('/');
+  await expect(page.locator('#throwPrice')).toHaveText('у вас песчинок: 1000');
+  await page.locator('#accountButton').click();
+  await expect(page.locator('#accountButton')).toHaveText('UQAB…ABAB');
+
+  await page.reload();
+  await expect(page.locator('#accountButton')).toHaveText('UQAB…ABAB');
+  expect(db.walletLinks).toHaveLength(1); // Restored, not linked again.
+
+  await page.locator('#accountButton').click();
+  await expect(page.locator('#accountCurrent')).toContainText('UQAB');
+  await page.locator('#accountDisconnect').click();
+  await expect(page.locator('#accountButton')).toHaveText('Подключить кошелёк');
+  await expect(page.locator('#accountModal')).toBeHidden();
+  expect(db.walletUnlinks).toBe(1);
 });
