@@ -702,6 +702,8 @@ test('a rejected transfer or a rejected wallet proof leaves nothing bought or li
   db.rejectLink = true;
   await db.mount(context);
   await page.goto('/');
+  // The shop and wallet buttons are wired once the game has started.
+  await expect(page.locator('#throwPrice')).toContainText('песчинок нет');
 
   await page.locator('#buyButton').click();
   await expect(page.locator('#toast')).toContainText('Wallet proof rejected');
@@ -738,6 +740,7 @@ test('a connected wallet survives a reload and can be disconnected', async ({ pa
   const db = backend();
   await db.mount(context);
   await page.goto('/');
+  await expect(page.locator('#throwPrice')).toHaveText('у вас песчинок: 1000');
   await page.locator('#accountButton').click();
   await expect(page.locator('#accountButton')).toHaveText('UQAB…ABAB');
 
