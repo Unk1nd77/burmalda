@@ -248,3 +248,34 @@ test('non-API requests use assets and unknown API routes return 404', async () =
   const missing = await worker.fetch(new Request('https://app.test/api/nope'), env);
   assert.equal(missing.status, 404);
 });
+
+test('closed custom domain serves the maintenance page and never reaches assets or RPC', async () => {
+  const originalFetch = globalThis.fetch;
+  let upstreamCalls = 0;
+  let assetCalls = 0;
+  globalThis.fetch = async () => { upstreamCalls++; return new Response('{}'); };
+  const closedEnv = { ...env, ASSETS: { fetch: async () => { assetCalls++; return new Response('asset'); } } };
+  try {
+    for (const path of ['/', '/app.js', '/some/deep/link']) {
+      const page = await worker.fetch(new Request(`https://burmalda.fans${path}`), closedEnv);
+      assert.equal(page.status, 200);
+      assert.match(page.headers.get('content-type'), /^text\/html/);
+      assert.equal(page.headers.get('x-robots-tag'), 'noindex, nofollow');
+      assert.equal(page.headers.get('cache-control'), 'no-store');
+      assert.match(await page.text(), /Скоро здесь что-то будет/);
+    }
+
+    const api = await worker.fetch(new Request('https://burmalda.fans/api/throw-grain', {
+      method: 'POST',
+      headers: { authorization: 'Bearer user-jwt', 'content-type': 'application/json' },
+      body: JSON.stringify({ request_id: requestId }),
+    }), closedEnv);
+    assert.equal(api.status, 503);
+    assert.equal((await api.json()).code, 'SITE_NOT_LIVE');
+
+    assert.equal(assetCalls, 0);
+    assert.equal(upstreamCalls, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

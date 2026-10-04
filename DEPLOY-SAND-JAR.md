@@ -18,7 +18,24 @@ tests/      automated tests
 scripts/    repository checks
 ```
 
-`wrangler.jsonc` публикует `site/` и запускает Worker первым только для `/api/*`.
+`wrangler.jsonc` публикует `site/` и до запуска запускает Worker первым для всех
+запросов (`run_worker_first: true`) — иначе статика на закрытом домене отдавалась
+бы в обход заглушки.
+
+## Закрытый домен до запуска
+
+`burmalda.fans` пока закрыт: Worker отдаёт страницу-заглушку с `noindex`, а
+`/api/*` на этом домене отвечает `503 SITE_NOT_LIVE`. Настоящее приложение
+доступно только на `workers.dev` (`workers_dev: true`) — адрес публичный, это
+не защита, а просто отсутствие ссылок.
+
+Чтобы открыть домен:
+
+1. убрать проверку `CLOSED_HOSTNAME` и заглушку из `worker/index.js`;
+2. вернуть `"run_worker_first": ["/api/*"]` в `wrangler.jsonc`, чтобы статика
+   снова отдавалась без вызова Worker;
+3. удалить тест закрытого домена из `tests/worker.test.mjs`;
+4. решить, оставлять ли `workers_dev: true`.
 
 ## Supabase browser configuration
 
