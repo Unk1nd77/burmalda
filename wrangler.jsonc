@@ -14,7 +14,7 @@
     }
   ],
 
-  // Scans the TON wallet for incoming grain payments.
+  // Scans the TON wallet for incoming top-ups of player balances.
   "triggers": {
     "crons": ["* * * * *"]
   },
@@ -25,7 +25,22 @@
     // Payments stay off (503) until TON_WALLET_ADDRESS is set.
     "PAYMENT_PROVIDER": "ton",
     "TON_WALLET_ADDRESS": "UQBa_1fOykt0_waF-ltqo1dGIMfEaVoXx9EQl4m2uIvDlGHc",
-    "GRAIN_PRICE_NANOTON": "10000000"
+    // The grain price the page SHOWS. The price charged is the database's
+    // (sand_private.settings, migration 018): keep the two equal.
+    "GRAIN_PRICE_NANOTON": "8000000",
+    // Smallest TON top-up of the profile balance (0.5 TON); a smaller transfer waits for a person.
+    "TOPUP_MIN_NANOTON": "500000000",
+    // Smallest withdrawal of winnings (0.1 TON). Withdrawals are requests the owner sends by hand at /admin.
+    "WITHDRAW_MIN_NANOTON": "100000000",
+    // The owner's rate (15.10): 1 Telegram Star = 1 grain = 0.008 TON on the balance.
+    // Telegram Stars top-ups still stay OFF until TELEGRAM_BOT_TOKEN and
+    // TELEGRAM_WEBHOOK_SECRET (secrets) are set. Keep it equal to GRAIN_PRICE_NANOTON.
+    // More than 100000000 (0.1 TON per star) is taken for a typo and keeps Stars off.
+    "STAR_PRICE_NANOTON": "8000000",
+    // TEST COINS — REMOVE AT LAUNCH (with supabase/maintenance/wipe_test_money.sql).
+    // "on": the profile shows «+1 TON (тест)» (POST /api/test-coins, migration 021),
+    // and only on *.workers.dev — never on burmalda.fans.
+    "TEST_COINS": "on"
   },
 
   "ratelimits": [
@@ -39,11 +54,17 @@
     }
   ],
 
+  // Static files are served without invoking the Worker (audit M6: every call
+  // used to be a billed Worker request). The Worker still runs first for the
+  // API, the TON Connect manifest and the page itself, and — with
+  // not_found_handling "none" — for every path that is not a file, so the closed
+  // custom domain keeps showing its maintenance page (worker/index.js).
+  // site/_headers sets caching for memes and vendor libraries.
   "assets": {
     "directory": "./site",
     "binding": "ASSETS",
-    "not_found_handling": "single-page-application",
-    "run_worker_first": true
+    "not_found_handling": "none",
+    "run_worker_first": ["/", "/index.html", "/index", "/api/*", "/tonconnect-manifest.json", "/admin", "/admin/*"]
   },
 
   "previews": {

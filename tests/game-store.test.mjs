@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { GameStore, potCents } from '../site/game-store.js';
+import { FEED_LIMIT, GameStore, POLL_DOWN_MS, POLL_LIVE_MS, potCents } from '../site/game-store.js';
 import { SceneSync } from '../site/scene-sync.js';
 
 const round = (count = 0, id = 1) => ({ id, status: 'open', grain_count: count, price_cents: 25, winner_grain: null });
@@ -58,6 +58,26 @@ function fakeClient(existingSession = true) {
     },
     removeChannel: () => {},
     rpc: async (name, args) => {
+      // Stand-in for 016 get_round_snapshot: one call, one consistent picture.
+      if (name === 'get_round_snapshot') {
+        fake.snapshotReads = (fake.snapshotReads ?? 0) + 1;
+        fake.snapshotArgs = args;
+        if (fake.queryDelayOnce) {
+          const wait = fake.queryDelayOnce;
+          fake.queryDelayOnce = 0;
+          await sleep(wait);
+        }
+        if (fake.snapshotError) return { data: null, error: fake.snapshotError, status: 0 };
+        const latest = (status) => fake.rows.rounds.filter((r) => r.status === status).sort((a, b) => b.id - a.id)[0] ?? null;
+        const active = latest('open');
+        const shown = fake.rows.rounds.find((r) => r.id === args.p_round_id) ?? active;
+        const grains = fake.rows.grains.filter((grain) => grain.round_id === shown?.id).sort((a, b) => b.number - a.number);
+        return { data: structuredClone({
+          active, round: shown, previous: latest('tipped'),
+          grains: grains.slice(0, args.p_feed_limit ?? 20).map(publicGrain),
+          mine: grains.filter((grain) => grain.user_id === 'user').map((grain) => grain.number),
+        }), error: null, status: 200 };
+      }
       if (name === 'list_public_grains') {
         const rows = fake.rows.grains
           .filter((grain) => grain.round_id === args.p_round_id)
@@ -736,4 +756,136 @@ test('failed pending own request cannot animate from a realtime snapshot', () =>
   bridge.update({ round: round(1), grains: [{ round_id: 1, number: 1, is_mine: true }], userId: 'user' }, true);
   assert.equal(scene.adds, 0);
   clearTimeout(bridge.settleTimer);
+});
+
+// ---- Night audit H1/H2: one snapshot per refresh, no retry storm, sane polling ----
+
+const grainRow = (number, userId = 'other', roundId = 1) => ({
+  id: number, round_id: roundId, number, user_id: userId, nickname: `Игрок-${number}`,
+  request_id: `00000000-0000-4000-8000-${String(number).padStart(12, '0')}`,
+  created_at: new Date(Date.UTC(2026, 9, 15, 10, 0, number)).toISOString(),
+});
+
+test('one refresh is one request: newest rows for the feed, own grains as numbers from the server', async () => {
+  const client = fakeClient();
+  client.rows.rounds[0].grain_count = 60;
+  client.rows.grains = Array.from({ length: 60 }, (_, n) => grainRow(n + 1, n + 1 === 5 || n + 1 === 58 ? 'user' : 'other'));
+  const store = new GameStore(client, { storage: memory() });
+  try {
+    await store.start();
+    assert.equal(client.snapshotReads, 1);
+    assert.equal(client.snapshotArgs.p_feed_limit, FEED_LIMIT);
+    assert.equal(store.snapshot.grains.length, FEED_LIMIT);
+    assert.equal(store.snapshot.grains[0].number, 60);
+    assert.deepEqual(store.snapshot.mine, [58, 5]); // #5 is far below the feed, still «мой»
+    await store.refresh();
+    assert.equal(client.snapshotReads, 2);
+    assert.equal(client.requests.length, 0);
+  } finally { store.dispose(); }
+});
+
+test('a snapshot older than what Realtime already confirmed is kept back, without retries and without «offline»', async () => {
+  const statuses = [];
+  const client = fakeClient();
+  const store = new GameStore(client, { storage: memory(), onConnection: (status) => statuses.push(status) });
+  try {
+    await store.start();
+    client.subscription('SUBSCRIBED');
+    await sleep(20);
+    if (store.refreshPromise) await store.refreshPromise;
+    const before = client.snapshotReads;
+    client.queryDelayOnce = 150; // the read starts before grain #1 lands in "the database"
+    const refresh = store.refresh();
+    await sleep(30);
+    const foreign = grainRow(1);
+    client.handlers.find(({ filter }) => filter.table === 'grains').fn({ new: structuredClone(foreign) });
+    assert.equal(store.snapshot.round.grain_count, 1);
+    await refresh;
+    assert.equal(store.snapshot.round.grain_count, 1, 'the older answer (0 grains) did not roll the page back');
+    assert.equal(store.snapshot.grains[0].nickname, foreign.nickname);
+    assert.equal(client.snapshotReads - before, 1, 'no retry loop');
+    assert.ok(!statuses.includes('offline'));
+  } finally { store.dispose(); }
+});
+
+test('a busy round (grains landing during every read) never reports «offline» and costs one request per refresh', async () => {
+  const statuses = [];
+  const client = fakeClient();
+  const store = new GameStore(client, { storage: memory(), onConnection: (status) => statuses.push(status) });
+  await store.start();
+  client.subscription('SUBSCRIBED');
+  const handler = client.handlers.find(({ filter }) => filter.table === 'grains');
+  let number = 0;
+  const land = setInterval(() => {
+    const row = grainRow(++number);
+    client.rows.rounds[0].grain_count = number;
+    client.rows.grains.push(row);
+    handler.fn({ new: structuredClone(row) });
+  }, 5);
+  try {
+    await sleep(20);
+    const before = client.snapshotReads;
+    for (let i = 0; i < 20; i++) {
+      client.queryDelayOnce = 15;
+      await store.refresh();
+    }
+    assert.ok(client.snapshotReads - before <= 40, `${client.snapshotReads - before} reads for 20 refreshes`);
+    assert.ok(!statuses.includes('offline'), statuses.join(','));
+    assert.ok(store.snapshot.round.grain_count >= number - 1);
+  } finally {
+    clearInterval(land);
+    store.dispose();
+  }
+});
+
+test('polling: every 60 s with live Realtime, every 5 s without, none in a background tab, one read on return', async () => {
+  assert.equal(POLL_LIVE_MS, 60000);
+  assert.equal(POLL_DOWN_MS, 5000);
+  const client = fakeClient();
+  const visibility = new EventTarget();
+  visibility.hidden = false;
+  // Same rules, shorter clock: "60 s" = 300 ms, "5 s" = 25 ms.
+  const store = new GameStore(client, { storage: memory(), visibility, pollLiveMs: 300, pollDownMs: 25 });
+  const reads = async (ms) => {
+    const before = client.snapshotReads;
+    await sleep(ms);
+    if (store.refreshPromise) await store.refreshPromise;
+    return client.snapshotReads - before;
+  };
+  try {
+    await store.start();
+    assert.ok(await reads(200) >= 3, 'Realtime not up yet: fast polling');
+
+    client.subscription('SUBSCRIBED');
+    await reads(40); // the reconnect backfill
+    assert.equal(await reads(200), 0, 'Realtime healthy: no polling within the long interval');
+    assert.ok(await reads(200) >= 1, 'but still a rare safety-net poll');
+
+    visibility.hidden = true;
+    visibility.dispatchEvent(new Event('visibilitychange'));
+    client.subscription('CHANNEL_ERROR');
+    assert.equal(store.pollTimer, null);
+    assert.equal(await reads(200), 0, 'background tab: no polling even with Realtime down');
+
+    visibility.hidden = false;
+    visibility.dispatchEvent(new Event('visibilitychange'));
+    assert.ok(await reads(15) === 1, 'one read on return');
+    assert.ok(await reads(200) >= 3, 'then polling resumes (Realtime still down: fast)');
+  } finally { store.dispose(); }
+});
+
+test('a failed read is a connection problem; the next successful one recovers the status', async () => {
+  const statuses = [];
+  const client = fakeClient();
+  const store = new GameStore(client, { storage: memory(), onConnection: (status) => statuses.push(status) });
+  try {
+    await store.start();
+    client.snapshotError = { message: 'fetch failed' };
+    store.scheduleRefresh(0);
+    await sleep(20);
+    assert.equal(statuses.at(-1), 'offline');
+    client.snapshotError = null;
+    await store.refresh();
+    assert.equal(statuses.at(-1), 'polling');
+  } finally { store.dispose(); }
 });

@@ -1,28 +1,14 @@
-import { beginCell } from '@ton/core';
-import { UUID_RE, gatewayConfigured, json, logDependencyFailure, readBodyText, readUserJson } from './shared.js';
+import { UUID_RE, gatewayConfigured, json, logDependencyFailure, readBodyText, tonWallet, topupMinimum } from './shared.js';
 
-// Purchases of grains. Two providers share one ledger (migration 009):
-// 'ton' — direct transfers to one wallet, matched by the transfer comment and
-// picked up by the scheduled wallet scan; 'trybit' — crypto acquiring (formerly
-// CryptoCloud), confirmed by its postback. PAYMENT_PROVIDER selects which one
-// /api/checkout uses; 'ton' is the default.
+// Incoming payments (ledger: migrations 009 and 011).
+// 'ton' — transfers to the game wallet, matched by the transfer comment (the
+// payment id) and picked up by the scheduled wallet scan. Since 011 a transfer
+// tops up the player's TON balance (see account.js); grains are bought from it.
+// 'trybit' — crypto acquiring (formerly CryptoCloud). New invoices are no longer
+// created; the postback stays so an outstanding invoice still settles.
 const TRYBIT_API = 'https://api.trybit.com/v2';
 const TONCENTER_API = 'https://toncenter.com/api/v2';
-const MAX_GRAINS = 1000;
 const PAID_STATUSES = new Set(['paid', 'overpaid']);
-
-// Returns { address, price } (price in nanotons per grain) or null.
-function tonConfig(env) {
-  if (!gatewayConfigured(env)) return null;
-  if (typeof env.TON_WALLET_ADDRESS !== 'string' || !/^[A-Za-z0-9_-]{48}$/.test(env.TON_WALLET_ADDRESS)) return null;
-  if (!/^[1-9]\d{0,17}$/.test(String(env.GRAIN_PRICE_NANOTON ?? ''))) return null;
-  return { address: env.TON_WALLET_ADDRESS, price: BigInt(env.GRAIN_PRICE_NANOTON) };
-}
-
-const formatTon = (nano) => {
-  const text = nano.toString().padStart(10, '0');
-  return `${text.slice(0, -9)}.${text.slice(-9)}`.replace(/\.?0+$/, '');
-};
 
 const trybitConfigured = (env) => gatewayConfigured(env)
   && [env.TRYBIT_API_KEY, env.TRYBIT_SHOP_ID, env.TRYBIT_SECRET_KEY].every((value) => typeof value === 'string' && value)
@@ -71,11 +57,10 @@ async function trybit(env, path, body) {
   return data.result;
 }
 
-async function supabaseRpc(env, name, args, authorization) {
+async function supabaseRpc(env, name, args) {
   const response = await fetch(`${env.SUPABASE_URL}/rest/v1/rpc/${name}`, {
     method: 'POST',
     headers: {
-      ...(authorization ? { authorization } : {}),
       apikey: env.SUPABASE_PUBLISHABLE_KEY,
       'content-type': 'application/json',
       accept: 'application/json',
@@ -83,144 +68,68 @@ async function supabaseRpc(env, name, args, authorization) {
     body: JSON.stringify({ ...args, p_gateway_secret: env.SAND_WORKER_SECRET }),
     signal: AbortSignal.timeout(8000),
   });
-  if (!response.ok) {
-    const error = new Error(`Supabase ${name} failed with HTTP ${response.status}`);
-    error.status = response.status;
-    throw error;
-  }
+  if (!response.ok) throw new Error(`Supabase ${name} failed with HTTP ${response.status}`);
   return response.json();
 }
 
-// create_payment refuses a session without a linked wallet (SQLSTATE 28000,
-// which PostgREST answers with 401/403).
-const walletRequired = (error) => (error?.status === 401 || error?.status === 403
-  ? json({ code: 'WALLET_REQUIRED', message: 'Connect a wallet before buying grains' }, 403)
-  : null);
-
-const upstreamUnavailable = () => json({ code: 'UPSTREAM_UNAVAILABLE', message: 'Платёж не создан. Повторите попытку.' }, 502);
-
-export async function checkout(request, env) {
-  const input = await readUserJson(request, env, { scope: 'checkout', retryHint: 'Повторите попытку.' });
-  if (input instanceof Response) return input;
-  const { authorization, body } = input;
-
-  const grains = body?.grains;
-  if (!Number.isInteger(grains) || grains < 1 || grains > MAX_GRAINS) {
-    return json({ code: 'INVALID_GRAINS', message: `grains must be an integer from 1 to ${MAX_GRAINS}` }, 400);
-  }
-
-  return env.PAYMENT_PROVIDER === 'trybit'
-    ? checkoutTrybit(env, authorization, grains)
-    : checkoutTon(env, authorization, grains);
+// The old direct purchase of grains. Grains are now bought from the TON
+// balance (/api/account/buy) after a top-up (/api/account/topup).
+export function checkout() {
+  return json({ code: 'CHECKOUT_REPLACED', message: 'Песчинки покупаются с баланса профиля.' }, 410);
 }
 
-async function checkoutTon(env, authorization, grains) {
-  const config = tonConfig(env);
-  if (!config) return notConfigured();
+// Scheduled: reads the game wallet's new transactions and settles the payments
+// named in their comments. The scan remembers how far it read (migration 012):
+// it pages back from the newest transaction to that point, at most MAX_PAGES
+// pages per run; a stretch it could not finish is kept as a "gap" and read on
+// the next runs, so a payment cannot slip out of view. Safe to repeat — every
+// transaction is credited at most once.
+const PAGE_SIZE = 100;
+const MAX_PAGES = 8;
+const MAX_GAPS = 50;
+const LT_RE = /^\d{1,30}$/;
 
-  const paymentId = crypto.randomUUID();
-  const amount = config.price * BigInt(grains);
+const ltOf = (transaction) => {
+  const lt = transaction?.transaction_id?.lt;
+  return LT_RE.test(String(lt ?? '')) ? BigInt(lt) : null;
+};
 
-  try {
-    await supabaseRpc(env, 'create_payment', {
-      p_payment_id: paymentId,
-      p_provider: 'ton',
-      p_provider_ref: null,
-      p_currency: 'TON',
-      p_amount: amount.toString(),
-      p_grains: grains,
-    }, authorization);
-  } catch (error) {
-    logDependencyFailure('supabase.create_payment', error, [authorization, env.SAND_WORKER_SECRET]);
-    return walletRequired(error) ?? upstreamUnavailable();
+async function fetchTransactions(env, address, from) {
+  const query = new URLSearchParams({ address, limit: String(PAGE_SIZE) });
+  if (from) {
+    query.set('lt', from.lt.toString());
+    query.set('hash', from.hash);
   }
-
-  // The comment is what ties the transfer to this payment. `payload` is the
-  // same comment as a message body for TON Connect, so the player never types it.
-  return json({
-    payment_id: paymentId,
-    provider: 'ton',
-    grains,
-    address: config.address,
-    amount_nanoton: amount.toString(),
-    amount_ton: formatTon(amount),
-    comment: paymentId,
-    payload: beginCell().storeUint(0, 32).storeStringTail(paymentId).endCell().toBoc().toString('base64'),
-    pay_url: `ton://transfer/${config.address}?amount=${amount}&text=${paymentId}`,
-  }, 201);
+  const response = await fetch(`${TONCENTER_API}/getTransactions?${query}`, {
+    headers: {
+      accept: 'application/json',
+      ...(env.TONCENTER_API_KEY ? { 'x-api-key': env.TONCENTER_API_KEY } : {}),
+    },
+    signal: AbortSignal.timeout(8000),
+  });
+  const data = await response.json();
+  if (!response.ok || data?.ok !== true || !Array.isArray(data.result)) {
+    throw new Error(`toncenter getTransactions failed with HTTP ${response.status}`);
+  }
+  return data.result;
 }
 
-async function checkoutTrybit(env, authorization, grains) {
-  if (!trybitConfigured(env)) return notConfigured();
-
-  const sensitive = [authorization, env.SAND_WORKER_SECRET, env.TRYBIT_API_KEY];
-  const paymentId = crypto.randomUUID();
-  const amount = Math.round(grains * Number(env.GRAIN_PRICE_USD) * 100) / 100;
-
-  let invoice;
-  try {
-    invoice = await trybit(env, '/invoice/create', {
-      shop_id: env.TRYBIT_SHOP_ID,
-      amount,
-      currency: 'USD',
-      order_id: paymentId,
-    });
-  } catch (error) {
-    logDependencyFailure('trybit.invoice.create', error, sensitive);
-    return upstreamUnavailable();
-  }
-
-  const invoiceId = normalizeInvoiceId(invoice?.uuid);
-  if (!invoiceId || typeof invoice?.link !== 'string') {
-    logDependencyFailure('trybit.invoice.create', new Error('Invoice response has no uuid or link'), sensitive);
-    return upstreamUnavailable();
-  }
-
-  try {
-    await supabaseRpc(env, 'create_payment', {
-      p_payment_id: paymentId,
-      p_provider: 'trybit',
-      p_provider_ref: invoiceId,
-      p_currency: 'USD',
-      p_amount: amount,
-      p_grains: grains,
-    }, authorization);
-  } catch (error) {
-    logDependencyFailure('supabase.create_payment', error, sensitive);
-    return walletRequired(error) ?? upstreamUnavailable();
-  }
-
-  return json({ payment_id: paymentId, provider: 'trybit', grains, amount_usd: amount, pay_url: invoice.link }, 201);
+function readScanState(raw) {
+  const doneLt = LT_RE.test(String(raw?.done_lt ?? '')) ? BigInt(raw.done_lt) : null;
+  const gaps = (Array.isArray(raw?.gaps) ? raw.gaps : [])
+    .filter((gap) => LT_RE.test(String(gap?.from_lt)) && typeof gap?.from_hash === 'string' && LT_RE.test(String(gap?.until_lt)))
+    .map((gap) => ({ from: { lt: BigInt(gap.from_lt), hash: gap.from_hash }, untilLt: BigInt(gap.until_lt) }));
+  return { doneLt, gaps };
 }
 
-// Scheduled: reads recent incoming transfers of the wallet and settles the
-// payments named in their comments. Safe to repeat — confirmation is idempotent.
-export async function scanTonWallet(env) {
-  const config = tonConfig(env);
-  if (!config) return { configured: false };
+const writeScanState = ({ doneLt, gaps }) => ({
+  done_lt: doneLt === null ? null : doneLt.toString(),
+  gaps: gaps.map((gap) => ({ from_lt: gap.from.lt.toString(), from_hash: gap.from.hash, until_lt: gap.untilLt.toString() })),
+});
 
-  const sensitive = [env.SAND_WORKER_SECRET, env.TONCENTER_API_KEY];
-  let transactions;
-  try {
-    const response = await fetch(`${TONCENTER_API}/getTransactions?address=${config.address}&limit=100`, {
-      headers: {
-        accept: 'application/json',
-        ...(env.TONCENTER_API_KEY ? { 'x-api-key': env.TONCENTER_API_KEY } : {}),
-      },
-      signal: AbortSignal.timeout(8000),
-    });
-    const data = await response.json();
-    if (!response.ok || data?.ok !== true || !Array.isArray(data.result)) {
-      throw new Error(`toncenter getTransactions failed with HTTP ${response.status}`);
-    }
-    transactions = data.result;
-  } catch (error) {
-    logDependencyFailure('toncenter.getTransactions', error, sensitive);
-    return { configured: true, error: true };
-  }
-
-  // Incoming transfers only: a sender, nothing sent back out (a bounce would
-  // have an outgoing message), a plain-text comment holding a payment ID.
+// Incoming transfers only: a sender, nothing sent back out (a bounce would
+// have an outgoing message), a plain-text comment holding a payment ID.
+function paymentTransfers(transactions) {
   const transfers = [];
   for (const transaction of transactions) {
     const message = transaction?.in_msg;
@@ -228,15 +137,123 @@ export async function scanTonWallet(env) {
     if (!message?.source || transaction.out_msgs?.length) continue;
     if (message.msg_data?.['@type'] !== 'msg.dataText' || !UUID_RE.test(comment)) continue;
     if (!/^[1-9]\d*$/.test(String(message.value)) || typeof transaction.transaction_id?.hash !== 'string') continue;
-    transfers.push({ payment_id: comment.toLowerCase(), tx_hash: transaction.transaction_id.hash, value: String(message.value) });
+    transfers.push({
+      payment_id: comment.toLowerCase(),
+      tx_hash: transaction.transaction_id.hash,
+      value: String(message.value),
+      lt: ltOf(transaction)?.toString() ?? null,
+    });
   }
-  if (!transfers.length) return { configured: true, matched: 0, applied: 0 };
+  return transfers;
+}
+
+// One loud, searchable line per failed scan (audit M9); the cron run itself is
+// then marked as failed by the scheduled handler (worker/index.js).
+let warnedNoKey = false;
+function scanFailed(stage, env) {
+  console.error('[sand-jar ton scan] FAILED — nothing was saved, the next run retries from the same position', {
+    stage,
+    toncenter_api_key: Boolean(env.TONCENTER_API_KEY),
+    ...(env.TONCENTER_API_KEY ? {} : {
+      hint: 'TONCENTER_API_KEY is not set: without it toncenter allows about 1 request/s per IP, shared with other Workers — set the secret.',
+    }),
+  });
+}
+
+export async function scanTonWallet(env) {
+  const address = tonWallet(env);
+  if (!address) return { configured: false };
+  const sensitive = [env.SAND_WORKER_SECRET, env.TONCENTER_API_KEY];
+  if (!env.TONCENTER_API_KEY && !warnedNoKey) {
+    warnedNoKey = true;
+    console.warn('[sand-jar ton scan] TONCENTER_API_KEY is not set; toncenter may answer 429 under load (optional secret, recommended).');
+  }
+
+  let state;
+  try {
+    state = readScanState(await supabaseRpc(env, 'get_ton_scan_state', {}));
+  } catch (error) {
+    logDependencyFailure('supabase.get_ton_scan_state', error, sensitive);
+    scanFailed('supabase.get_ton_scan_state', env);
+    return { configured: true, error: true };
+  }
+
+  const collected = new Map(); // hash -> transaction
+  let pages = 0;
+  // Reads back from `from` (null = newest) until a transaction at or below
+  // untilLt (null = just one page). Returns where it stopped if out of pages.
+  const walk = async (from, untilLt) => {
+    let cursor = from;
+    while (pages < MAX_PAGES) {
+      pages++;
+      const page = await fetchTransactions(env, address, cursor);
+      // A page that starts at `cursor` repeats that transaction first.
+      const fresh = cursor ? page.filter((tx) => tx?.transaction_id?.hash !== cursor.hash || ltOf(tx) !== cursor.lt) : page;
+      for (const transaction of fresh) {
+        const lt = ltOf(transaction);
+        if (lt === null || typeof transaction.transaction_id?.hash !== 'string') continue;
+        if (untilLt !== null && lt <= untilLt) return { reached: true };
+        collected.set(transaction.transaction_id.hash, transaction);
+      }
+      const last = page.at(-1);
+      // Fewer than a page: the beginning of the wallet's history.
+      if (untilLt === null || page.length < PAGE_SIZE || !last || ltOf(last) === null) return { reached: true };
+      cursor = { lt: ltOf(last), hash: last.transaction_id.hash };
+    }
+    return { reached: false, stoppedAt: cursor };
+  };
+
+  let newestLt = state.doneLt;
+  const gaps = [];
+  try {
+    // 1. Everything newer than the last run.
+    const top = await walk(null, state.doneLt);
+    for (const transaction of collected.values()) {
+      const lt = ltOf(transaction);
+      if (newestLt === null || lt > newestLt) newestLt = lt;
+    }
+    if (!top.reached && top.stoppedAt) {
+      gaps.push({ from: top.stoppedAt, untilLt: state.doneLt });
+      console.error('[sand-jar ton scan] did not reach the saved position in one run; the rest is kept as a gap', {
+        from_lt: top.stoppedAt.lt.toString(), until_lt: state.doneLt?.toString() ?? null,
+      });
+    }
+    // 2. Older stretches left over from earlier runs.
+    for (const gap of state.gaps) {
+      if (pages >= MAX_PAGES) { gaps.push(gap); continue; }
+      const result = await walk(gap.from, gap.untilLt);
+      if (!result.reached && result.stoppedAt) gaps.push({ from: result.stoppedAt, untilLt: gap.untilLt });
+    }
+  } catch (error) {
+    // Nothing is saved: the next run starts from the same position.
+    logDependencyFailure('toncenter.getTransactions', error, sensitive);
+    scanFailed('toncenter.getTransactions', env);
+    return { configured: true, error: true };
+  }
+
+  if (gaps.length > MAX_GAPS) {
+    console.error('[sand-jar ton scan] too many unread stretches; the oldest are dropped — check payments by hand', {
+      dropped: gaps.slice(MAX_GAPS).map((gap) => ({ from_lt: gap.from.lt.toString(), until_lt: gap.untilLt.toString() })),
+    });
+    gaps.length = MAX_GAPS;
+  }
+
+  const transfers = paymentTransfers([...collected.values()]);
+  const next = { doneLt: newestLt, gaps };
+  const unchanged = JSON.stringify(writeScanState(next)) === JSON.stringify(writeScanState(state));
+  if (!transfers.length && unchanged) return { configured: true, matched: 0, applied: 0, gaps: gaps.length };
 
   try {
-    const result = await supabaseRpc(env, 'confirm_ton_transfers', { p_transfers: transfers });
-    return { configured: true, matched: transfers.length, applied: result?.applied ?? 0 };
+    // Transfers below the minimum top-up are parked for a person, not credited (audit2 L1).
+    const min = topupMinimum(env);
+    const result = await supabaseRpc(env, 'confirm_ton_transfers', {
+      p_transfers: transfers, p_scan_state: writeScanState(next), ...(min ? { p_min_nanoton: min.toString() } : {}),
+    });
+    if (result?.failed) console.error('[sand-jar ton scan] transfers failed to settle; see sand_private.ton_transfers', { failed: result.failed });
+    return { configured: true, matched: transfers.length, applied: result?.applied ?? 0, gaps: gaps.length };
   } catch (error) {
     logDependencyFailure('supabase.confirm_ton_transfers', error, sensitive);
+    scanFailed('supabase.confirm_ton_transfers', env);
     return { configured: true, matched: transfers.length, error: true };
   }
 }

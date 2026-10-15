@@ -1,10 +1,25 @@
 import { UUID_RE, gatewayConfigured, json, logDependencyFailure, readUserJson } from './shared.js';
 import { checkout, paymentPostback, scanTonWallet } from './payments.js';
-import { tonConnectManifest, walletChallenge, walletLink, walletUnlink } from './wallet.js';
+import { tonConnectManifest, walletChallenge, walletLink } from './wallet.js';
+import { telegramLogin } from './telegram.js';
+import { starsInvoice, telegramWebhook } from './stars.js';
+import {
+  accountConfig, buyGrains, profileGet, profileNickname, profileSignOut, profileSignOutOthers, profileUnlink, topupTon,
+} from './account.js';
+import { isHtml, withSecurityHeaders } from './security-headers.js';
+import { withdrawRequest, withdrawalsGet } from './withdrawals.js';
+import { handleAdmin } from './admin.js';
+import { testCoins } from './test-coins.js';
 
 // Public custom domain stays closed until launch; the real application is
-// served only on workers.dev. To launch: drop this hostname check and restore
-// `run_worker_first: ["/api/*"]` in wrangler.jsonc.
+// served only on workers.dev. To launch: drop this hostname check (and its test).
+//
+// How the closed domain stays closed although static files skip this Worker
+// (wrangler.jsonc, audit M6): the page itself ("/", "/index.html", "/index") is
+// in `run_worker_first`, and `not_found_handling` is "none", so every path that
+// is not a real file — deep links included — also reaches this Worker. Only the
+// existing files (scripts, styles, memes, vendor libraries) are served without
+// it, on both hostnames; they are public on workers.dev anyway.
 const CLOSED_HOSTNAME = 'burmalda.fans';
 
 const MAINTENANCE_HTML = `<!doctype html>
@@ -40,14 +55,28 @@ const MAINTENANCE_HTML = `<!doctype html>
 </html>
 `;
 
-const maintenancePage = () => new Response(MAINTENANCE_HTML, {
+const maintenancePage = () => withSecurityHeaders(new Response(MAINTENANCE_HTML, {
   status: 200,
   headers: {
     'content-type': 'text/html; charset=utf-8',
     'cache-control': 'no-store',
     'x-robots-tag': 'noindex, nofollow',
   },
-});
+}));
+
+const isPageLoad = (request) => request.method === 'GET' &&
+  (request.headers.get('sec-fetch-mode') === 'navigate' || /\btext\/html\b/.test(request.headers.get('accept') || ''));
+
+// The page and anything that is not a file. A page load of an unknown path gets
+// the game page (what "single-page-application" did before); the HTML always
+// carries the security headers (CSP, no framing).
+async function serveAsset(request, env) {
+  let response = await env.ASSETS.fetch(request);
+  if (response.status === 404 && isPageLoad(request)) {
+    response = await env.ASSETS.fetch(new Request(new URL('/', request.url), request));
+  }
+  return isHtml(response) ? withSecurityHeaders(response) : response;
+}
 
 async function throwGrain(request, env) {
   const input = await readUserJson(request, env, { scope: 'throw', retryHint: 'Повторите бросок.' });
@@ -100,18 +129,49 @@ export default {
       return maintenancePage();
     }
     if (url.pathname === '/api/throw-grain') return throwGrain(request, env);
-    if (url.pathname === '/api/checkout') return checkout(request, env);
+    if (url.pathname === '/api/checkout') return checkout();
     if (url.pathname === '/api/wallet/challenge') return walletChallenge(request, env);
     if (url.pathname === '/api/wallet/link') return walletLink(request, env);
-    if (url.pathname === '/api/wallet/unlink') return walletUnlink(request, env);
+    if (url.pathname === '/api/config') return accountConfig(request, env);
+    if (url.pathname === '/api/account/profile') return profileGet(request, env);
+    if (url.pathname === '/api/account/logout') return profileSignOut(request, env);
+    if (url.pathname === '/api/account/logout-others') return profileSignOutOthers(request, env);
+    if (url.pathname === '/api/account/unlink') return profileUnlink(request, env);
+    if (url.pathname === '/api/account/nickname') return profileNickname(request, env);
+    if (url.pathname === '/api/account/telegram') return telegramLogin(request, env);
+    if (url.pathname === '/api/account/stars') return starsInvoice(request, env);
+    if (url.pathname === '/api/telegram/webhook') return telegramWebhook(request, env);
+    if (url.pathname === '/api/account/buy') return buyGrains(request, env);
+    if (url.pathname === '/api/account/topup') return topupTon(request, env);
+    if (url.pathname === '/api/account/withdrawals') return withdrawalsGet(request, env);
+    if (url.pathname === '/api/account/withdraw') return withdrawRequest(request, env);
+    if (url.pathname === '/api/test-coins') return testCoins(request, env);
     if (url.pathname === '/api/payments/postback') return paymentPostback(request, env);
     if (url.pathname.startsWith('/api/')) {
       return json({ code: 'NOT_FOUND', message: 'API route not found' }, 404);
     }
     if (url.pathname === '/tonconnect-manifest.json') return tonConnectManifest(request);
-    return env.ASSETS.fetch(request);
+    // The owner's withdrawal desk: 404 unless the ADMIN_TOKEN secret is set (worker/admin.js).
+    if (url.pathname === '/admin' || url.pathname.startsWith('/admin/')) return handleAdmin(request, env);
+    return serveAsset(request, env);
   },
   async scheduled(controller, env, ctx) {
-    ctx.waitUntil(scanTonWallet(env));
+    const result = await scanTonWallet(env);
+    // Cloudflare sends no mail about failed cron runs, so each run pings the owner's
+    // healthchecks.io check (secret HEALTHCHECK_URL): no ping for a while, or a /fail
+    // ping, and healthchecks.io emails the owner.
+    const ping = healthcheckPing(env, Boolean(result?.error));
+    if (ping) ctx?.waitUntil(ping);
+    // A failed scan is a failed cron run (audit M9): Cloudflare shows it among the
+    // cron events, instead of one quiet log line.
+    if (result?.error) throw new Error('TON wallet scan failed; top-ups wait for the next run (see the log above).');
   },
 };
+
+// Only an https address counts; without the secret there is no ping at all.
+export function healthcheckPing(env, failed) {
+  const base = String(env.HEALTHCHECK_URL || '').trim().replace(/\/+$/, '');
+  if (!/^https:\/\/\S+$/.test(base)) return null;
+  return fetch(failed ? `${base}/fail` : base, { method: 'POST', signal: AbortSignal.timeout(5000) })
+    .catch((error) => console.error('[sand-jar healthcheck] ping failed', { message: error?.message }));
+}

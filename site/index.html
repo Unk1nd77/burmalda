@@ -2,181 +2,226 @@
 <html lang="ru">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#080908" />
-    <meta
-      name="description"
-      content="Интерактивный прототип Sand Jar: бросайте песчинки и ждите, когда банка опрокинется."
-    />
-    <title>Sand Jar — живая банка</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#0C0C0B" />
+    <meta name="description" content="Бурмалда — общая банка песка в прямом эфире. Закидывай песчинки: на 500-й банка опрокинется и хозяин одной песчинки получит 90% банка. 18+." />
+    <title>Бурмалда</title>
+    <!-- The slot-machine gate shows on every visit (its pull also unlocks sound); ?intro=0 skips it. -->
+    <script src="./gate.js"></script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=Unbounded:wght@600;700&display=swap"
-      rel="stylesheet"
-    />
-    <link
-      rel="icon"
-      type="image/svg+xml"
-      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23080908'/%3E%3Cpath d='M18 14h28l-3 34c-.3 4-3 6-7 6h-8c-4 0-6.7-2-7-6z' fill='none' stroke='%23f6b83f' stroke-width='4'/%3E%3Cpath d='M21 36c7-6 15 5 22-1l-1 14H22z' fill='%23f6b83f'/%3E%3C/svg%3E"
-    />
+    <link href="https://fonts.googleapis.com/css2?family=Dela+Gothic+One&family=Golos+Text:wght@400;500;600;700&family=Sofia+Sans+Extra+Condensed:ital,wght@0,700;0,800;1,900&display=swap" rel="stylesheet" />
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' fill='%230C0C0B'/%3E%3Crect x='6' y='18' width='52' height='28' fill='%23FFC629' transform='rotate(-6 32 32)'/%3E%3C/svg%3E" />
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
-    <div class="noise" aria-hidden="true"></div>
+    <div class="ticker" aria-label="Бегущая строка"><div class="ticker-row" data-ticker></div></div>
+
     <header class="topbar">
-      <a class="brand" href="#" aria-label="Sand Jar — на главную">
-        <span class="brand-mark" aria-hidden="true">●</span>
-        <span>SAND JAR</span>
-      </a>
+      <a class="sticker brand" href="#" aria-label="Бурмалда — на главную">БУРМАЛДА</a>
       <div class="top-actions">
-        <button class="text-button" id="howButton" type="button">Как это работает</button>
-        <button class="account-button" id="accountButton" type="button">Подключить кошелёк</button>
-        <span class="demo-pill"><i></i> Тест · оплата в TON</span>
+        <button class="bal-chip" id="balanceChip" type="button" hidden aria-label="Баланс профиля, открыть профиль"><b id="tonBalance">0</b> TON</button>
+        <button class="ghost profile-button" id="profileButton" type="button"><span class="ava" id="profileAvatar" aria-hidden="true">?</span><span class="profile-nick" id="profileNick">Войти</span></button>
+        <button class="ghost" id="muteButton" type="button" aria-pressed="false">Звук: вкл</button>
       </div>
     </header>
 
     <main class="game-shell">
-      <section class="pot-panel" aria-label="Информация о банке">
-        <p class="eyebrow">БАНК РАУНДА <span id="roundNumber">—</span></p>
-        <div class="pot-value" id="potValue">—</div>
-        <div class="live-row">
-          <span class="live-dot"></span>
-          <span id="connectionStatus" role="status">Подключаемся к базе…</span>
+      <section class="stage" aria-label="Эфир банки">
+        <div class="frame jar-stage" id="frame">
+          <canvas id="jarCanvas" role="img" aria-label="Банка с песком; потяните, чтобы повернуть"></canvas>
+          <!-- Shown instead of the 3D scene when it cannot start (no WebGL, physics failed): the game works the same. -->
+          <svg class="static-jar" id="staticJar" viewBox="0 0 200 260" role="img" aria-label="Банка с песком">
+            <defs>
+              <clipPath id="staticJarInside">
+                <path d="M66 30h68v14c0 6 4 10 10 14l10 8c14 10 22 24 22 42v118c0 14-10 24-24 24H58c-14 0-24-10-24-24V108c0-18 8-32 22-42l10-8c6-4 10-8 10-14z" />
+              </clipPath>
+            </defs>
+            <rect id="staticSand" x="0" y="258" width="200" height="0" clip-path="url(#staticJarInside)" />
+            <path class="static-jar-glass" d="M66 30h68v14c0 6 4 10 10 14l10 8c14 10 22 24 22 42v118c0 14-10 24-24 24H58c-14 0-24-10-24-24V108c0-18 8-32 22-42l10-8c6-4 10-8 10-14z" />
+            <rect class="static-jar-lid" x="60" y="18" width="80" height="14" rx="3" />
+          </svg>
+          <span class="corner c1" aria-hidden="true"></span><span class="corner c2" aria-hidden="true"></span>
+          <span class="corner c3" aria-hidden="true"></span><span class="corner c4" aria-hidden="true"></span>
+          <div class="hud"><small>БАНК РАУНДА <span id="roundNumber">—</span></small><b id="potValue">—</b></div>
+          <!-- Throws left to the round's end (data-count: throws made, for the tests and tools). -->
+          <div class="prog"><div class="row"><span id="statusLabel">ДО ЗАНОСА</span><b id="grainCount">—</b></div><div class="segs" id="segs" aria-hidden="true"></div></div>
+          <div class="fx" id="fx" aria-hidden="true"></div>
         </div>
 
-        <div class="status-card">
-          <div class="status-head">
-            <span>Состояние</span>
-            <strong id="statusLabel">ЗАГРУЗКА</strong>
-          </div>
-          <div class="danger-track" aria-hidden="true">
-            <span id="dangerFill" style="width: 0%"></span>
-          </div>
-          <p id="statusHint">Восстанавливаем состояние раунда.</p>
-        </div>
-
-        <div class="round-stats">
-          <div>
-            <span>В раунде</span>
-            <strong id="grainCount">—</strong>
-            <small>подтверждённых бросков</small>
-          </div>
-          <div>
-            <span>Прошлый приз</span>
-            <strong id="previousPot">—</strong>
-            <small id="previousWinner">загружаем результат</small>
-          </div>
-        </div>
-      </section>
-
-      <section class="jar-stage" aria-label="Игровая банка">
-        <div class="stage-glow" aria-hidden="true"></div>
-        <div class="danger-badge" id="dangerBadge">
-          <span></span>
-          <strong id="dangerBadgeText">ЗАГРУЗКА БАНКИ</strong>
-        </div>
-        <canvas id="jarCanvas" role="img" aria-label="Прозрачная банка с песчинками"></canvas>
-        <div class="orbit-hint" aria-hidden="true"><span>↔</span> Потяните, чтобы повернуть</div>
-        <div class="primary-action">
+        <div class="actions">
           <button class="throw-button" id="throwButton" type="button" disabled>
-            <span class="button-copy">
-              <strong>БРОСИТЬ ПЕСЧИНКУ</strong>
-              <small id="throwPrice">загружаем баланс…</small>
-            </span>
-            <span class="button-icon" aria-hidden="true">↓</span>
+            <strong>ЗАКИНУТЬ ПЕСЧИНКУ</strong>
+            <small id="throwPrice">загружаем баланс…</small>
           </button>
-          <p id="actionHint">Она останется в банке до конца раунда</p>
-          <button class="buy-button" id="buyButton" type="button">Купить песчинки</button>
+          <button class="buy-button" id="buyButton" type="button">
+            <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l2.9 6.6 7.1.6-5.4 4.7 1.6 7-6.2-3.8-6.2 3.8 1.6-7L2 9.2l7.1-.6z" fill="currentColor"/></svg>
+            КУПИТЬ
+          </button>
         </div>
+
       </section>
 
-      <aside class="activity-panel" aria-label="Активность игры">
-        <div class="tabs" role="tablist" aria-label="Информация об игре">
-          <button class="tab active" id="activityTab" role="tab" aria-selected="true">В эфире</button>
-          <button class="tab" id="myTab" role="tab" aria-selected="false">
-            Мои <span id="myCountBadge">0</span>
-          </button>
+      <aside class="side">
+        <div class="cam" aria-label="Вебка">
+          <canvas id="camCanvas" width="300" height="375"></canvas>
+          <span class="tag"><i></i>ВЕБКА</span>
         </div>
 
-        <div class="tab-content active" id="activityContent" role="tabpanel">
-          <ul class="activity-list" id="activityList" aria-live="polite"></ul>
-        </div>
-
-        <div class="tab-content" id="myContent" role="tabpanel">
-          <div class="empty-state" id="emptyMy">
-            <div class="empty-grain">•</div>
-            <strong>Здесь появятся ваши песчинки</strong>
-            <p>Бросьте первую — она получит номер и останется в текущем раунде.</p>
-          </div>
-          <ul class="my-list" id="myList"></ul>
-        </div>
-
-        <button class="notify-button" id="notifyButton" type="button">
-          <span aria-hidden="true">◌</span>
-          <span><strong>Следить за банкой</strong><small>Уведомление в этой вкладке</small></span>
-        </button>
+        <!-- The stream chat: throws stacked from the bottom, your own as «вы», the last round's winner on a yellow plate. -->
+        <section class="chat" aria-label="Чат банки"><h2>ЧАТ БАНКИ</h2><ul id="activityList" aria-live="polite"></ul></section>
       </aside>
     </main>
 
+    <!-- Not in the prototype: the connection line, the rules and two tools — kept small down here. -->
     <footer>
-      <span>Тестовая версия · песчинки покупаются за TON</span>
-      <button id="resetButton" type="button">Обновить состояние</button>
+      <span class="status-line">
+        <span class="live-dot" aria-hidden="true"></span>
+        <span id="connectionStatus" role="status">Подключаемся к базе…</span>
+        <span class="sep" aria-hidden="true">·</span>
+        <span id="statusHint">Восстанавливаем состояние раунда.</span>
+      </span>
+      <span class="footer-actions">
+        <button class="text-button" id="howButton" type="button">Правила</button>
+        <button class="text-button notify-button" id="notifyButton" type="button"><strong>Следить за банкой</strong> <small>уведомление в этой вкладке</small></button>
+        <button class="text-button" id="resetButton" type="button">Обновить состояние</button>
+      </span>
     </footer>
 
     <dialog class="modal" id="howModal">
       <button class="modal-close" id="closeHow" type="button" aria-label="Закрыть">×</button>
-      <p class="eyebrow">ТРИ ПРОСТЫХ ШАГА</p>
-      <h2>Бросайте. Ждите. Побеждайте.</h2>
-      <div class="rule-list">
-        <div><span>1</span><p><strong>Бросьте песчинку</strong>Каждый бросок наполняет и раскачивает банку.</p></div>
-        <div><span>2</span><p><strong>Следите за раундом</strong>Ваша песчинка остаётся внутри до самого падения.</p></div>
-        <div><span>3</span><p><strong>Узнайте результат</strong>На 500-м броске сервер выбирает победителя среди песчинок раунда. Физика — визуализация, не способ выбора победителя.</p></div>
-      </div>
-      <button class="modal-primary" id="modalThrow" type="button" disabled>Понятно, бросить песчинку</button>
+      <h2>КАК ЭТО РАБОТАЕТ</h2>
+      <ol class="rule-list">
+        <li><strong>Закиньте песчинку.</strong> Каждая получает номер и остаётся в банке до конца раунда.</li>
+        <li><strong>Банка держит 500.</strong> На 500-м броске она опрокидывается.</li>
+        <li><strong>Сервер выбирает одну песчинку раунда.</strong> Её хозяин получает <span id="rulesShare">90%</span> банка на баланс, <span id="rulesFee">10%</span> — комиссия игры. Выигрыш можно вывести на свой TON-кошелёк. Физика песка — только картинка.</li>
+      </ol>
+      <button class="modal-primary" id="modalThrow" type="button" disabled>ПОНЯТНО, ЗАКИНУТЬ</button>
       <p class="modal-note">Каждый бросок тратит одну купленную песчинку.</p>
     </dialog>
 
-    <dialog class="modal" id="accountModal">
-      <button class="modal-close" id="closeAccount" type="button" aria-label="Закрыть">×</button>
-      <p class="eyebrow">ИГРОК</p>
-      <h2>Ваш кошелёк</h2>
-      <p class="modal-text">Купленные песчинки привязаны к этому кошельку. Подключите его в другом браузере — баланс будет тот же.</p>
-      <p class="wallet-address" id="accountCurrent"></p>
-      <button class="modal-primary" id="accountDisconnect" type="button">Отключить кошелёк</button>
+    <dialog class="modal" id="shopModal" aria-labelledby="shopTitle">
+      <button class="modal-close" id="closeShop" type="button" aria-label="Закрыть">×</button>
+      <h2 id="shopTitle">КУПИТЬ ПЕСЧИНКИ</h2>
+      <p class="shop-bal">На балансе <b id="shopBalance">0</b> TON</p>
+      <div class="packs" id="shopPacks"></div>
+      <p class="modal-note" id="shopPrice"></p>
+      <p class="shop-status" id="shopStatus" role="status"></p>
     </dialog>
 
-    <dialog class="modal" id="shopModal">
-      <button class="modal-close" id="closeShop" type="button" aria-label="Закрыть">×</button>
-      <p class="eyebrow">ПЕСЧИНКИ</p>
-      <h2>Купить песчинки</h2>
-      <div class="shop-packs" id="shopPacks"></div>
-      <div id="shopPayment" hidden>
-        <p class="shop-summary" id="shopSummary"></p>
-        <p class="modal-text shop-waiting">Перевод отправлен. Ждём зачисления — обычно в течение пары минут, окно закроется само.</p>
+    <dialog class="modal" id="lowModal" aria-labelledby="lowTitle">
+      <button class="modal-close" id="closeLow" type="button" aria-label="Закрыть">×</button>
+      <h2 id="lowTitle">НЕ ХВАТАЕТ</h2>
+      <p class="low-text" id="lowText">На балансе мало TON.</p>
+      <button class="modal-primary" id="lowTopup" type="button">ПОПОЛНИТЬ БАЛАНС</button>
+    </dialog>
+
+    <dialog class="modal profile" id="profileModal" aria-labelledby="profileTitle">
+      <button class="modal-close" id="closeProfile" type="button" aria-label="Закрыть">×</button>
+      <h2 id="profileTitle">ПРОФИЛЬ</h2>
+      <p class="low-text" id="profileLoading" role="status" hidden>Загружаем профиль…</p>
+      <div id="profileLogin">
+        <p class="low-text">Войдите, чтобы пополнять баланс и покупать песчинки. Другие способы входа можно привязать потом, ник — поменять.</p>
+        <div class="login-list">
+          <button class="login-btn" id="loginTelegram" type="button">Через Telegram</button>
+          <button class="login-btn" id="loginTon" type="button">Через TON-кошелёк</button>
+          <button class="login-btn" id="loginGoogle" type="button">Через Google</button>
+        </div>
+      </div>
+      <div id="profileAccount" hidden>
+        <div class="p-who">
+          <span class="ava big" id="profileAvatarBig" aria-hidden="true">?</span>
+          <label class="p-nick"><span>Ник</span><input id="nickInput" type="text" maxlength="20" autocomplete="nickname" spellcheck="false" /></label>
+          <button class="ghost" id="nickSave" type="button">Сохранить</button>
+        </div>
+        <div class="p-bal"><span>Баланс</span><b><span id="profileBalance">0</span> TON</b></div>
+        <!-- Until launch, on the dev site only (TEST_COINS, migration 021): not real money. -->
+        <div class="p-test" id="testCoinsBox" hidden>
+          <button class="ghost" id="testCoinsButton" type="button">+1 TON (тест)</button>
+          <span class="rate-note" id="testCoinsStatus" role="status">Тестовые монеты, до запуска. Перед запуском сотрём.</span>
+        </div>
+        <div class="p-win">
+          <span>Можно вывести: <b><span id="withdrawable">0</span> TON</b></span>
+          <button class="ghost" id="withdrawOpen" type="button">Вывести</button>
+        </div>
+        <div class="withdraw-box" id="withdrawBox" hidden>
+          <p class="rate-note" id="withdrawNote"></p>
+          <div class="withdraw-row">
+            <label class="p-nick"><span>Сумма, TON</span><input id="withdrawAmount" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" /></label>
+            <button class="ghost" id="withdrawButton" type="button">Отправить заявку</button>
+          </div>
+        </div>
+        <p class="shop-status" id="withdrawStatus" role="status"></p>
+        <ul class="links withdrawals" id="withdrawList" aria-label="Мои заявки на вывод" hidden></ul>
+        <h3>Пополнить</h3>
+        <div class="methods" role="group" aria-label="Чем пополнять">
+          <button class="method" id="methodTon" type="button" aria-pressed="true">TON-кошелёк</button>
+          <button class="method" id="methodStars" type="button" aria-pressed="false">Звёзды Telegram</button>
+        </div>
+        <div class="packs amounts" id="topupAmounts"></div>
+        <p class="rate-note" id="rateNote"></p>
+        <button class="modal-primary" id="topupButton" type="button" disabled>ВЫБЕРИТЕ СУММУ</button>
+        <div class="manual-transfer" id="manualTransfer" hidden>
+          <p>Переведите <b id="manualAmount"></b> TON на адрес</p>
+          <p class="wallet-address" id="manualAddress"></p>
+          <p>с комментарием (без него платёж не найдётся)</p>
+          <p class="wallet-address" id="manualComment"></p>
+          <a class="ghost manual-link" id="manualLink" href="#">Открыть кошелёк</a>
+        </div>
+        <a class="ghost manual-link" id="starsInvoice" href="#" target="_blank" rel="noopener noreferrer" hidden>Оплатить звёздами в Telegram</a>
+        <p class="shop-status" id="topupStatus" role="status"></p>
+        <h3>Способы входа</h3>
+        <ul class="links" id="loginLinks"></ul>
+        <p class="shop-status" id="linksStatus" role="status"></p>
+        <button class="logout" id="logoutOthersButton" type="button">Выйти на всех устройствах</button>
+        <button class="logout" id="logoutButton" type="button">Выйти из профиля</button>
       </div>
     </dialog>
 
     <div class="winner-overlay" id="winnerOverlay" aria-live="assertive">
-      <div class="winner-card">
-        <p class="eyebrow">БАНКА ОПРОКИНУЛАСЬ</p>
-        <div class="winner-grain" id="winnerGrain">—</div>
-        <h2 id="winnerTitle">Песчинка победила</h2>
-        <p id="winnerCopy">Результат из базы данных · без денежных выплат.</p>
-        <div class="winner-pot" id="winnerPot">—</div>
-        <button id="nextRoundButton" type="button">К текущему раунду</button>
+      <div class="winner-wrap">
+        <div class="winner-big" id="winnerBig">ЗАНОС</div>
+        <div class="winner-card">
+          <span class="winner-who" id="winnerWho">Песчинка</span>
+          <b class="winner-pot" id="winnerPot">—</b>
+          <p id="winnerCopy">Результат из базы данных.</p>
+          <button id="nextRoundButton" type="button">В НОВУЮ БАНКУ</button>
+        </div>
       </div>
     </div>
 
+    <div id="gate" role="dialog" aria-modal="true" aria-label="Вход в эфир">
+      <div class="ticker gate-ticker" aria-hidden="true"><div class="ticker-row" data-ticker></div></div>
+      <div class="g-body">
+        <div class="machine-wrap">
+          <div class="machine" id="machine">
+            <div class="crown">
+              <div class="bulbs" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span></div>
+              <span class="sticker">БУРМАЛДА</span>
+            </div>
+            <div class="window" aria-hidden="true">
+              <div class="reel"><div class="strip"></div></div>
+              <div class="reel"><div class="strip"></div></div>
+              <div class="reel"><div class="strip"></div></div>
+              <span class="payline"></span>
+            </div>
+            <div class="lever" id="lever">
+              <span class="base" aria-hidden="true"></span>
+              <span class="rod" id="rod" aria-hidden="true"></span>
+              <button class="knob" id="knob" type="button" aria-label="Дёрнуть рычаг и войти в эфир"></button>
+              <span class="hint" aria-hidden="true">ДЁРНИ</span>
+            </div>
+          </div>
+          <button class="spin-btn" id="spinBtn" type="button">КРУТИТЬ</button>
+          <p class="age">Только 18+. Дальше — звук и мат.</p>
+        </div>
+      </div>
+    </div>
+    <div class="flash" aria-hidden="true"></div>
+
     <div class="toast" id="toast" role="status"></div>
-    <script type="importmap">
-      {
-        "imports": {
-          "three": "https://cdn.jsdelivr.net/npm/three@0.186.0/build/three.module.js",
-          "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.0/examples/jsm/"
-        }
-      }
-    </script>
+    <!-- Libraries are vendored (site/vendor, npm run vendor): nothing is loaded from a CDN. -->
+    <script type="module" src="./efir.js"></script>
     <script type="module" src="./app.js"></script>
   </body>
 </html>

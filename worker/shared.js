@@ -120,3 +120,120 @@ export async function readUserJson(request, env, { scope, retryHint }) {
 export const gatewayConfigured = (env) => (
   typeof env.SAND_WORKER_SECRET === 'string' && env.SAND_WORKER_SECRET.length >= 32
 );
+
+// nanoTON (bigint) -> "0.5"
+export const formatTon = (nano) => {
+  const text = nano.toString().padStart(10, '0');
+  return `${text.slice(0, -9)}.${text.slice(-9)}`.replace(/\.?0+$/, '');
+};
+
+const positiveBigInt = (value, max = 10n ** 13n) => {
+  if (!/^[1-9]\d{0,17}$/.test(String(value ?? ''))) return null;
+  const number = BigInt(value);
+  return number <= max ? number : null;
+};
+
+// The grain packs the shop sells, and the Stars packs the top-up offers (in grains).
+export const PACKS = [10, 50, 100];
+
+// «песчинка / песчинки / песчинок» for a count.
+export const grainsWord = (count) => {
+  const n10 = count % 10, n100 = count % 100;
+  return n10 === 1 && n100 !== 11 ? 'песчинка' : n10 >= 2 && n10 <= 4 && (n100 < 10 || n100 >= 20) ? 'песчинки' : 'песчинок';
+};
+
+// Price of one grain in nanoTON, or null when unset or broken.
+export const grainPrice = (env) => positiveBigInt(env.GRAIN_PRICE_NANOTON, 10n ** 10n);
+
+// Smallest TON top-up, 0.5 TON unless TOPUP_MIN_NANOTON says otherwise.
+export const topupMinimum = (env) => (env.TOPUP_MIN_NANOTON === undefined || env.TOPUP_MIN_NANOTON === ''
+  ? 500000000n : positiveBigInt(env.TOPUP_MIN_NANOTON));
+
+// Smallest withdrawal, 0.1 TON unless WITHDRAW_MIN_NANOTON says otherwise; null when broken.
+export const withdrawMinimum = (env) => (env.WITHDRAW_MIN_NANOTON === undefined || env.WITHDRAW_MIN_NANOTON === ''
+  ? 100000000n : positiveBigInt(env.WITHDRAW_MIN_NANOTON));
+
+// The game wallet that receives TON transfers, or null when payments are off.
+export function tonWallet(env) {
+  if (!gatewayConfigured(env)) return null;
+  if (typeof env.TON_WALLET_ADDRESS !== 'string' || !/^[A-Za-z0-9_-]{48}$/.test(env.TON_WALLET_ADDRESS)) return null;
+  if (!grainPrice(env)) return null;
+  return env.TON_WALLET_ADDRESS;
+}
+
+// Calls a Supabase RPC with the gateway secret, as the player (authorization)
+// or, without it, as the Worker itself. Throws only on transport failure.
+export async function callRpc(env, name, args, authorization = null) {
+  const response = await fetch(`${env.SUPABASE_URL}/rest/v1/rpc/${name}`, {
+    method: 'POST',
+    headers: {
+      ...(authorization ? { authorization } : {}),
+      apikey: env.SUPABASE_PUBLISHABLE_KEY,
+      'content-type': 'application/json',
+      accept: 'application/json',
+    },
+    body: JSON.stringify({ ...args, p_gateway_secret: env.SAND_WORKER_SECRET }),
+    signal: AbortSignal.timeout(8000),
+  });
+  let body = null;
+  try { body = await response.json(); } catch { /* empty or not JSON */ }
+  return { ok: response.ok, status: response.status, body };
+}
+
+// What players see for the database's refusals (the RPCs put a code in HINT).
+const REFUSALS = {
+  AUTH_REQUIRED: 'Сессия не готова. Обновите страницу.',
+  SIGN_IN_REQUIRED: 'Войдите в профиль.',
+  INSUFFICIENT_TON: 'Не хватает TON на балансе.',
+  IDENTITY_TAKEN: 'Этот способ входа уже привязан к другому профилю.',
+  PROVIDER_ALREADY_LINKED: 'К профилю уже привязан другой вход этого типа.',
+  TOO_MANY_PAYMENTS: 'Слишком много неоплаченных пополнений. Попробуйте через час.',
+  REQUEST_ID_REUSED: 'Повторите покупку.',
+  INVALID_NICKNAME: 'Ник: от 2 до 20 букв, цифр, пробелов, «_», «-» или «.».',
+  REAUTH_REQUIRED: 'Чтобы привязать новый способ входа, войдите заново: выйдите из профиля и войдите снова — после входа на привязку есть 10 минут.',
+  LAST_SIGN_IN_METHOD: 'Это единственный способ входа — его нельзя отвязать.',
+  OWN_SIGN_IN_METHOD: 'Через этот способ вы вошли на этом устройстве — его отсюда не отвязать.',
+  OLDER_SIGN_IN_METHOD: 'Этот способ привязан раньше того, которым вы вошли. Отвязать его можно, только войдя через него или через более ранний способ.',
+  NOT_LINKED: 'Этот способ входа не привязан.',
+  TELEGRAM_LOGIN_REUSED: 'Эти данные Telegram уже использованы. Войдите через Telegram ещё раз.',
+  INVALID_TELEGRAM_LOGIN: 'Telegram не подтвердил вход. Войдите ещё раз.',
+  WALLET_REQUIRED: 'Сначала привяжите TON-кошелёк — выводим только на него.',
+  NOT_WITHDRAWABLE: 'Вывести можно только выигрыш.',
+  AMOUNT_TOO_SMALL: 'Сумма меньше минимума для вывода.',
+  WITHDRAWAL_DECIDED: 'Эта заявка уже обработана.',
+  WITHDRAWAL_NOT_FOUND: 'Заявка не найдена.',
+  INVALID_TX_HASH: 'Хэш транзакции: только латинские буквы, цифры и + / = _ -.',
+};
+
+// A refusal the database explained -> the same code for the browser; anything
+// else (null) is an upstream failure for the caller to log and report.
+export function rpcRefusal(result) {
+  const code = result.body?.hint;
+  if (typeof code !== 'string' || !/^[A-Z][A-Z_]{2,39}$/.test(code)) return null;
+  const status = result.status >= 400 && result.status < 500 ? result.status : 400;
+  return json({ code, message: REFUSALS[code] ?? code }, status);
+}
+
+export const upstreamUnavailable = (message = 'Сервис временно недоступен. Повторите попытку.') => json({ code: 'UPSTREAM_UNAVAILABLE', message }, 502);
+export const paymentsNotConfigured = () => json({ code: 'PAYMENTS_NOT_CONFIGURED', message: 'Оплата пока не настроена.' }, 503);
+export const gatewayNotConfigured = () => json({ code: 'GATEWAY_NOT_CONFIGURED', message: 'Worker gateway is not configured' }, 503);
+
+// "Letters" that draw nothing (Hangul fillers) or one glyph as wide as 3–4
+// letters (Arabic ligatures U+FDF0–U+FDFF, cuneiform, hieroglyphs) — audit2 M5.
+export const NICKNAME_BLOCKED = /[\u115F\u1160\u3164\uFFA0\uFDF0-\uFDFF]|\p{Script=Cuneiform}|\p{Script=Egyptian_Hieroglyphs}/u;
+// What the feed writes itself: «Ваша песчинка» on the player's own rows, «Я» in their avatar.
+export const NICKNAME_RESERVED = new Set(['ваша песчинка', 'я', 'вы']);
+
+// 2–20 letters (any alphabet), digits, spaces, "_", "-" or "."; at least one
+// letter or digit; spaces trimmed and collapsed. Everything else — markup,
+// quotes, control and invisible characters, emoji — is refused, not cleaned;
+// so are invisible or very wide letters and the feed's own words.
+// Same rule in site/profile.js.
+export function cleanNickname(value) {
+  if (typeof value !== 'string' || value.length > 200) return null;
+  const nick = value.normalize('NFC').trim().replace(/\s+/g, ' ');
+  const length = Array.from(nick).length;
+  if (length < 2 || length > 20 || !/^[\p{L}\p{N} _.-]+$/u.test(nick) || !/[\p{L}\p{N}]/u.test(nick)) return null;
+  if (NICKNAME_BLOCKED.test(nick) || NICKNAME_RESERVED.has(nick.toLowerCase())) return null;
+  return nick;
+}

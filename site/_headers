@@ -1,0 +1,28 @@
+# Cloudflare static-asset headers (files served without the Worker; see wrangler.jsonc).
+# The page itself (HTML) gets its security headers from the Worker (worker/security-headers.js).
+#
+# Caching (audit M6 / item 4): meme and vendor file names are NOT content-addressed
+# (v001.mp4, vendor/three.js), so no "immutable" — a replaced file reaches players
+# within a day. Rules below never overlap on the same header.
+
+/*
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+
+/vendor/*
+  Cache-Control: public, max-age=86400
+
+/memes/memes.json
+  Cache-Control: public, max-age=300
+
+/memes/v/*
+  Cache-Control: public, max-age=86400
+
+/memes/g/*
+  Cache-Control: public, max-age=86400
+
+/memes/s/*
+  Cache-Control: public, max-age=86400
+
+/memes/ludo.mp4
+  Cache-Control: public, max-age=86400

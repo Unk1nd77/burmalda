@@ -1,9 +1,10 @@
-import * as THREE from 'three';
-import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+// three.js is vendored (scripts/vendor.mjs builds just the THREE.* names used here).
+import * as THREE from './vendor/three.js';
+const { OrbitControls } = THREE;
 import { PROFILE, FLOOR, jarPose } from './sand-physics.mjs';
 import { CELL, MAX_GRAINS } from './cellular-sand.mjs';
 
-const palette=[0xe0b971,0xe9c27b,0xd0a258,0xe5bb70,0xf0cb86,0xd9af66];
+const palette=[0xf2c14e,0xe8b443,0xf7cf63,0xdda83a,0xfad978,0xe9bc52];
 export class SandScene {
   constructor(canvas, callbacks={}) {
     this.callbacks=callbacks; this.generation=0; this.busy=false;
@@ -14,7 +15,7 @@ export class SandScene {
     this.renderer.outputColorSpace=THREE.SRGBColorSpace;
     this.renderer.toneMapping=THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure=1.1;
-    this.scene=new THREE.Scene();
+    this.scene=new THREE.Scene(); this.scene.fog=new THREE.Fog(0x0c0c0b,7.5,12.5);
     this.camera=new THREE.PerspectiveCamera(38,1,.1,40);
     this.camera.position.set(.8,1.25,7.4);
     this.controls=new OrbitControls(this.camera,canvas);
@@ -23,18 +24,18 @@ export class SandScene {
     this.controls.minDistance=6; this.controls.maxDistance=12;
     this.controls.minPolarAngle=.35; this.controls.maxPolarAngle=Math.PI*.49;
     this.controls.addEventListener('start',()=>canvas.closest('.jar-stage').classList.add('interacted'));
-    this.scene.add(new THREE.HemisphereLight(0xfff3dd,0x607678,2.1));
+    this.scene.add(new THREE.HemisphereLight(0xfff6e6,0x3a3934,2.1));
     const key=new THREE.DirectionalLight(0xffedce,2.6);
     key.position.set(-3,7,5); this.scene.add(key);
-    const fill=new THREE.DirectionalLight(0xc4eaff,1.4);
+    const fill=new THREE.DirectionalLight(0xfff0d8,1.2);
     fill.position.set(4,2,-4); this.scene.add(fill);
 
     // The table and the collider share exactly the same world-space height.
     const floor=new THREE.Mesh(new THREE.CircleGeometry(9,96),new THREE.MeshStandardMaterial({
-      color:0x1d2b2c,roughness:.88,metalness:.08}));
+      color:0x141412,roughness:.95,metalness:0}));
     floor.rotation.x=-Math.PI/2; floor.position.y=FLOOR; this.scene.add(floor);
     const ring=new THREE.Mesh(new THREE.RingGeometry(3.9,3.915,128),
-      new THREE.MeshBasicMaterial({color:0x7ba6a4,transparent:true,opacity:.18,side:THREE.DoubleSide}));
+      new THREE.MeshBasicMaterial({color:0xffc629,transparent:true,opacity:.35,side:THREE.DoubleSide}));
     ring.rotation.x=-Math.PI/2; ring.position.y=FLOOR+.003; this.scene.add(ring);
 
     this.jar=new THREE.Group(); this.scene.add(this.jar);
@@ -49,10 +50,10 @@ export class SandScene {
         float strip=pow(max(0.,dot(n,normalize(vec3(-.78,.18,.6)))),100.);
         float strip2=pow(max(0.,dot(n,normalize(vec3(.91,.07,.41)))),160.);
         float alpha=.018+f*.56+strip*.55+strip2*.32;
-        gl_FragColor=vec4(mix(vec3(.65,.88,.91),vec3(1.),strip+f*.6),alpha);}`,
+        gl_FragColor=vec4(mix(vec3(.86,.85,.80),vec3(1.),strip+f*.6),alpha);}`,
     }));
     glass.renderOrder=10; this.jar.add(glass);
-    const rimMaterial=new THREE.MeshBasicMaterial({color:0xe5ffff,transparent:true,opacity:.6,depthWrite:false});
+    const rimMaterial=new THREE.MeshBasicMaterial({color:0xf2ede0,transparent:true,opacity:.6,depthWrite:false});
     for(const [radius,tube,y] of [[.8,.052,1.68],[.745,.012,1.675],[1.2,.04,-1.605]]) {
       const rim=new THREE.Mesh(new THREE.TorusGeometry(radius,tube,12,96),rimMaterial);
       rim.rotation.x=Math.PI/2; rim.position.y=y; rim.renderOrder=11; this.jar.add(rim);
@@ -61,10 +62,59 @@ export class SandScene {
     const geometry=new THREE.BufferGeometry();
     geometry.setAttribute('position',new THREE.BufferAttribute(new Float32Array(MAX_GRAINS*3),3).setUsage(THREE.DynamicDrawUsage));
     geometry.setAttribute('color',new THREE.BufferAttribute(new Float32Array(MAX_GRAINS*3),3));
+    // 1 for grains on the surface of the pile; buried grains are not drawn.
+    geometry.setAttribute('shell',new THREE.BufferAttribute(new Uint8Array(MAX_GRAINS),1,true).setUsage(THREE.DynamicDrawUsage));
     geometry.setDrawRange(0,0);
-    this.grains=new THREE.Points(geometry,new THREE.PointsMaterial({
+    // Two passes over the same geometry:
+    // 1) every grain, as small as it always was (the same size rule);
+    // 2) for grains on the outside of a dense pile only, a wide round disc
+    //    in an even sand colour set a few cells deeper, so whatever shows
+    //    between the small grains is sand, never the dark room.
+    const grainShader=(back)=>(shader)=>{
+      shader.uniforms.backColor={value:new THREE.Color(0xe6b54a)};
+      shader.vertexShader=shader.vertexShader
+        .replace('#include <common>',`#include <common>
+          attribute float shell; varying float vShade;
+          float grainHash(float n){return fract(sin(n*12.9898)*43758.5453);}`)
+        .replace('#include <begin_vertex>',`#include <begin_vertex>
+          float gid=float(gl_VertexID);
+          vShade=.95+.1*grainHash(gid+.53);
+          ${back?'':`// Render-only sub-cell jitter so the grid does not read as rows.
+          transformed+=(vec3(grainHash(gid),grainHash(gid+.37),grainHash(gid+.71))-.5)*${(CELL*.5).toFixed(4)};`}`)
+        .replace('#include <logdepthbuf_vertex>',back?`
+          // A disc 1.8 cells wide covers its whole cell from any angle (a
+          // cube's outline is at most sqrt(3) cells across). It is moved five
+          // cells away along the view ray: same place on screen, but behind
+          // the first few layers of small grains, which show in front of it.
+          mvPosition.xyz+=normalize(mvPosition.xyz)*${(CELL*5).toFixed(4)};
+          gl_Position=projectionMatrix*mvPosition;
+          gl_PointSize=max(size*projectionMatrix[1][1]*scale/-mvPosition.z,2.);
+          if(shell<.5){gl_PointSize=0.;gl_Position=vec4(2.,2.,2.,1.);}
+          #include <logdepthbuf_vertex>`:`
+          gl_PointSize=max(gl_PointSize,1.5);
+          #include <logdepthbuf_vertex>`);
+      shader.fragmentShader=shader.fragmentShader
+        .replace('#include <common>','#include <common>\nvarying float vShade; uniform vec3 backColor;')
+        .replace('#include <color_fragment>',back?`#include <color_fragment>
+          vec2 grainUv=gl_PointCoord*2.-1.;
+          if(dot(grainUv,grainUv)>1.)discard;
+          diffuseColor.rgb=mix(backColor,diffuseColor.rgb,.12)*.88;`:`#include <color_fragment>
+          diffuseColor.rgb*=vShade;`);
+    };
+    // Same apparent size as before: PointsMaterial's own size rule.
+    const grainMaterial=new THREE.PointsMaterial({
       size:CELL*1.2,sizeAttenuation:true,vertexColors:true,toneMapped:false,
-    }));
+    });
+    grainMaterial.onBeforeCompile=grainShader(false);
+    grainMaterial.customProgramCacheKey=()=>'sand-grains-v2';
+    const backMaterial=new THREE.PointsMaterial({
+      size:CELL*1.8,sizeAttenuation:true,vertexColors:true,toneMapped:false,
+    });
+    backMaterial.onBeforeCompile=grainShader(true);
+    backMaterial.customProgramCacheKey=()=>'sand-backing-v2';
+    this.grains=new THREE.Points(geometry,grainMaterial);
+    this.backing=new THREE.Points(geometry,backMaterial);
+    this.backing.frustumCulled=false;this.backing.renderOrder=1;this.scene.add(this.backing);
     this.grains.frustumCulled=false;this.scene.add(this.grains);this.coloredCount=0;this.visibleCount=0;
     this.worker=new Worker(new URL('./sand-worker.js',import.meta.url),{type:'module'});
     this.worker.onmessage=({data})=>this.receive(data);
@@ -77,9 +127,16 @@ export class SandScene {
     this.frame=this.frame.bind(this); requestAnimationFrame(this.frame);
   }
 
+  // Stops drawing and the physics for good (the page switched to the static jar).
+  dispose() {
+    this.stopped=true; this.failed=true;
+    try{this.worker.terminate();}catch{/* already gone */}
+    this.renderer.dispose();
+  }
+
   reset(fill=.36) {
     this.generation++; this.time=0; this.elapsed=0; this.falling=false; this.finished=false;
-    this.failed=false; this.count=0; this.positions=null; this.before=null; this.visibleCount=0;this.coloredCount=0;this.grains.geometry.setDrawRange(0,0);
+    this.failed=false; this.count=0; this.positions=null; this.before=null; this.shellBefore=null; this.visibleCount=0;this.coloredCount=0;this.grains.geometry.setDrawRange(0,0);
     this.colors.clear(); this.busy=true; this.controls.enabled=true;
     this.camera.position.set(.8,1.25,7.4); this.controls.target.set(0,-.05,0);
     this.worker.postMessage({type:'reset',generation:this.generation,fill});
@@ -107,6 +164,11 @@ export class SandScene {
     this.before=this.positions; this.positions=data.positions;
     this.receivedAt=performance.now(); this.count=Math.max(this.count,data.count);
     this.visibleCount=data.count;this.grains.geometry.setDrawRange(0,data.count);
+    // Draw a grain if it is on the surface now or was a frame ago, so the
+    // pile stays closed while positions blend between the two frames.
+    const shell=this.grains.geometry.attributes.shell,was=this.shellBefore;
+    for(let i=0;i<data.count;i++)shell.array[i]=data.shell[i]||(was&&i<was.length&&was[i])?255:0;
+    shell.needsUpdate=true;this.shellBefore=data.shell;
     const color=new THREE.Color(),colors=this.grains.geometry.attributes.color;
     for(let i=this.coloredCount;i<data.count;i++) {
       color.setHex(this.colors.get(i)??palette[(i*13+Math.floor(i/173))%palette.length]);
@@ -124,6 +186,7 @@ export class SandScene {
   }
 
   frame(now) {
+    if(this.stopped)return;
     const dt=Math.min(.06,(now-this.previousFrame)/1000); this.previousFrame=now;
     this.elapsed=Math.min(.06,this.elapsed+dt);
     if(!this.busy&&!this.failed&&this.positions&&this.elapsed>=1/45) {

@@ -249,6 +249,54 @@ test('non-API requests use assets and unknown API routes return 404', async () =
   assert.equal(missing.status, 404);
 });
 
+// A tiny stand-in for the static assets: one page, one script, nothing else.
+const siteAssets = {
+  fetch: async (request) => {
+    const { pathname } = new URL(request.url);
+    if (pathname === '/') return new Response('<!doctype html><title>game</title>', { headers: { 'content-type': 'text/html; charset=utf-8' } });
+    if (pathname === '/app.js') return new Response('export {}', { headers: { 'content-type': 'text/javascript' } });
+    return new Response('not found', { status: 404 });
+  },
+};
+
+test('the game page carries CSP and no-framing headers; scripts keep their own headers (audit M8)', async () => {
+  const page = await worker.fetch(new Request('https://burmalda.workers.dev/'), { ...env, ASSETS: siteAssets });
+  const csp = page.headers.get('content-security-policy');
+  assert.match(csp, /frame-ancestors 'none'/);
+  assert.match(csp, /script-src 'self' https:\/\/telegram\.org(;|$)/);
+  assert.doesNotMatch(csp, /unsafe-eval|cdn\.jsdelivr|esm\.sh/);
+  assert.match(csp, /fonts\.googleapis\.com/);
+  assert.match(csp, /fonts\.gstatic\.com/);
+  assert.equal(page.headers.get('x-frame-options'), 'DENY');
+  assert.equal(page.headers.get('x-content-type-options'), 'nosniff');
+  assert.match(await page.text(), /<title>game/);
+
+  const script = await worker.fetch(new Request('https://burmalda.workers.dev/app.js'), { ...env, ASSETS: siteAssets });
+  assert.equal(script.headers.get('content-security-policy'), null);
+});
+
+test('a page load of an unknown path gets the game page; a missing file stays 404', async () => {
+  const deep = await worker.fetch(new Request('https://burmalda.workers.dev/some/deep/link', {
+    headers: { accept: 'text/html,application/xhtml+xml', 'sec-fetch-mode': 'navigate' },
+  }), { ...env, ASSETS: siteAssets });
+  assert.equal(deep.status, 200);
+  assert.match(await deep.text(), /<title>game/);
+  assert.match(deep.headers.get('content-security-policy'), /frame-ancestors/);
+  const file = await worker.fetch(new Request('https://burmalda.workers.dev/missing.js'), { ...env, ASSETS: siteAssets });
+  assert.equal(file.status, 404);
+});
+
+test('wrangler.jsonc: static files skip the Worker, the page and the API do not (audit M6)', async () => {
+  const { readFileSync } = await import('node:fs');
+  const config = readFileSync(new URL('../wrangler.jsonc', import.meta.url), 'utf8');
+  assert.doesNotMatch(config, /"run_worker_first":\s*true/);
+  const runFirst = JSON.parse(/"run_worker_first":\s*(\[[^\]]*\])/.exec(config)[1]);
+  for (const path of ['/', '/index.html', '/api/*', '/tonconnect-manifest.json']) assert.ok(runFirst.includes(path), path);
+  assert.ok(!runFirst.some((path) => /memes|vendor|\*\.js|^\/\*$/.test(path)));
+  // "none": paths that are not files reach the Worker, so the closed domain never shows the game.
+  assert.match(config, /"not_found_handling":\s*"none"/);
+});
+
 test('closed custom domain serves the maintenance page and never reaches assets or RPC', async () => {
   const originalFetch = globalThis.fetch;
   let upstreamCalls = 0;
@@ -263,6 +311,7 @@ test('closed custom domain serves the maintenance page and never reaches assets 
       assert.equal(page.headers.get('x-robots-tag'), 'noindex, nofollow');
       assert.equal(page.headers.get('cache-control'), 'no-store');
       assert.match(await page.text(), /Скоро здесь что-то будет/);
+      assert.match(page.headers.get('content-security-policy'), /frame-ancestors 'none'/);
     }
 
     const api = await worker.fetch(new Request('https://burmalda.fans/api/throw-grain', {
@@ -278,4 +327,26 @@ test('closed custom domain serves the maintenance page and never reaches assets 
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('site/_headers: one Cache-Control per file, sensible max-age, nothing immutable (names are not content-addressed)', async () => {
+  const { readFileSync } = await import('node:fs');
+  const rules = [];
+  for (const line of readFileSync(new URL('../site/_headers', import.meta.url), 'utf8').split('\n')) {
+    if (!line.trim() || line.trim().startsWith('#')) continue;
+    if (!/^\s/.test(line)) rules.push({ pattern: line.trim(), headers: [] });
+    else rules.at(-1).headers.push(line.trim().split(/:\s*/, 2));
+  }
+  const matches = (pattern, path) => (pattern.endsWith('*') ? path.startsWith(pattern.slice(0, -1)) : path === pattern);
+  const cacheOf = (path) => rules.filter((rule) => matches(rule.pattern, path))
+    .flatMap((rule) => rule.headers.filter(([name]) => name.toLowerCase() === 'cache-control').map(([, value]) => value));
+  assert.deepEqual(cacheOf('/memes/v/v001.mp4'), ['public, max-age=86400']);
+  assert.deepEqual(cacheOf('/memes/s/s001.mp3'), ['public, max-age=86400']);
+  assert.deepEqual(cacheOf('/memes/g/g001.mp4'), ['public, max-age=86400']);
+  assert.deepEqual(cacheOf('/memes/ludo.mp4'), ['public, max-age=86400']);
+  assert.deepEqual(cacheOf('/memes/memes.json'), ['public, max-age=300']);
+  assert.deepEqual(cacheOf('/vendor/three.js'), ['public, max-age=86400']);
+  assert.deepEqual(cacheOf('/app.js'), []); // app code: Cloudflare's default revalidation
+  assert.ok(!rules.some((rule) => rule.headers.some(([, value]) => /immutable/.test(value))));
+  assert.ok(rules.find((rule) => rule.pattern === '/*').headers.some(([name, value]) => name === 'X-Content-Type-Options' && value === 'nosniff'));
 });

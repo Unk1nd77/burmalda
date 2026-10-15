@@ -1,11 +1,11 @@
 import { Buffer } from 'node:buffer';
 import { Address, Cell, loadStateInit } from '@ton/core';
-import { gatewayConfigured, json, logDependencyFailure, readUserJson } from './shared.js';
+import { callRpc, gatewayConfigured, json, logDependencyFailure, readUserJson, rpcRefusal, upstreamUnavailable } from './shared.js';
 
-// Player account = TON wallet. The browser connects a wallet through TON
+// Signing in with a TON wallet. The browser connects a wallet through TON
 // Connect, the wallet signs a ton_proof over a challenge issued here, and a
-// verified proof links the wallet to the current Supabase session. Purchased
-// grains belong to the wallet, so connecting it elsewhere brings them along.
+// verified proof signs the current Supabase session in to the wallet's profile
+// (migration 011), or links the wallet to the profile it is already in.
 const MAINNET = '-239';
 const CHALLENGE_TTL_SECONDS = 15 * 60;
 const PROOF_MAX_AGE_SECONDS = 15 * 60;
@@ -98,22 +98,6 @@ export async function verifyTonProof({ address, network, public_key: publicKeyHe
   return `${wallet.workChain}:${hex(wallet.hash)}`;
 }
 
-async function walletRpc(env, name, args, authorization) {
-  const response = await fetch(`${env.SUPABASE_URL}/rest/v1/rpc/${name}`, {
-    method: 'POST',
-    headers: {
-      authorization,
-      apikey: env.SUPABASE_PUBLISHABLE_KEY,
-      'content-type': 'application/json',
-      accept: 'application/json',
-    },
-    body: JSON.stringify({ ...args, p_gateway_secret: env.SAND_WORKER_SECRET }),
-    signal: AbortSignal.timeout(8000),
-  });
-  if (!response.ok) throw new Error(`Supabase ${name} failed with HTTP ${response.status}`);
-  return response.json();
-}
-
 const readWalletRequest = (request, env) => readUserJson(request, env, { scope: 'wallet', retryHint: 'Повторите попытку.' });
 
 export async function walletChallenge(request, env) {
@@ -140,25 +124,18 @@ export async function walletLink(request, env) {
     return rejected(error instanceof Error ? error.message : 'malformed proof');
   }
 
+  let result;
   try {
-    return json(await walletRpc(env, 'link_wallet', { p_wallet: wallet }, authorization));
+    result = await callRpc(env, 'link_wallet', { p_wallet: wallet, p_link: body?.link === true }, authorization);
   } catch (error) {
     logDependencyFailure('supabase.link_wallet', error, [authorization, env.SAND_WORKER_SECRET]);
-    return json({ code: 'UPSTREAM_UNAVAILABLE', message: 'Кошелёк не привязан. Повторите попытку.' }, 502);
+    return upstreamUnavailable('Кошелёк не подтверждён. Повторите попытку.');
   }
-}
-
-export async function walletUnlink(request, env) {
-  const input = await readWalletRequest(request, env);
-  if (input instanceof Response) return input;
-  if (!gatewayConfigured(env)) return notConfigured();
-
-  try {
-    return json(await walletRpc(env, 'unlink_wallet', {}, input.authorization));
-  } catch (error) {
-    logDependencyFailure('supabase.unlink_wallet', error, [input.authorization, env.SAND_WORKER_SECRET]);
-    return json({ code: 'UPSTREAM_UNAVAILABLE', message: 'Кошелёк не отвязан. Повторите попытку.' }, 502);
-  }
+  if (result.ok) return json(result.body);
+  const refusal = rpcRefusal(result);
+  if (refusal) return refusal;
+  logDependencyFailure('supabase.link_wallet', new Error(`HTTP ${result.status}`), [authorization, env.SAND_WORKER_SECRET]);
+  return upstreamUnavailable('Кошелёк не подтверждён. Повторите попытку.');
 }
 
 // TON Connect manifest. Served by the Worker so it always names the origin the

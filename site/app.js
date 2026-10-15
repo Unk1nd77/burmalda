@@ -1,27 +1,73 @@
-import { SandScene } from './sand-scene.js';
 import { getSupabaseClient } from './supabase-client.js';
 import { createThrowRequest } from './throw-client.js';
-import { GameStore, ROUND_CAPACITY, potCents } from './game-store.js';
+import { GameStore, ROUND_CAPACITY } from './game-store.js';
 import { SceneSync } from './scene-sync.js';
 import { timingMark } from './timing.js';
-import { createShop } from './shop.js';
-import { createAccount } from './account.js';
+import { createShop, throwsLeftText } from './shop.js';
+import { createProfile, shownNickname } from './profile.js';
+import { createApi } from './api.js';
+import { formatTon, loadConfig, nano } from './ton.js';
 
 const $ = (id) => document.getElementById(id);
-const money = (cents) => `$${(cents / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-let store, snapshot, bridge, busy = false, connected = false, sceneReady = false, sceneFailed = false;
-let toastTimer, cooldownTimer, watching = false, shop = null, account = null;
-const sandScene = new SandScene($('jarCanvas'), {
-  state: ({ ready, reset }) => {
-    if (reset) { sceneReady = ready; bridge?.ready(); updateButton(); }
-  },
-  // Physical overflow is visual only. Only rounds.status can end the game.
-  overflow: () => {},
-  finished: () => showWinner(),
-  error: (message) => { sceneFailed = true; updateButton(); showToast(message); showWinner(); },
-});
-bridge = new SceneSync(sandScene, () => { sceneReady = false; updateButton(); });
-sandScene.reset(-1); // reset(0) still seeds the existing physics' mound.
+// The pot in TON: every grain in the jar was bought at the grain price.
+let grainPriceNano = 8000000n;
+// The round's own price (migration 013) when the snapshot carries it, else the configured one.
+const potNano = (round) => BigInt(round.grain_count) * (nano(String(round.grain_price_nanoton ?? '')) ?? grainPriceNano);
+const potText = (round) => `${formatTon(potNano(round), { min: 2 })} TON`;
+// The winner gets the pot minus the round's commission (migration 019; 10 % when unknown),
+// rounded the way the database rounds it.
+const commissionOf = (round) => (Number.isInteger(round?.commission_percent) && round.commission_percent >= 0 &&
+  round.commission_percent <= 50 ? round.commission_percent : 10);
+const prizeNano = (round) => potNano(round) - potNano(round) * BigInt(commissionOf(round)) / 100n;
+let store, snapshot, bridge = null, sandScene = null, busy = false, connected = false, sceneReady = false;
+// 'loading' → '3d' (WebGL scene + physics) or 'static' (a flat jar picture; the game works the same).
+let sceneMode = 'loading';
+let toastTimer, cooldownTimer, watching = false, shop = null, profile = null;
+// Signals for the stream dressing (efir.js): it only reacts, game state stays here.
+const signal = (name, detail = {}) => dispatchEvent(new CustomEvent(`burmalda:${name}`, { detail }));
+const NEAR_FULL = 450;
+// The winner is announced when the tipping animation ends, but never later than this
+// after the database closed the round (audit M4: on a slow device or in a background
+// tab the physics can take minutes or never finish).
+const WINNER_CAP_MS = 8000;
+let nearSignalled = null, endSignalled = null, winnerTimer = null, winnerRound = null, titledRound = null;
+
+// The 3D jar is an extra, not a requirement (audit H6): without WebGL, or if the
+// scene or its physics fail, the counter, the button, the feed, the profile and
+// payments keep working over a static jar picture.
+const NO_SCENE = { falling: false, finished: true, reset() {}, add() { return null; }, tip() {} };
+function useStaticJar(reason) {
+  if (sceneMode === 'static') return;
+  if (reason) console.warn('[burmalda] 3D jar unavailable, showing a static one:', reason);
+  sceneMode = 'static';
+  sceneReady = true;
+  try { sandScene?.dispose(); } catch { /* the scene is being dropped anyway */ }
+  document.querySelector('.jar-stage').classList.add('static-mode');
+  bridge = new SceneSync(NO_SCENE);
+  if (snapshot) render(snapshot);
+  updateButton();
+}
+async function startScene() {
+  try {
+    const { SandScene } = await import('./sand-scene.js');
+    sandScene = new SandScene($('jarCanvas'), {
+      state: ({ ready, reset }) => {
+        if (reset && sceneMode === '3d') { sceneReady = ready; bridge?.ready(); updateButton(); }
+      },
+      // Physical overflow is visual only. Only rounds.status can end the game.
+      overflow: () => {},
+      finished: () => showWinner(),
+      error: (message) => useStaticJar(message),
+    });
+    sceneMode = '3d';
+    bridge = new SceneSync(sandScene, () => { sceneReady = false; updateButton(); });
+    sandScene.reset(-1); // reset(0) still seeds the existing physics' mound.
+    if (snapshot) render(snapshot);
+  } catch (error) {
+    useStaticJar(error?.message || String(error));
+  }
+}
+void startScene();
 
 function showToast(message) {
   $('toast').textContent = message;
@@ -56,28 +102,27 @@ function syncCooldown() {
   updateButton();
 }
 
-// Purchased grains left; null while unknown (the server enforces it on throw).
+// Purchased grains left (0 for a guest); null while unknown (the server enforces it on throw).
 function grainBalance() {
-  return shop?.balance() ?? null;
+  return profile?.grainBalance() ?? null;
 }
 
 function updateButton() {
   const balance = grainBalance();
   $('throwPrice').textContent = balance == null ? 'загружаем баланс…'
-    : balance > 0 ? `у вас песчинок: ${balance}` : 'песчинок нет · купите, чтобы бросить';
+    : balance > 0 ? `осталось ${balance}` : 'песчинки кончились';
   const cooldownRemaining = cooldownRemainingMs();
   const rateLimitRemaining = rateLimitRemainingMs();
   const cooldownBlocked = cooldownRemaining > 0 && !store?.pending;
   const rateLimitBlocked = rateLimitRemaining > 0;
   const waitRemaining = Math.max(rateLimitRemaining, cooldownBlocked ? cooldownRemaining : 0);
   const disabled = !store?.userId || !snapshot || !connected || busy || cooldownBlocked || rateLimitBlocked ||
-    !sceneReady || sceneFailed || (snapshot.round.status !== 'open' && !store.pending) ||
-    (balance === 0 && !store.pending);
+    !sceneReady || (snapshot.round.status !== 'open' && !store.pending);
   $('throwButton').disabled = disabled;
   $('modalThrow').disabled = disabled;
   $('throwButton').querySelector('strong').textContent = busy ? 'ОТПРАВЛЯЕМ…' :
     waitRemaining > 0 ? `ПОДОЖДИТЕ ${Math.max(1, Math.ceil(waitRemaining / 1000))} С` :
-      store?.pending ? 'ПОВТОРИТЬ ЗАПРОС' : 'БРОСИТЬ ПЕСЧИНКУ';
+      store?.pending ? 'ПОВТОРИТЬ ЗАПРОС' : 'ЗАКИНУТЬ ПЕСЧИНКУ';
 }
 
 function connection(status) {
@@ -95,73 +140,199 @@ function element(tag, className, text) {
   return node;
 }
 
-function renderHistory({ grains, round }) {
-  $('activityList').replaceChildren();
-  for (const grain of grains.slice(0, 9)) {
-    const mine = grain.is_mine === true;
-    const li = document.createElement('li');
-    const avatar = element('span', 'avatar', mine ? 'Я' : grain.nickname.slice(0, 1));
-    avatar.style.setProperty('--avatar', mine ? 'rgba(246,184,63,.16)' : '#253433');
-    const copy = element('span', 'activity-copy', '');
-    copy.append(element('strong', '', mine ? 'Ваша песчинка' : grain.nickname), element('small', '', `песчинка #${grain.number}`));
-    const time = element('time', 'activity-time', new Date(grain.created_at).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }));
-    time.dateTime = grain.created_at;
-    time.title = new Date(grain.created_at).toLocaleString('ru-RU');
-    li.append(avatar, copy, time);
-    $('activityList').append(li);
+// The stream chat, as in the prototype: «lexa_ton закинул №209» stacked from the
+// bottom, your own throws as «вы» in the accent colour, and the last round's
+// winner on a yellow plate. What was in the chat when the round was opened goes
+// above the plate, throws that come in later go below it and push it up.
+// Everything is set as text; a name never runs out of its row (audit2 M5/M3).
+const CHAT_ROWS = 12;
+const NICK_COLORS = ['#B9F06A', '#7FD4FF', '#E5A3FF', '#FF8A5B', '#FFC629'];
+const nickColor = (nick) => {
+  let hash = 0;
+  for (const char of nick) hash = (hash * 31 + char.codePointAt(0)) >>> 0;
+  return NICK_COLORS[hash % NICK_COLORS.length];
+};
+let chatKeys = [], chatRound = null, plateAt = 0;
+const grainKey = (grain) => `g:${grain.round_id}:${grain.number}:${grain.is_mine === true ? 1 : 0}:${grain.nickname}:${grain.created_at}`;
+function throwRow(grain) {
+  const mine = grain.is_mine === true;
+  const li = element('li', mine ? 'throw mine' : 'throw', '');
+  // Others' names written before the nickname rules (invisible, mirrored, very wide, «вы») read «Игрок».
+  const nick = mine ? 'вы' : shownNickname(grain.nickname);
+  const name = element('b', '', nick);
+  name.style.color = mine ? 'var(--accent)' : nickColor(nick);
+  li.append(name, ' ', element('span', 'muted', `${mine ? 'закинули' : 'закинул'} №${grain.number}`));
+  li.dataset.at = grain.created_at;
+  const at = new Date(grain.created_at);
+  if (!Number.isNaN(at.getTime())) li.title = at.toLocaleString('ru-RU');
+  return li;
+}
+// «В прошлом раунде vovan228 забрал 3,60 TON»: what the winner actually got (021), else the pot.
+function plateRow(previous) {
+  const li = element('li', 'sys', '');
+  const prize = `${formatTon(nano(previous.prize_nanoton) ?? potNano(previous), { min: 2 })} TON`;
+  if (previous.winner_is_mine === true) li.textContent = `В прошлом раунде вы забрали ${prize}`;
+  else if (typeof previous.winner_nickname === 'string') {
+    const name = element('span', 'plate-nick', shownNickname(previous.winner_nickname));
+    li.append('В прошлом раунде ', name, ` забрал ${prize}`);
+  } else li.textContent = `В прошлом раунде победила песчинка №${previous.winner_grain} — ${prize}`;
+  return li;
+}
+const plateKey = (previous) => `p:${previous.id}:${previous.winner_nickname}:${previous.winner_is_mine}:${previous.prize_nanoton}:${previous.grain_count}`;
+function renderFeed(data) {
+  const { round, previous } = data;
+  const grains = data.grains.filter((grain) => grain.round_id === round.id).slice().sort((a, b) => a.number - b.number);
+  if (chatRound !== round.id) {
+    chatRound = round.id;
+    plateAt = grains.at(-1)?.number ?? 0;
   }
-  if (!grains.length) $('activityList').append(element('li', '', 'В этом раунде пока нет бросков.'));
-  const mine = grains.filter((grain) => grain.is_mine === true);
-  $('myList').replaceChildren();
-  for (const grain of mine) {
-    const li = document.createElement('li');
-    const dot = element('span', 'grain-dot', '');
-    dot.style.background = dot.style.color = '#f3d48d';
-    li.append(dot, element('strong', '', `Песчинка #${grain.number}`),
-      element('small', '', round.status === 'open' ? 'внутри банки' : grain.number === round.winner_grain ? 'победитель' : 'раунд завершён'));
-    $('myList').append(li);
+  const items = [];
+  const push = (key, make) => items.push({ key, make });
+  const plate = previous?.winner_grain ? () => push(plateKey(previous), () => plateRow(previous)) : () => {};
+  const near = () => push(`n:${round.id}`, () => element('li', 'sys', 'Банка почти полна — осталось меньше 50 бросков'));
+  let plated = false, neared = nearSignalled !== round.id;
+  for (const grain of grains) {
+    if (!plated && grain.number > plateAt) { plate(); plated = true; }
+    if (!neared && grain.number > NEAR_FULL) { near(); neared = true; }
+    push(grainKey(grain), () => throwRow(grain));
   }
-  $('emptyMy').style.display = mine.length ? 'none' : '';
-  $('myCountBadge').textContent = mine.length;
+  if (!plated) plate();
+  if (!neared) near();
+  if (!items.length) push('empty', () => element('li', 'muted', 'В этом раунде пока нет бросков.'));
+  const shown = items.slice(-CHAT_ROWS);
+  const keys = shown.map((item) => item.key);
+  const list = $('activityList');
+  if (keys.length === chatKeys.length && keys.every((key, n) => key === chatKeys[n])) return;
+  // The feed is aria-live (audit L5): new rows are appended at the bottom and the
+  // oldest dropped at the top instead of rebuilding the list, so a screen reader
+  // announces each new throw once and nothing while the round is quiet.
+  const drop = chatKeys.findIndex((key) => key === keys[0]);
+  const kept = drop < 0 ? 0 : chatKeys.length - drop;
+  if (drop >= 0 && kept <= keys.length && chatKeys.slice(drop).every((key, n) => key === keys[n])) {
+    for (let n = 0; n < drop; n++) list.firstElementChild?.remove();
+    for (const item of shown.slice(kept)) list.append(item.make());
+  } else {
+    list.replaceChildren(...shown.map((item) => item.make()));
+  }
+  chatKeys = keys;
+}
+
+// The ticker (efir.js) says which jar is on and who took the last one, as in the prototype.
+let tickerText = '';
+function renderTicker({ round, previous }) {
+  const parts = [`Банка ${String(round.id).padStart(4, '0')} — ${round.grain_count} из ${ROUND_CAPACITY}`];
+  if (previous?.winner_grain) {
+    const who = previous.winner_is_mine === true ? 'вы' : typeof previous.winner_nickname === 'string'
+      ? shownNickname(previous.winner_nickname) : `песчинка №${previous.winner_grain}`;
+    parts.push(`Занос прошлого раунда — ${who} +${formatTon(nano(previous.prize_nanoton) ?? potNano(previous), { min: 2 })} TON`);
+  }
+  const text = parts.join('\n');
+  if (text === tickerText) return;
+  tickerText = text;
+  signal('ticker', { parts });
+}
+
+// 50 segments, one per 10 throws; red from 450 on (prototype).
+function renderSegments(count) {
+  const segs = $('segs');
+  if (!segs.children.length) for (let n = 0; n < 50; n++) segs.append(document.createElement('span'));
+  const on = Math.round(count / 10);
+  [...segs.children].forEach((seg, n) => { seg.className = n < on ? (count >= NEAR_FULL ? 'hot' : 'on') : ''; });
+}
+// Your throw lands: its segment flashes (prototype).
+addEventListener('burmalda:throw', (event) => {
+  const number = event.detail?.number;
+  if (!Number.isInteger(number)) return;
+  setTimeout(() => {
+    const seg = $('segs').children[Math.min(49, Math.round(number / 10) - 1)];
+    if (!seg) return;
+    seg.classList.add('new');
+    setTimeout(() => seg.classList.remove('new'), 700);
+  }, matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 420);
+});
+
+// Static jar: the sand level follows the round's count (a picture, not physics).
+function renderStaticJar(round) {
+  const level = Math.min(1, round.grain_count / ROUND_CAPACITY);
+  const height = Math.round(level * 200);
+  $('staticSand').setAttribute('y', String(258 - height));
+  $('staticSand').setAttribute('height', String(height));
+}
+
+// The database closed the round: the title changes at once for «Следить за банкой»;
+// the winner shows when the tipping animation ends, at once without a running 3D
+// scene or in a background tab, and in any case within WINNER_CAP_MS.
+function roundTipped(round) {
+  if (watching && titledRound !== round.id) {
+    titledRound = round.id;
+    document.title = `Раунд #${round.id} завершён — Бурмалда`;
+  }
+  if (sceneMode !== '3d' || document.hidden || sandScene?.finished) { showWinner(); return; }
+  if (winnerRound !== round.id) {
+    winnerRound = round.id;
+    clearTimeout(winnerTimer);
+    winnerTimer = setTimeout(showWinner, WINNER_CAP_MS);
+  }
 }
 
 function render(data) {
   const changed = snapshot?.round.id !== data.round.id;
+  // the jar crossing the near-full mark while you watch (not on load)
+  if (!changed && snapshot && data.round.status === 'open' && snapshot.round.grain_count < NEAR_FULL &&
+    data.round.grain_count >= NEAR_FULL && nearSignalled !== data.round.id) {
+    nearSignalled = data.round.id; signal('near');
+  }
   snapshot = data;
-  const { round, previous } = data;
+  const { round } = data;
   try { sessionStorage.setItem('sand-jar:round', String(round.id)); } catch { /* view persistence is optional */ }
   if (changed) {
     $('winnerOverlay').classList.remove('show');
     document.querySelector('.jar-stage').classList.remove('tipping');
+    clearTimeout(winnerTimer);
+    winnerTimer = null;
+    winnerRound = null;
   }
-  $('potValue').textContent = money(potCents(round));
-  $('grainCount').textContent = round.grain_count.toLocaleString('ru-RU');
-  $('roundNumber').textContent = `#${String(round.id).padStart(4, '0')}`;
-  $('previousPot').textContent = previous ? money(potCents(previous)) : '—';
-  $('previousWinner').textContent = previous ? `раунд #${previous.id} · песчинка #${previous.winner_grain}` : 'завершённых раундов нет';
-  const fill = round.grain_count / ROUND_CAPACITY;
+  $('potValue').textContent = potText(round);
+  $('roundNumber').textContent = String(round.id).padStart(4, '0');
+  $('rulesShare').textContent = `${100 - commissionOf(round)}%`;
+  $('rulesFee').textContent = `${commissionOf(round)}%`;
   const tipped = round.status === 'tipped';
-  $('dangerFill').style.width = `${fill * 100}%`;
-  $('statusLabel').textContent = tipped ? 'РАУНД ЗАВЕРШЁН' : fill < .45 ? 'СПОКОЙНО' : fill < .9 ? 'ЗАПОЛНЯЕТСЯ' : 'ПОЧТИ ПОЛНА';
+  $('grainCount').textContent = throwsLeftText(Math.max(0, ROUND_CAPACITY - round.grain_count));
+  $('grainCount').dataset.count = String(round.grain_count);
+  renderSegments(round.grain_count);
+  $('statusLabel').textContent = tipped ? 'РАУНД ЗАВЕРШЁН' : 'ДО ЗАНОСА';
   $('statusHint').textContent = tipped ? 'Результат зафиксирован в базе данных.' : `${round.grain_count} из ${ROUND_CAPACITY} бросков. Победителя определяет сервер.`;
-  $('dangerBadgeText').textContent = tipped ? 'БАНКА ОПРОКИНУЛАСЬ' : 'БАНКА ' + (fill < .45 ? 'ДЕРЖИТСЯ' : 'ЗАПОЛНЯЕТСЯ');
-  renderHistory(data);
-  bridge.update(data, Boolean(store.pending));
+  renderFeed(data);
+  renderTicker(data);
+  bridge?.update(data, Boolean(store?.pending));
+  if (sceneMode === 'static') renderStaticJar(round);
   if (tipped) document.querySelector('.jar-stage').classList.add('tipping');
-  if (tipped && (sandScene.finished || sceneFailed)) showWinner();
+  if (tipped) roundTipped(round);
   updateButton();
 }
 
 function showWinner() {
   if (snapshot?.round.status !== 'tipped' || !snapshot.round.winner_grain) return;
-  const { round, grains } = snapshot;
-  const winner = grains.find((grain) => grain.number === round.winner_grain);
-  $('winnerGrain').textContent = `#${round.winner_grain}`;
-  $('winnerTitle').textContent = winner?.is_mine === true ? 'Ваша песчинка победила!' : `Песчинка #${round.winner_grain} победила`;
-  $('winnerCopy').textContent = `Раунд #${round.id} · результат из БД. Без денежных выплат.`;
-  $('winnerPot').textContent = money(potCents(round));
+  clearTimeout(winnerTimer);
+  winnerTimer = null;
+  const { round } = snapshot;
+  const mineWon = snapshot.mine?.includes(round.winner_grain) === true;
+  // «Песчинка №123 — ваша» / «— vovan228» (when the feed knows the name) / «Песчинка №123», as in the prototype.
+  const winnerGrain = snapshot.grains.find((grain) => grain.round_id === round.id && grain.number === round.winner_grain);
+  $('winnerWho').replaceChildren(`Песчинка №${round.winner_grain}`);
+  if (mineWon) $('winnerWho').append(' — ваша');
+  else if (winnerGrain) $('winnerWho').append(' — ', element('span', '', shownNickname(winnerGrain.nickname)));
+  // Same promise as the rules: the owner of the winning grain gets the pot minus
+  // the game's commission on the balance (the database pays it with the last throw).
+  const share = `${100 - commissionOf(round)}% банка (${potText(round)})`;
+  $('winnerCopy').textContent = mineWon
+    ? `Раунд #${round.id} · вам — ${share} на баланс. Вывести можно в профиле.`
+    : `Раунд #${round.id} · хозяин песчинки #${round.winner_grain} получает ${share} на баланс. Результат из базы данных.`;
+  $('winnerPot').textContent = `+${formatTon(prizeNano(round), { min: 2 })} TON`;
+  if (mineWon) void profile?.refreshBalances();
   $('winnerOverlay').classList.add('show');
-  if (watching) document.title = `Раунд #${round.id} завершён — Sand Jar`;
+  if (endSignalled !== round.id) { endSignalled = round.id; signal('round-end', { win: mineWon }); }
+  if (watching) { titledRound = round.id; document.title = `Раунд #${round.id} завершён — Бурмалда`; }
 }
 
 async function refresh() {
@@ -169,7 +340,22 @@ async function refresh() {
   catch (error) { connection('offline'); showToast(error.message || 'Не удалось прочитать состояние игры.'); }
 }
 
+let checkingBalance = false;
 async function throwMine({ propagate = false } = {}) {
+  if (checkingBalance) return null;
+  // Looks empty here: ask the server once — a top-up may have landed since (audit H4).
+  if (grainBalance() === 0 && !store?.pending && !$('throwButton').disabled && profile) {
+    checkingBalance = true;
+    try { await profile.refreshBalances(); }
+    finally { checkingBalance = false; }
+  }
+  // no grains left: nothing is thrown, the stream answers with an "out of grains" meme
+  if (grainBalance() === 0 && !store?.pending && !$('throwButton').disabled) {
+    signal('empty');
+    showToast('Песчинки кончились — купите ещё, чтобы бросать.');
+    if (propagate) throw new Error('Песчинки кончились.');
+    return null;
+  }
   if ($('throwButton').disabled) {
     if (propagate) throw new Error('Бросок сейчас недоступен.');
     return null;
@@ -179,18 +365,19 @@ async function throwMine({ propagate = false } = {}) {
   updateButton();
   try {
     const result = await store.throwGrain();
-    bridge.confirm(result); // Only after successful RPC, never optimistic.
-    if (Number.isInteger(result.grain_balance)) shop?.setBalance(result.grain_balance);
+    bridge?.confirm(result); // Only after successful RPC, never optimistic.
+    if (Number.isInteger(result.grain_balance)) profile?.setBalances({ grain_balance: result.grain_balance });
     // If our Realtime INSERT arrived before the RPC response, expose its real metadata only now,
     // after core confirmation and the confirmed-grain animation have been applied.
     store.flushDeferredRealtime(result);
     showToast(`Песчинка #${result.grain_number} подтверждена${result.replayed ? ' · повтор без второго броска' : ''}`);
+    if (!result.replayed) signal('throw', { number: result.grain_number });
     syncCooldown();
     return result;
   } catch (error) {
     showToast(error.message || 'Не удалось отправить бросок.');
     syncCooldown();
-    if (error?.code === 'PT402') { shop?.setBalance(0); shop?.open(); }
+    if (error?.code === 'PT402') { profile?.setBalances({ grain_balance: 0 }); shop?.open(); }
     // Only ambiguous transport/server failures need an immediate reconciliation:
     // the write may have committed even though its response was lost.
     if (error?.ambiguous) store?.scheduleRefresh(0);
@@ -204,25 +391,46 @@ async function throwMine({ propagate = false } = {}) {
 
 async function nextRound() {
   if (busy || !store) return;
-  try { await store.followActive(); document.title = 'Sand Jar — живая банка'; }
+  try { await store.followActive(); document.title = 'Бурмалда'; }
   catch (error) { connection('offline'); showToast(error.message); }
 }
 
-function switchTab(tab) {
-  for (const name of ['activity', 'my']) {
-    $(name + 'Tab').classList.toggle('active', tab === name);
-    $(name + 'Tab').setAttribute('aria-selected', String(tab === name));
-    $(name + 'Content').classList.toggle('active', tab === name);
-  }
-}
 $('throwButton').addEventListener('click', () => { void throwMine(); });
 $('modalThrow').addEventListener('click', () => { $('howModal').close(); void throwMine(); });
-$('activityTab').addEventListener('click', () => switchTab('activity'));
-$('myTab').addEventListener('click', () => switchTab('my'));
 $('howButton').addEventListener('click', () => $('howModal').showModal());
 $('closeHow').addEventListener('click', () => $('howModal').close());
 $('howModal').addEventListener('click', (event) => { if (event.target === $('howModal')) $('howModal').close(); });
 $('nextRoundButton').addEventListener('click', nextRound);
+
+// The profile and shop buttons answer from the first second (audit2 L3): until
+// the profile is known the dialog says «Загружаем профиль…», and what was asked
+// for opens as soon as it is.
+let openWhenReady = null;
+function openSoon(what) {
+  if (profile?.ready()) {
+    if (what === 'shop') shop.open(); else profile.open();
+    return;
+  }
+  openWhenReady = what;
+  if (!initializing) $('profileLoading').textContent = 'Профиль не загрузился. Проверьте связь и нажмите «Обновить состояние».';
+  else $('profileLoading').textContent = 'Загружаем профиль…';
+  $('profileLogin').hidden = true;
+  $('profileAccount').hidden = true;
+  $('profileLoading').hidden = false;
+  if (!$('profileModal').open) $('profileModal').showModal();
+}
+function openPending() {
+  const what = openWhenReady;
+  openWhenReady = null;
+  if (!what || !$('profileModal').open) return;
+  if (what === 'shop' && profile.signedIn()) { $('profileModal').close(); shop.open(); }
+  else profile.open();
+}
+$('profileButton').addEventListener('click', () => openSoon('profile'));
+$('balanceChip').addEventListener('click', () => openSoon('profile'));
+$('buyButton').addEventListener('click', () => openSoon('shop'));
+$('closeProfile').addEventListener('click', () => $('profileModal').close());
+$('profileModal').addEventListener('close', () => { openWhenReady = null; });
 $('resetButton').addEventListener('click', () => store?.userId ? refresh() : initialize());
 $('notifyButton').addEventListener('click', () => {
   watching = !watching;
@@ -235,7 +443,12 @@ window.addEventListener('offline', () => connection('offline'));
 window.addEventListener('storage', (event) => {
   if (event.key && (event.key === store?.cooldownKey || event.key === store?.rateLimitKey)) syncCooldown();
 });
-document.addEventListener('visibilitychange', () => { if (!document.hidden) void refresh(); });
+// The game state is re-read by GameStore itself when the tab comes back (it also
+// stops polling while the tab is hidden).
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  void profile?.refreshBalances(); // a top-up or a purchase may have happened elsewhere
+});
 
 let initializing;
 function initialize() {
@@ -244,6 +457,7 @@ function initialize() {
     try {
       // Auth is shared via localStorage; pending throws are isolated per tab.
       const client = await getSupabaseClient();
+      const configLoad = loadConfig();
       store ??= new GameStore(client, {
         storage: sessionStorage,
         onSnapshot: render,
@@ -253,18 +467,21 @@ function initialize() {
       const saved = sessionStorage.getItem('sand-jar:round');
       if (saved && /^\d+$/.test(saved)) store.watchId = Number(saved);
       await store.start();
-      // Connecting or dropping a wallet changes whose grains this session spends.
-      try {
-        account ??= await createAccount({ client, showToast, onChange: (balance) => {
-          if (Number.isInteger(balance)) shop?.setBalance(balance);
-          else void shop?.refresh();
-        } });
-      } catch { /* TON Connect did not load: the game stays viewable, buying is unavailable. */ }
-      shop ??= createShop({ client, account, showToast, onBalance: updateButton });
-      void shop.refresh();
+      const config = await configLoad;
+      grainPriceNano = nano(config.grain_price_nanoton) ?? grainPriceNano;
+      if (snapshot) render(snapshot);
+      // The profile decides whose grains and TON this session spends.
+      if (!profile) {
+        const api = createApi(client);
+        profile = createProfile({ client, api, config, showToast, signal, onChange: updateButton });
+        shop = createShop({ api, profile, config, signal });
+      }
+      await profile.start();
+      openPending();
       syncCooldown();
     } catch (error) {
       connection('offline');
+      if (!profile?.ready()) $('profileLoading').textContent = 'Профиль не загрузился. Проверьте связь и нажмите «Обновить состояние».';
       $('statusLabel').textContent = 'ПОДКЛЮЧЕНИЕ НЕ ГОТОВО';
       $('statusHint').textContent = error.message || 'Проверьте подключение и конфигурацию Supabase.';
       showToast($('statusHint').textContent);
@@ -287,9 +504,9 @@ if (document.modelContext?.registerTool) {
       execute(input) {
         validate(input);
         if (!snapshot) throw new Error('Состояние БД ещё не загружено.');
-        return { round: snapshot.round.id, pot: potCents(snapshot.round) / 100, grains: snapshot.round.grain_count,
+        return { round: snapshot.round.id, potTon: formatTon(potNano(snapshot.round), { max: 9 }), grains: snapshot.round.grain_count,
           status: snapshot.round.status, winnerGrain: snapshot.round.winner_grain, connected,
-          myGrains: snapshot.grains.filter((g) => g.is_mine === true).map((g) => g.number) };
+          myGrains: [...(snapshot.mine ?? [])] };
       } },
     { name: 'throw_demo_grain', title: 'Бросить песчинку',
       description: 'Бросить одну купленную песчинку через Worker → Supabase throw_grain. Тратит баланс песчинок.',
