@@ -113,4 +113,11 @@ assert.match(testCoins021, /PERFORM sand_private\.assert_worker_gateway\(p_gatew
 assert.doesNotMatch(testCoins021, /GRANT EXECUTE ON FUNCTION public\.grant_test_coins\([^)]*\) TO [^;]*anon/i, 'test coins are not for anon');
 assert.doesNotMatch(testCoins021, /ALTER PUBLICATION/i);
 assert.match(readFileSync('worker/test-coins.js', 'utf8'), /hostname\.endsWith\('\.workers\.dev'\)/, 'test coins only on *.workers.dev');
+// 024: test bots — the Worker's cron only (anon + gateway secret), never a player session, never Realtime of private tables.
+const testBots = readFileSync('supabase/migrations/024_test_bots.sql', 'utf8');
+assert.match(testBots, /PERFORM sand_private\.assert_worker_gateway\(p_gateway_secret\)/);
+assert.match(testBots, /REVOKE ALL ON TABLE sand_private\.test_bots FROM PUBLIC, anon, authenticated/i);
+assert.doesNotMatch(testBots, /GRANT EXECUTE ON FUNCTION public\.bot_throw\([^)]*\) TO [^;]*authenticated/i, 'bots are not for players');
+assert.doesNotMatch(testBots, /ALTER PUBLICATION/i);
+assert.match(readFileSync('supabase/maintenance/wipe_test_money.sql', 'utf8'), /sand_private\.test_bots/, 'the wipe removes the test bots');
 console.log('Site/Worker syntax, DOM references and staged security/cooldown migration contract: OK');

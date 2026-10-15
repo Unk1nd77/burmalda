@@ -14,7 +14,7 @@
     }
   ],
 
-  // Scans the TON wallet for incoming top-ups of player balances.
+  // Scans the TON wallet for incoming top-ups of player balances (and, on the dev site, runs the test bots).
   "triggers": {
     "crons": ["* * * * *"]
   },
@@ -40,7 +40,11 @@
     // TEST COINS — REMOVE AT LAUNCH (with supabase/maintenance/wipe_test_money.sql).
     // "on": the profile top-up credits test TON at once, like the prototype (POST /api/test-coins, migration 022),
     // and only on *.workers.dev — never on burmalda.fans.
-    "TEST_COINS": "on"
+    "TEST_COINS": "on",
+    // TEST BOTS — REMOVE AT LAUNCH (together with TEST_COINS). While TEST_COINS is "on", the every-minute
+    // cron makes this many throws of the prototype's fake viewers (lexa_ton, marina.k, …): real grains of
+    // real test profiles, bought with test coins (worker/bots.js, migration 024). "0" turns them off; 20 at most.
+    "BOT_THROWS_PER_MIN": "8"
   },
 
   "ratelimits": [

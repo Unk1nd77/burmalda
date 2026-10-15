@@ -10,6 +10,7 @@ import { isHtml, withSecurityHeaders } from './security-headers.js';
 import { withdrawRequest, withdrawalsGet } from './withdrawals.js';
 import { handleAdmin } from './admin.js';
 import { testCoins, testLogin } from './test-coins.js';
+import { runBots } from './bots.js';
 
 // Public custom domain stays closed until launch; the real application is
 // served only on workers.dev. To launch: drop this hostname check (and its test).
@@ -157,12 +158,20 @@ export default {
     return serveAsset(request, env);
   },
   async scheduled(controller, env, ctx) {
+    // Dev site only (TEST_COINS = "on"): the fake viewers throw real grains over this
+    // minute (worker/bots.js, migration 024). Started first and left to run on their
+    // own: the scan below never waits for them, and their errors are only logged.
+    const bots = runBots(env);
+    if (bots) ctx?.waitUntil(bots);
     const result = await scanTonWallet(env);
     // Cloudflare sends no mail about failed cron runs, so each run pings the owner's
     // healthchecks.io check (secret HEALTHCHECK_URL): no ping for a while, or a /fail
     // ping, and healthchecks.io emails the owner.
     const ping = healthcheckPing(env, Boolean(result?.error));
     if (ping) ctx?.waitUntil(ping);
+    // The run itself lasts the bots' minute (after the scan and the ping are done), so the
+    // later throws are not cut off by the time a waitUntil gets after the handler returns.
+    if (bots) await bots;
     // A failed scan is a failed cron run (audit M9): Cloudflare shows it among the
     // cron events, instead of one quiet log line.
     if (result?.error) throw new Error('TON wallet scan failed; top-ups wait for the next run (see the log above).');

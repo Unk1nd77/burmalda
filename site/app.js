@@ -140,7 +140,13 @@ function element(tag, className, text) {
 // Everything is set as text; a name never runs out of its row (audit2 M5/M3).
 const CHAT_ROWS = 12;
 const NICK_COLORS = ['#B9F06A', '#7FD4FF', '#E5A3FF', '#FF8A5B', '#FFC629'];
+// The prototype's viewers keep the prototype's colours (its list order). On the dev site
+// they are real test players thrown by the Worker's cron (worker/bots.js, migration 024),
+// so their throws come as feed rows like anyone else's: counter, pot, sand, №N.
+const BOT_NICKS = ['lexa_ton', 'marina.k', 'Тёмный_Лорд', 'kris', 'дед_инсайд', 'sasha_k', 'vovan228'];
+const BOT_COLORS = new Map(BOT_NICKS.map((nick, index) => [nick, NICK_COLORS[index % NICK_COLORS.length]]));
 const nickColor = (nick) => {
+  if (BOT_COLORS.has(nick)) return BOT_COLORS.get(nick);
   let hash = 0;
   for (const char of nick) hash = (hash * 31 + char.codePointAt(0)) >>> 0;
   return NICK_COLORS[hash % NICK_COLORS.length];
@@ -234,37 +240,6 @@ function renderFeed(data) {
     list.replaceChildren(...shown.map((item) => item.make()));
   }
   chatKeys = keys;
-}
-
-// Dev site only (config.test_coins, never the live one): invented viewers «throw» into
-// the chat every 4–9 s, as in the prototype, five of them already there on entering.
-// Chat lines only, without a number: the counter, the pot, the jar and every №N stay
-// the database's (real throws are tested there), and nothing is sent anywhere.
-const FAKE_NICKS = ['lexa_ton', 'marina.k', 'Тёмный_Лорд', 'kris', 'дед_инсайд', 'sasha_k', 'vovan228'];
-let fakeTimer = null;
-function fakeThrow(index, options) {
-  const nick = FAKE_NICKS[index];
-  addLocal({ text: `${nick} закинул`, make: () => {
-    const li = element('li', 'throw', '');
-    const name = element('b', '', nick);
-    name.style.color = NICK_COLORS[index % NICK_COLORS.length];
-    li.append(name, ' ', element('span', 'muted', 'закинул песчинку'));
-    return li;
-  } }, options);
-}
-function startFakeViewers() {
-  if (fakeTimer) return;
-  for (let n = 0; n < 5; n++) fakeThrow(n, { top: true });
-  const next = () => {
-    fakeTimer = setTimeout(() => {
-      // not behind the slot-machine gate, and not while the jar is tipped
-      if (snapshot?.round.status === 'open' && !document.documentElement.classList.contains('gated')) {
-        fakeThrow(Math.floor(Math.random() * FAKE_NICKS.length));
-      }
-      next();
-    }, 4000 + Math.random() * 5000);
-  };
-  next();
 }
 
 // The ticker (efir.js) says which jar is on and who took the last one, as in the prototype.
@@ -527,7 +502,6 @@ function initialize() {
         const api = createApi(client);
         profile = createProfile({ client, api, config, say, signal, onChange: updateButton });
         shop = createShop({ api, profile, config, say, signal });
-        if (config.test_coins === true) startFakeViewers();
       }
       await profile.start();
       openPending();

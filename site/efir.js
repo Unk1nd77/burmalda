@@ -40,63 +40,125 @@ function keyInto(ctx, src, w, h, r) {
   }
   ctx.putImageData(img, 0, 0);
 }
-/* ================= GPU green-screen keyer =================
-   One shared WebGL canvas cuts the green out of a video frame (or a crop of it); the result is copied
-   onto the 2D canvas that shows it. Pale and compressed greens are keyed by how green a pixel is
-   relative to its own brightness, and the green spill on the edges is pulled back. Without WebGL the
-   old per-pixel path is used. */
-const GLK = (() => {
-  try {
-    const canvas = document.createElement('canvas');
-    const gl = canvas.getContext('webgl', { premultipliedAlpha: false, alpha: true, antialias: false, preserveDrawingBuffer: false });
-    if (!gl) return null;
-    const vs = 'attribute vec2 p; varying vec2 v; void main(){ v = p * 0.5 + 0.5; gl_Position = vec4(p, 0.0, 1.0); }';
-    const fs = `precision mediump float; varying vec2 v; uniform sampler2D t; uniform vec4 r; uniform float k;
-      void main(){
-        vec2 uv = vec2(r.x + v.x * r.z, r.y + (1.0 - v.y) * r.w);
-        vec4 c = texture2D(t, uv);
-        if (k < 0.5) { gl_FragColor = vec4(c.rgb, 1.0); return; }
-        float m = max(c.r, c.b), d = c.g - m, rel = d / max(c.g, 0.05);
-        float key = smoothstep(0.10, 0.28, rel) * smoothstep(0.03, 0.09, d);
-        float g = d > 0.0 ? m + d * 0.15 : c.g;
-        gl_FragColor = vec4(c.r, g, c.b, 1.0 - key);
-      }`;
-    const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; };
-    const prog = gl.createProgram();
-    gl.attachShader(prog, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, fs)); gl.linkProgram(prog);
-    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return null;
-    gl.useProgram(prog);
-    const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
-    const loc = gl.getAttribLocation(prog, 'p'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
-    const tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    const uR = gl.getUniformLocation(prog, 'r'), uK = gl.getUniformLocation(prog, 'k');
-    return {
-      canvas,
-      lost: () => gl.isContextLost(),
-      render(src, rect, w, h, key) {
-        if (canvas.width !== w) canvas.width = w;
-        if (canvas.height !== h) canvas.height = h;
-        gl.viewport(0, 0, w, h);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
-        const sw = src.videoWidth || src.width, sh2 = src.videoHeight || src.height;
-        gl.uniform4f(uR, rect.x / sw, rect.y / sh2, rect.w / sw, rect.h / sh2);
-        gl.uniform1f(uK, key ? 1 : 0);
-        gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
-        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-      },
-    };
-  } catch { return null; }
-})();
-// draws `rect` of the video into ctx at (dx, dy, w, h); keyed on the GPU when it can be
+/* ================= drawing surfaces: green-screen keyer =================
+   Each picture on screen (the webcam, the meme drop) has its own canvas with its own WebGL context, and
+   a video frame is drawn (keyed or not) straight into it on the GPU. Pale and compressed greens are keyed
+   by how green a pixel is relative to its own brightness, and the green spill on the edges is pulled back.
+   (Before, one hidden keyer canvas served both the webcam and the drop and was copied into their 2D
+   canvases: while a drop played it was resized between their two sizes twice a frame, which stalled the
+   main thread for 0.1–1.5 s on throws.) A video's texture is filled once per new frame, in place.
+   Without WebGL the canvas is a plain 2D one and green is keyed on the CPU, as before. */
+const KEY_VS = 'attribute vec2 p; varying vec2 v; uniform vec4 d; void main(){ v = p; gl_Position = vec4(d.x + p.x * d.z, d.y - p.y * d.w, 0.0, 1.0); }';
+const KEY_FS = `precision mediump float; varying vec2 v; uniform sampler2D t; uniform vec4 r; uniform float k; uniform float a;
+  void main(){
+    vec4 c = texture2D(t, r.xy + v * r.zw);
+    float al = a;
+    if (k > 0.5) {
+      float m = max(c.r, c.b), d = c.g - m, rel = d / max(c.g, 0.05);
+      al *= 1.0 - smoothstep(0.10, 0.28, rel) * smoothstep(0.03, 0.09, d);
+      c.g = d > 0.0 ? m + d * 0.15 : c.g;
+    }
+    gl_FragColor = vec4(c.rgb * al, al);
+  }`;
+function glSurface(canvas) {
+  let gl = null;
+  try { gl = canvas.getContext('webgl', { alpha: true, premultipliedAlpha: true, antialias: false, depth: false, stencil: false, preserveDrawingBuffer: false }); } catch { gl = null; }
+  if (!gl) return null;
+  let u = null;
+  const texs = new Map();   // video element -> its texture and the frame in it
+  const setup = () => {
+    u = null; texs.clear();
+    try {
+      const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; };
+      const prog = gl.createProgram();
+      gl.attachShader(prog, sh(gl.VERTEX_SHADER, KEY_VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, KEY_FS)); gl.linkProgram(prog);
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return;
+      gl.useProgram(prog);
+      gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), gl.STATIC_DRAW);
+      const loc = gl.getAttribLocation(prog, 'p'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+      gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);   // like a 2D canvas drawing with globalAlpha
+      gl.clearColor(0, 0, 0, 0);
+      const at = (n) => gl.getUniformLocation(prog, n);
+      u = { r: at('r'), d: at('d'), k: at('k'), a: at('a') };
+    } catch { u = null; }
+  };
+  canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); u = null; });
+  canvas.addEventListener('webglcontextrestored', setup);
+  setup();
+  return {
+    clear() { if (!u) return; gl.viewport(0, 0, canvas.width, canvas.height); gl.clear(gl.COLOR_BUFFER_BIT); },
+    // draws `rect` of the video at (dx, dy, dw, dh) of the canvas, with the opacity `alpha`
+    draw(src, rect, dx, dy, dw, dh, key, alpha = 1) {
+      if (!u) return;
+      const sw = src.videoWidth, sh = src.videoHeight, t = src.currentTime, from = src.currentSrc;
+      if (!sw || !sh) return;
+      let e = texs.get(src);
+      if (!e) {
+        e = { tex: gl.createTexture(), w: 0, h: 0, t: -1, from: '' }; texs.set(src, e);
+        gl.bindTexture(gl.TEXTURE_2D, e.tex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      } else gl.bindTexture(gl.TEXTURE_2D, e.tex);
+      // a frame is uploaded once: a new size or clip makes a new texture image, a new frame refills it
+      if (e.w !== sw || e.h !== sh || e.from !== from) { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src); e.w = sw; e.h = sh; e.from = from; e.t = t; }
+      else if (e.t !== t) { gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, src); e.t = t; }
+      const W = canvas.width, H = canvas.height;
+      gl.uniform4f(u.r, rect.x / sw, rect.y / sh, rect.w / sw, rect.h / sh);
+      gl.uniform4f(u.d, dx / W * 2 - 1, 1 - dy / H * 2, dw / W * 2, dh / H * 2);
+      gl.uniform1f(u.k, key ? 1 : 0); gl.uniform1f(u.a, alpha);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    },
+  };
+}
 const cpuTmp = document.createElement('canvas'), cpuCtx = cpuTmp.getContext('2d', { willReadFrequently: true });
-function paint(ctx, src, rect, w, h, key, dx = 0, dy = 0) {
-  w = Math.max(1, Math.round(w)); h = Math.max(1, Math.round(h));
-  if (!key) { ctx.drawImage(src, rect.x, rect.y, rect.w, rect.h, dx, dy, w, h); return; }
-  if (GLK && !GLK.lost()) { GLK.render(src, rect, w, h, true); ctx.drawImage(GLK.canvas, 0, 0, w, h, dx, dy, w, h); return; }
-  cpuTmp.width = w; cpuTmp.height = h; keyInto(cpuCtx, src, w, h, rect); ctx.drawImage(cpuTmp, dx, dy);
+function surface(canvas) {
+  const g = glSurface(canvas);
+  if (g) return g;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return { clear() {}, draw() {} };
+  return {
+    clear() { ctx.clearRect(0, 0, canvas.width, canvas.height); },
+    draw(src, rect, dx, dy, dw, dh, key, alpha = 1) {
+      ctx.globalAlpha = alpha;
+      if (!key) ctx.drawImage(src, rect.x, rect.y, rect.w, rect.h, dx, dy, dw, dh);
+      else {
+        const w = Math.max(1, Math.round(dw)), h = Math.max(1, Math.round(dh));
+        cpuTmp.width = w; cpuTmp.height = h; keyInto(cpuCtx, src, w, h, rect); ctx.drawImage(cpuTmp, dx, dy);
+      }
+      ctx.globalAlpha = 1;
+    },
+  };
+}
+// Green clips come keyed ahead (memes/a: WebM VP9 with alpha, HEVC with alpha for Safari and iPhones), cut
+// to where the picture is, and the browser shows them as they are: <video> elements placed with CSS, no
+// drawing per frame. Only a browser that plays neither keys the original clips itself (the canvases above).
+const ALPHA = (() => {
+  const t = document.createElement('video');
+  if (/Apple/.test(navigator.vendor || '')) return t.canPlayType('video/mp4; codecs="hvc1"') ? 'hevc' : null;   // WebKit: its WebM has no alpha
+  return t.canPlayType('video/webm; codecs="vp9"') ? 'webm' : null;
+})();
+const DOM = !!ALPHA;
+const keyedAhead = (it) => DOM && !!it.alpha;
+// the file a clip plays from
+const clipSrc = (it) => (keyedAhead(it) ? it.alpha[ALPHA] : it.src);
+// a box of the original frame (0..1) as a box of the video that plays (a keyed clip is cut to alpha.box)
+function inPlayed(it, b) {
+  const r = b || [0, 0, 1, 1];
+  if (!keyedAhead(it)) return r;
+  const a = it.alpha.box;
+  return [(r[0] - a[0]) / a[2], (r[1] - a[1]) / a[3], r[2] / a[2], r[3] / a[3]];
+}
+// the meme drop's canvas (only without alpha video) lives for the whole visit (one drop at a time)
+let dropCanvas = null, dropSurf = null;
+// a video placed so that its source rect `r` lands on (dx, dy, dw, dh) of a W×H box, in % of the box
+function placeVid(v, r, dx, dy, dw, dh, W, H) {
+  const sx = dw / r.w, sy = dh / r.h, pc = (n, of) => (n / of * 100).toFixed(3) + '%';
+  v.style.left = pc(dx - r.x * sx, W); v.style.top = pc(dy - r.y * sy, H);
+  v.style.width = pc(v.videoWidth * sx, W); v.style.height = pc(v.videoHeight * sy, H);
+  // only the rect shows (black bars stay out without re-encoding the clip)
+  const vw = v.videoWidth, vh = v.videoHeight, q = (n, of) => Math.max(0, n / of * 100).toFixed(3) + '%';
+  v.style.clipPath = `inset(${q(r.y, vh)} ${q(vw - r.x - r.w, vw)} ${q(vh - r.y - r.h, vh)} ${q(r.x, vw)})`;
 }
 const whenFrame = (v) => new Promise((r) => { if (v.readyState >= 2) return r(); const done = () => r(); v.addEventListener('loadeddata', done, { once: true }); setTimeout(done, 2500); });
 // requestAnimationFrame, not requestVideoFrameCallback: the source videos are off-page
@@ -146,7 +208,7 @@ function trigger(ev, opts = {}) {
 function pump() {
   while (active < 1 && queue.length) {
     const job = queue.shift(); active++; duck(true);
-    playDrop(job).catch(() => {}).finally(() => { job.done?.(); active--; if (!active) duck(false); pump(); });
+    playDrop(job).catch(() => {}).finally(() => { job.done?.(); active--; if (!active) duck(false); pump(); prepDrop(); });
   }
 }
 function placeDrop(el, w) {
@@ -156,32 +218,66 @@ function placeDrop(el, w) {
   el.style.width = w + 'px';
   el.style.setProperty('--rot', ((Math.random() * 24) - 12).toFixed(1) + 'deg');
 }
+function pickDrop(ev) {
+  const pool = D.pools[ev] || { video: [], gif: [], sound: [] };
+  const voiced = pool.video.filter((i) => D.items[i].voice);
+  return voiced.length ? draw(ev + ':voice', voiced) : draw(ev + ':fill', [...pool.gif, ...pool.video]);
+}
+// While nothing drops, the next throw's meme is chosen and loaded in a spare player, so a throw starts it
+// from a decoded first frame instead of opening a new clip on the spot.
+let nextDrop = null;
+function prepDrop() {
+  if (nextDrop || !D || active || queue.length || document.hidden) return;
+  const v = freeVid(), id = v && pickDrop('throw'), it = id && D.items[id];
+  if (!it) return;
+  take(v); v.dataset.busy = '1'; v.loop = false; v.muted = true; v.src = clipSrc(it);
+  nextDrop = { id, v };
+}
 async function playDrop(job) {
   const pool = D.pools[job.ev] || { video: [], gif: [], sound: [] };
-  let id = job.id;
-  if (!id) {
-    const voiced = pool.video.filter((i) => D.items[i].voice);
-    id = voiced.length ? draw(job.ev + ':voice', voiced) : draw(job.ev + ':fill', [...pool.gif, ...pool.video]);
+  let id = job.id, v = null;
+  if (!id && job.ev === 'throw' && nextDrop) { ({ id, v } = nextDrop); nextDrop = null; }   // loaded ahead (prepDrop)
+  if (!id) id = pickDrop(job.ev);
+  const it = id && D.items[id];
+  if (!it) { if (v) delete v.dataset.busy; return; }
+  if (!v) {
+    v = freeVid();
+    if (!v) return;
+    take(v); v.dataset.busy = '1'; v.src = clipSrc(it);
   }
-  if (!id) return;
-  const it = D.items[id], v = freeVid();
-  if (!it || !v) return;
-  take(v); v.dataset.busy = '1';
   const dub = it.k === 'gif' || !it.voice;   // only a fallback GIF or silent clip gets a sound laid over
   const el = document.createElement('div'); el.className = 'drop';
-  placeDrop(el, Math.round((it.green ? 280 : 240) + Math.random() * 140) * (innerWidth < 640 ? 0.75 : 1));
+  let w = Math.round((it.green ? 280 : 240) + Math.random() * 140) * (innerWidth < 640 ? 0.75 : 1);
+  // a clip keyed ahead is cut to its picture: the drop is narrower by as much, so Mell keeps his size
+  if (keyedAhead(it)) w = Math.round(w * it.alpha.box[2] / ((it.cb ? it.cb[2] : 1) * 0.92));
+  placeDrop(el, w);
   let aud = null;
-  v.src = it.src; v.loop = dub; v.muted = dub ? true : muted; v.volume = 1; v.currentTime = 0;
+  v.loop = dub; v.muted = dub ? true : muted; v.volume = 1;
+  if (v.currentTime) v.currentTime = 0;   // a clip loaded ahead already stands on its first frame: no seek
   await whenFrame(v);
-  const vw = v.videoWidth || 360, vh = v.videoHeight || 640, cb = boxPx(it.cb, vw, vh);
-  const c = document.createElement('canvas'); el.append(c);
-  const s = Math.min(1, 360 / cb.w);
-  c.width = Math.max(1, Math.round(cb.w * s)); c.height = Math.max(1, Math.round(cb.h * s));
-  const ctx = c.getContext('2d');
-  const stopLoop = loopFrames(v, () => {
-    if (v.readyState < 2) return;
-    ctx.clearRect(0, 0, c.width, c.height); paint(ctx, v, cb, c.width, c.height, it.green);
-  });
+  const vw = v.videoWidth || 360, vh = v.videoHeight || 640;
+  let stopLoop = () => {};
+  if (DOM) {
+    // the video itself is the drop: a keyed clip is already cut to its picture, a plain one is shown inside its thin edge
+    const cb = keyedAhead(it) ? { x: 0, y: 0, w: vw, h: vh } : boxPx(it.cb, vw, vh);
+    el.style.aspectRatio = `${cb.w} / ${cb.h}`; el.style.overflow = 'hidden';
+    v.style.cssText = 'position:absolute;display:block;max-width:none';
+    placeVid(v, cb, 0, 0, 1, 1, 1, 1);
+    el.append(v);
+  } else {
+    if (!dropCanvas) { dropCanvas = document.createElement('canvas'); dropSurf = surface(dropCanvas); }
+    const cb = boxPx(it.cb, vw, vh);
+    // keyed at the size it is shown (× the screen's pixel density, at most 2), never above the clip's own size
+    const dpr = Math.min(2, devicePixelRatio || 1), cw = Math.max(1, Math.round(Math.min(cb.w, w * dpr))), ch = Math.max(1, Math.round(cw * cb.h / cb.w));
+    if (dropCanvas.width !== cw) dropCanvas.width = cw;
+    if (dropCanvas.height !== ch) dropCanvas.height = ch;
+    el.append(dropCanvas);
+    // the first frame is drawn at once, before the drop is on the page (it never shows the last drop's picture)
+    stopLoop = loopFrames(v, () => {
+      if (v.readyState < 2) return;
+      dropSurf.clear(); dropSurf.draw(v, cb, 0, 0, cw, ch, it.green);
+    });
+  }
   document.body.append(el);
   let endP;
   if (dub) {
@@ -219,7 +315,12 @@ async function playDrop(job) {
 //   (the old timer used the rounded length from memes.json and the moment the address was set, so it
 //   cut most voiced clips 0.3–2.6 s early); a silent GIF loops whole passes; a silent clip plays once.
 const CAM_FADE = 180;   // ms of cross-fade between two clips
-const cam = { on: false, paused: false, gen: 0, cur: null, prev: null, fadeAt: 0, block: null, nextFill: null, nextSeg: null, t: 0, raf: 0, ctx: $('camCanvas').getContext('2d') };
+const cam = { on: false, paused: false, gen: 0, cur: null, prev: null, fadeAt: 0, block: null, nextFill: null, nextSeg: null, t: 0, raf: 0, canvas: $('camCanvas'), surf: DOM ? null : surface($('camCanvas')) };
+// with alpha video the webcam's two players stand in its window themselves, one over the other
+if (DOM) {
+  cam.canvas.style.display = 'none';
+  players.camVids.forEach((v) => { v.style.cssText = 'position:absolute;opacity:0;pointer-events:none;max-width:none'; cam.canvas.after(v); });
+}
 
 // clips kept in memory as blob: addresses, the latest few
 const clipCache = new Map();
@@ -278,9 +379,9 @@ function prefetchAhead() {
   const { filler } = camPools();
   if (!cam.nextFill && filler.length) cam.nextFill = draw('camFill', filler);
   if (!cam.nextSeg) cam.nextSeg = pickSeg();
-  if (cam.nextFill) fetchClip(D.items[cam.nextFill].src);
+  if (cam.nextFill) fetchClip(clipSrc(D.items[cam.nextFill]));
   const s = cam.nextSeg;
-  if (s) fetchClip(D.items[s.voice || s.song].src);
+  if (s) fetchClip(clipSrc(D.items[s.voice || s.song]));
 }
 function camNext() {
   if (!cam.on || !D || cam.paused) return;
@@ -322,20 +423,21 @@ function clipDone() {
 function camShow(id, voice) {
   const it = id && D.items[id];
   if (!it) return;
-  const gen = ++cam.gen, out = cam.cur, e = fetchClip(it.src);
+  const gen = ++cam.gen, out = cam.cur, src = clipSrc(it), e = fetchClip(src);
   clearTimeout(cam.t);
   if (out) { out.v.onended = null; out.v.muted = true; }   // the clip on air keeps its picture, not its sound
   const v = idleVid();
   if (cam.prev?.v === v) cam.prev = null;   // a cross-fade still drawing this element ends now
+  if (DOM) v.style.opacity = '0';
   take(v); v.onended = null;
   // the clip may already wait in this element, decoded (prepareNext); else wait a little for the clip
   // in memory; a clip not fetched yet plays from the network
-  const ready = v.dataset.prep === it.src && v.readyState >= 2;
+  const ready = v.dataset.prep === src && v.readyState >= 2;
   delete v.dataset.prep;
   if (!ready) v.pause();
   (ready ? Promise.resolve() : Promise.race([e.p, wait(1500)])).then(() => {
     if (gen !== cam.gen) return null;
-    if (!ready) v.src = e.url || it.src;
+    if (!ready) v.src = e.url || src;
     v.loop = false; v.muted = muted || !voice; v.volume = active ? CAM_DUCKED : CAM_VOL;
     v.play().catch((err) => {
       // a voiced clip the browser will not start with sound yet is shown silently
@@ -363,22 +465,30 @@ function prepareNext() {
   if (!c || c.prepared || cam.prev) return;
   const left = c.voice ? c.dur - c.v.currentTime : (c.want - c.passes) * c.dur + c.dur - c.v.currentTime;
   if (!(left < 2.2)) return;
-  const id = expectedNext(left), it = id && D.items[id], e = it && clipCache.get(it.src);
+  const id = expectedNext(left), it = id && D.items[id], e = it && clipCache.get(clipSrc(it));
   if (!e?.url) return;
   const v = idleVid();
   c.prepared = true;
-  if (v.dataset.prep === it.src) return;
+  if (v.dataset.prep === clipSrc(it)) return;
   take(v); v.onended = null; v.pause(); v.muted = true; v.loop = false;
-  v.src = e.url; v.dataset.prep = it.src;
+  v.src = e.url; v.dataset.prep = clipSrc(it);
 }
 function onAir(gen, v, it, voice) {
-  const vw = v.videoWidth, vh = v.videoHeight, cb = boxPx(it.cb, vw, vh);
-  const crop = it.green ? camCrop(it.fig ? boxPx(it.fig, vw, vh) : cb, cb) : null;
+  const vw = v.videoWidth, vh = v.videoHeight, cb = boxPx(inPlayed(it, it.cb), vw, vh);
+  const crop = it.green ? camCrop(it.fig ? boxPx(inPlayed(it, it.fig), vw, vh) : cb, cb) : null;
+  // a plain clip is shown whole: its picture without black bars, not trimmed at the edges (the owner's word: no cropping)
+  const b = it.cb || [0, 0, 1, 1], whole = { x: b[0] * vw, y: b[1] * vh, w: b[2] * vw, h: b[3] * vh };
   const out = cam.cur, dur = v.duration;
   if (out && out.v !== v) { cam.prev = out; cam.fadeAt = performance.now(); } else cam.prev = null;
+  if (DOM) {   // the same framing as the canvas below, by placing the video in the window
+    const CW = cam.canvas.width, CH = cam.canvas.height, r = crop || whole, sc = Math.min(CW / r.w, CH / r.h), dw = r.w * sc, dh = r.h * sc;
+    placeVid(v, r, (CW - dw) / 2, crop ? CH - dh : (CH - dh) / 2, dw, dh, CW, CH);
+    v.style.zIndex = '1'; v.style.opacity = cam.prev ? '0' : '1';
+    if (cam.prev) cam.prev.v.style.zIndex = '0';
+  }
   // a silent GIF loops whole passes, about 7 s in all; a silent clip and a voiced clip play once
   const want = !voice && Number.isFinite(dur) && dur > 0 ? Math.max(1, Math.round(7 / dur)) : 1;
-  const c = cam.cur = { v, it, cb, crop, voice, dur, gen, last: -1, passes: 1, want, hold: false, prepared: false };
+  const c = cam.cur = { v, it, cb, crop, whole, voice, dur, gen, last: -1, passes: 1, want, hold: false, prepared: false };
   v.loop = want > 1;
   v.onended = () => { if (gen === cam.gen) clipDone(); };
   // a guard, not the length: a voiced clip stops at 30 s (music edits play whole), a clip that stops
@@ -396,40 +506,41 @@ function onAir(gen, v, it, voice) {
   cam.t = setTimeout(watch, 250);
   prefetchAhead();
 }
-// one loop draws the webcam; it draws only when the picture changes
-function drawClip(c, CW, CH) {
-  const { v, cb, crop } = c;
-  if (!crop) {   // plain clip: fill the box, crop the sides
-    const s = Math.max(CW / cb.w, CH / cb.h), dw = cb.w * s, dh = cb.h * s;
-    cam.ctx.drawImage(v, cb.x, cb.y, cb.w, cb.h, (CW - dw) / 2, (CH - dh) / 2, dw, dh); return;
+// one loop draws the webcam (with alpha video it only cross-fades the two players); it draws only when the picture changes
+function drawClip(c, CW, CH, alpha) {
+  const { v, crop } = c;
+  if (!crop) {   // plain clip: the whole picture (only its black bars cut off) fits in the box, centred, nothing cropped
+    const b = c.whole, s = Math.min(CW / b.w, CH / b.h), dw = b.w * s, dh = b.h * s;
+    cam.surf.draw(v, b, (CW - dw) / 2, (CH - dh) / 2, dw, dh, false, alpha); return;
   }
   const s = Math.min(CW / crop.w, CH / crop.h), dw = crop.w * s, dh = crop.h * s;
-  paint(cam.ctx, v, crop, dw, dh, true, (CW - dw) / 2, CH - dh);
+  cam.surf.draw(v, crop, (CW - dw) / 2, CH - dh, dw, dh, true, alpha);
 }
 function camFrame() {
   cam.raf = requestAnimationFrame(camFrame);
   const c = cam.cur;
   if (!c || c.v.readyState < 2) return;
   const p = cam.prev, k = p ? (performance.now() - cam.fadeAt) / CAM_FADE : 1;
-  if (p && k >= 1) { if (p.v !== c.v) p.v.pause(); cam.prev = null; c.last = -1; }
+  if (p && k >= 1) {
+    if (p.v !== c.v) { p.v.pause(); if (DOM) p.v.style.opacity = '0'; }
+    if (DOM) c.v.style.opacity = '1';
+    cam.prev = null; c.last = -1;
+  }
   const t = c.v.currentTime;
   if (t === c.last && !(p && k < 1)) return;
   if (t < c.last - 0.2 && ++c.passes >= c.want && !c.hold) c.v.loop = false;   // one more pass done
   c.last = t;
-  const cv = cam.ctx.canvas, CW = cv.width, CH = cv.height;
-  cam.ctx.clearRect(0, 0, CW, CH);
-  if (p && k < 1 && p.v.readyState >= 2) {
-    cam.ctx.globalAlpha = 1 - k; drawClip(p, CW, CH);
-    cam.ctx.globalAlpha = k; drawClip(c, CW, CH);
-    cam.ctx.globalAlpha = 1;
-  } else drawClip(c, CW, CH);
+  if (DOM) { if (p && k < 1) { c.v.style.opacity = k.toFixed(3); p.v.style.opacity = (1 - k).toFixed(3); } return; }
+  const CW = cam.canvas.width, CH = cam.canvas.height;
+  cam.surf.clear();
+  if (p && k < 1 && p.v.readyState >= 2) { drawClip(p, CW, CH, 1 - k); drawClip(c, CW, CH, k); } else drawClip(c, CW, CH, 1);
 }
 function startCam() {
   if (cam.on || !D) return;
   cam.on = true;
   if (document.hidden) { cam.paused = true; return; }   // opened in a background tab: start on first look
   if (!cam.raf) cam.raf = requestAnimationFrame(camFrame);
-  camNext();
+  camNext(); prepDrop();
 }
 // A background tab neither plays nor downloads clips (audit L12): the webcam stops
 // and continues with a fresh clip when the player comes back.
@@ -447,7 +558,7 @@ function resumeCam() {
   if (!cam.on || !cam.paused) return;
   cam.paused = false;
   if (!cam.raf) cam.raf = requestAnimationFrame(camFrame);
-  camNext();
+  camNext(); prepDrop();
 }
 document.addEventListener('visibilitychange', () => { if (document.hidden) pauseCam(); else resumeCam(); });
 
@@ -606,7 +717,8 @@ addEventListener('burmalda:ticker', (e) => {
 ticker();
 fetch('./memes/memes.json').then((r) => r.json()).then((data) => {
   D = data;
-  D.items.ludo = { id: 'ludo', k: 'video', t: 'Ну что, начинаем наше лудо-приключение', src: 'memes/ludo.mp4', green: true, voice: true, d: 5.2 };
+  D.items.ludo = { id: 'ludo', k: 'video', t: 'Ну что, начинаем наше лудо-приключение', src: 'memes/ludo.mp4', green: true, voice: true, d: 5.2,
+    alpha: { webm: 'memes/a/ludo.webm', hevc: 'memes/a/ludo.mp4', box: [0.0556, 0.3313, 0.8056, 0.4094] } };
   ticker();
   if (!html.classList.contains('gated')) startCam();   // ?intro=0: no gate, the webcam starts at once
   if (pendingPull) { pendingPull = false; pull(); }
