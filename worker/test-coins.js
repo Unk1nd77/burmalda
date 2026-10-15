@@ -16,7 +16,7 @@ export function testCoinsOn(request, env) {
   }
 }
 
-// POST /api/test-coins { request_id }: +1 TON to the signed-in profile's balance.
+// POST /api/test-coins { request_id, amount_nanoton }: test TON (up to 10 TON) to the signed-in profile's balance.
 export async function testCoins(request, env) {
   if (!testCoinsOn(request, env)) return json({ code: 'NOT_FOUND', message: 'API route not found' }, 404);
   const input = await readUserJson(request, env, { scope: 'test-coins', retryHint: 'Повторите попытку.' });
@@ -27,12 +27,16 @@ export async function testCoins(request, env) {
   if (typeof requestId !== 'string' || !UUID_RE.test(requestId)) {
     return json({ code: 'INVALID_REQUEST_ID', message: 'Valid request_id required' }, 400);
   }
+  const amount = body?.amount_nanoton;
+  if (typeof amount !== 'string' || !/^[1-9]\d{0,10}$/.test(amount) || BigInt(amount) > 10000000000n) {
+    return json({ code: 'INVALID_AMOUNT', message: 'Тестовое пополнение: от 0 до 10 TON.' }, 400);
+  }
   if (!gatewayConfigured(env)) return gatewayNotConfigured();
 
   const failure = 'Тестовые монеты не зачислены. Повторите — второй раз не зачислится.';
   let result;
   try {
-    result = await callRpc(env, 'grant_test_coins', { p_request_id: requestId.toLowerCase() }, authorization);
+    result = await callRpc(env, 'grant_test_coins', { p_request_id: requestId.toLowerCase(), p_amount_nanoton: amount }, authorization);
   } catch (error) {
     logDependencyFailure('supabase.grant_test_coins', error, [authorization, env.SAND_WORKER_SECRET]);
     return upstreamUnavailable(failure);

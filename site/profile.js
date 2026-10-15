@@ -129,6 +129,9 @@ export function createProfile({ client, api, config, showToast, signal, onChange
     }
   }
 
+  let testGets = null;
+  function testMode() { return config.test_coins === true; }
+
   function selectAmount(button, label) {
     $('topupAmounts').querySelectorAll('.pack').forEach((other) => other.setAttribute('aria-pressed', String(other === button)));
     $('topupButton').disabled = false;
@@ -150,17 +153,22 @@ export function createProfile({ client, api, config, showToast, signal, onChange
     for (const id of ['methodTon', 'methodStars']) $(id).setAttribute('aria-pressed', String((id === 'methodTon') === (method === 'ton')));
 
     const tonLabel = (gets) => `${formatTon(gets)} TON`;
+    const test = testMode();
+    // Test mode (dev site until launch): like the prototype, the packs are there even
+    // without the bot, and a star is a grain at the grain price.
+    const stars = starsConfig() ?? (test ? { amounts: config.packs ?? [10, 50, 100], star_price_nanoton: config.grain_price_nanoton } : null);
     const options = method === 'ton'
       ? (tonTopup()?.amounts_nanoton ?? []).map((value) => ({
-        value, label: tonLabel(nano(value)), big: formatTon(value), unit: 'TON', note: 'с кошелька',
+        value, label: tonLabel(nano(value)), big: formatTon(value), unit: 'TON', note: test ? 'тест' : 'с кошелька',
       }))
-      : (starsConfig()?.amounts ?? []).map((stars) => {
-        const gets = BigInt(stars) * (nano(starsConfig().star_price_nanoton) ?? 0n);
+      : (stars?.amounts ?? []).map((stars_) => {
+        const gets = BigInt(stars_) * (nano(stars.star_price_nanoton) ?? 0n);
+        const stars0 = stars_;
         // Stars top up the TON balance; when that TON is whole grains, the pack says so (1 ⭐ = 1 песчинка).
         const grains = wholeGrains(gets);
         return grains
-          ? { value: stars, label: `${grains} ${grainsWord(grains)}`, big: String(grains), unit: grainsWord(grains), note: `${stars} ⭐` }
-          : { value: stars, label: tonLabel(gets), big: String(stars), unit: 'звёзд', note: `≈ ${formatTon(gets)} TON` };
+          ? { value: stars0, gets, label: `${grains} ${grainsWord(grains)}`, big: String(grains), unit: grainsWord(grains), note: `${stars0} ⭐` }
+          : { value: stars0, gets, label: tonLabel(gets), big: String(stars0), unit: 'звёзд', note: `≈ ${formatTon(gets)} TON` };
       });
     for (const option of options) {
       const button = document.createElement('button');
@@ -174,12 +182,15 @@ export function createProfile({ client, api, config, showToast, signal, onChange
       button.append(big, unit, note);
       button.addEventListener('click', () => {
         amount = option.value;
-        selectAmount(button, option.label);
+        testGets = option.gets ?? nano(option.value);
+        selectAmount(button, test ? `${option.label} (тест)` : option.label);
       });
       box.append(button);
     }
 
-    if (method === 'ton') {
+    if (test) {
+      $('rateNote').textContent = 'Тест: деньги ненастоящие, баланс пополнится сразу. Перед запуском всё тестовое сотрём.';
+    } else if (method === 'ton') {
       $('rateNote').textContent = tonTopup()
         ? `Минимум ${formatTon(tonTopup().min_nanoton)} TON. Перевод с вашего кошелька, комиссию сети платит кошелёк.`
         : 'Пополнение с TON-кошелька пока не настроено.';
@@ -204,7 +215,6 @@ export function createProfile({ client, api, config, showToast, signal, onChange
     if (document.activeElement !== $('nickInput')) $('nickInput').value = profile.nickname;
     renderLinks();
     renderWithdrawals();
-    $('testCoinsBox').hidden = config.test_coins !== true;
   }
 
   function apply(next) {
@@ -528,9 +538,32 @@ export function createProfile({ client, api, config, showToast, signal, onChange
     awaitPayment('Счёт готов: оплатите его в Telegram. Баланс пополнится сам.');
   }
 
+  // Test mode: the picked amount lands on the balance at once (POST /api/test-coins, migration 022).
+  let testPending = null;
+  async function topupTest() {
+    testPending ??= crypto.randomUUID();   // the same request again after an unclear answer — never credited twice
+    $('topupButton').disabled = true;
+    $('topupButton').textContent = 'ПОПОЛНЯЕМ…';
+    try {
+      const result = await api('/api/test-coins', { request_id: testPending, amount_nanoton: String(testGets) });
+      testPending = null;
+      setBalances({ ton_balance: result.ton_balance });
+      $('topupStatus').textContent = `+${formatTon(result.credited_nanoton)} TON (тест). Это не настоящие деньги.`;
+      renderDialog();
+      window.dispatchEvent(new CustomEvent('burmalda:topup'));
+    } catch (error) {
+      if (!error.ambiguous) testPending = null;
+      $('topupStatus').textContent = error.message || 'Не зачислилось. Повторите попытку.';
+    } finally {
+      busy = false;
+      renderAmounts();
+    }
+  }
+
   async function topup() {
     if (amount == null || busy || waiting) return;
     busy = true;
+    if (testMode()) { await topupTest(); return; }
     $('topupButton').disabled = true;
     $('topupButton').textContent = method === 'ton' ? 'ЖДЁМ ПЕРЕВОД…' : 'ОПЛАТА ЗВЁЗДАМИ…';
     try {
@@ -651,29 +684,6 @@ export function createProfile({ client, api, config, showToast, signal, onChange
     }
   }
 
-  // ---- test coins (dev site only, until launch; migration 021)
-
-  let testPending = null, testBusy = false;
-  async function testCoins() {
-    if (testBusy || config.test_coins !== true) return;
-    testBusy = true;
-    $('testCoinsButton').disabled = true;
-    // The same request again after an unclear answer, so it is never credited twice.
-    testPending ??= crypto.randomUUID();
-    try {
-      const result = await api('/api/test-coins', { request_id: testPending });
-      testPending = null;
-      setBalances({ ton_balance: result.ton_balance });
-      $('testCoinsStatus').textContent = `+${formatTon(result.credited_nanoton)} TON тестовых. Это не настоящие деньги.`;
-    } catch (error) {
-      if (!error.ambiguous) testPending = null;
-      $('testCoinsStatus').textContent = error.message || 'Не зачислилось. Повторите попытку.';
-    } finally {
-      testBusy = false;
-      $('testCoinsButton').disabled = false;
-    }
-  }
-
   // ---- leaving
 
   async function logout() {
@@ -708,7 +718,6 @@ export function createProfile({ client, api, config, showToast, signal, onChange
   $('logoutButton').addEventListener('click', () => { void logout(); });
   $('logoutOthersButton').addEventListener('click', () => { void signOutOthers(); });
   $('withdrawOpen').addEventListener('click', () => { void openWithdraw(); });
-  $('testCoinsButton').addEventListener('click', () => { void testCoins(); });
   $('withdrawButton').addEventListener('click', () => { void submitWithdraw(); });
   $('withdrawAmount').addEventListener('keydown', (event) => { if (event.key === 'Enter') void submitWithdraw(); });
 

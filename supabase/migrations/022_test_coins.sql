@@ -20,10 +20,12 @@ ALTER TABLE sand_private.ton_ledger ADD CONSTRAINT ton_ledger_entry_type_check C
 ));
 -- (ton_ledger_sign from 019 already makes every kind but buy_grains/withdrawal positive.)
 
--- Worker, player JWT: +1 TON of test coins on the profile balance. Idempotent
--- by p_request_id: a repeated request is the same credit, never a second one.
+-- Worker, player JWT: test coins on the profile balance — the amount the player
+-- picked in the top-up dialog (like the prototype's fake top-up), 0 < amount <= 10 TON.
+-- Idempotent by p_request_id: a repeated request is the same credit, never a second one.
 CREATE OR REPLACE FUNCTION public.grant_test_coins(
   p_request_id uuid,
+  p_amount_nanoton bigint,
   p_gateway_secret text
 )
 RETURNS jsonb
@@ -36,13 +38,16 @@ DECLARE
   v_account uuid;
   v_balance bigint;
   v_owner uuid;
-  c_amount CONSTANT bigint := 1000000000;  -- 1 TON
+  c_amount bigint := p_amount_nanoton;
 BEGIN
   PERFORM sand_private.assert_worker_gateway(p_gateway_secret);
   v_account := sand_private.require_account(auth.uid());
 
   IF p_request_id IS NULL THEN
     RAISE SQLSTATE 'PT400' USING MESSAGE = 'Valid request_id required', HINT = 'INVALID_REQUEST_ID';
+  END IF;
+  IF c_amount IS NULL OR c_amount <= 0 OR c_amount > 10000000000 THEN
+    RAISE SQLSTATE 'PT400' USING MESSAGE = 'Test top-up: from 0 to 10 TON', HINT = 'INVALID_AMOUNT';
   END IF;
 
   v_balance := sand_private.ledger_credit(v_account, 'test_credit', c_amount, 'test:' || p_request_id::text);
@@ -63,8 +68,8 @@ $$;
 
 -- Like buy_grains: a player session may reach it only through the Worker
 -- (without the gateway secret the call is refused); anon not at all.
-REVOKE ALL ON FUNCTION public.grant_test_coins(uuid, text) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.grant_test_coins(uuid, text) TO authenticated;
+REVOKE ALL ON FUNCTION public.grant_test_coins(uuid, bigint, text) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.grant_test_coins(uuid, bigint, text) TO authenticated;
 
 COMMIT;
 
