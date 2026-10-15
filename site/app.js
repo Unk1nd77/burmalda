@@ -22,7 +22,7 @@ const prizeNano = (round) => potNano(round) - potNano(round) * BigInt(commission
 let store, snapshot, bridge = null, sandScene = null, busy = false, connected = false, sceneReady = false;
 // 'loading' → '3d' (WebGL scene + physics) or 'static' (a flat jar picture; the game works the same).
 let sceneMode = 'loading';
-let toastTimer, cooldownTimer, watching = false, shop = null, profile = null;
+let cooldownTimer, watching = false, shop = null, profile = null;
 // Signals for the stream dressing (efir.js): it only reacts, game state stays here.
 const signal = (name, detail = {}) => dispatchEvent(new CustomEvent(`burmalda:${name}`, { detail }));
 const NEAR_FULL = 450;
@@ -68,13 +68,6 @@ async function startScene() {
   }
 }
 void startScene();
-
-function showToast(message) {
-  $('toast').textContent = message;
-  $('toast').classList.add('show');
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => $('toast').classList.remove('show'), 4500);
-}
 
 function cooldownRemainingMs() {
   return store?.cooldownRemainingMs?.() ?? 0;
@@ -179,26 +172,52 @@ function plateRow(previous) {
   return li;
 }
 const plateKey = (previous) => `p:${previous.id}:${previous.winner_nickname}:${previous.winner_is_mine}:${previous.prize_nanoton}:${previous.grain_count}`;
+// What the game says to the player is a line of this chat, as in the prototype (there
+// are no pop-ups): «Вы вошли через Telegram как … (тест)», «Вы купили …», errors — on the
+// yellow plate. They live on this page only and stand where they were said: after the
+// throw rows the chat had then, so a row that comes later goes below them, as in a chat
+// (a line said in another round goes to the top).
+const LOCAL_ROWS = 24;
+let localRows = [], localSeq = 0;
+const lastRowNumber = (data) => (data?.grains ?? []).reduce((top, grain) => (grain.round_id === data.round.id ? Math.max(top, grain.number) : top), 0);
+function addLocal(row, { top = false } = {}) {
+  localSeq += 1;
+  localRows.push({ ...row, key: `l:${localSeq}`, seq: localSeq, at: Date.now(),
+    round: top ? null : snapshot?.round.id ?? null, after: lastRowNumber(snapshot) });
+  if (localRows.length > LOCAL_ROWS) localRows.shift();
+  renderFeed(snapshot);
+}
+function say(text) {
+  if (typeof text !== 'string' || !text) return;
+  // the same error again within seconds (a failing refresh) is not written twice
+  const last = localRows.at(-1);
+  if (last?.text === text && Date.now() - last.at < 10000) return;
+  addLocal({ text, make: () => element('li', 'sys', text) });
+}
+
 function renderFeed(data) {
-  const { round, previous } = data;
-  const grains = data.grains.filter((grain) => grain.round_id === round.id).slice().sort((a, b) => a.number - b.number);
-  if (chatRound !== round.id) {
-    chatRound = round.id;
-    plateAt = grains.at(-1)?.number ?? 0;
-  }
+  // Each row has a place: a throw stands at its number, the plate after the throws that
+  // were there when the round was opened, the near-full line between №450 and №451.
   const items = [];
-  const push = (key, make) => items.push({ key, make });
-  const plate = previous?.winner_grain ? () => push(plateKey(previous), () => plateRow(previous)) : () => {};
-  const near = () => push(`n:${round.id}`, () => element('li', 'sys', 'Банка почти полна — осталось меньше 50 бросков'));
-  let plated = false, neared = nearSignalled !== round.id;
-  for (const grain of grains) {
-    if (!plated && grain.number > plateAt) { plate(); plated = true; }
-    if (!neared && grain.number > NEAR_FULL) { near(); neared = true; }
-    push(grainKey(grain), () => throwRow(grain));
+  const push = (pos, sub, key, make) => items.push({ pos, sub, key, make });
+  const round = data?.round;
+  if (data) {
+    const { previous } = data;
+    const grains = data.grains.filter((grain) => grain.round_id === round.id);
+    if (chatRound !== round.id) {
+      chatRound = round.id;
+      plateAt = grains.reduce((top, grain) => Math.max(top, grain.number), 0);
+    }
+    if (previous?.winner_grain) push(plateAt + 0.5, 0, plateKey(previous), () => plateRow(previous));
+    if (nearSignalled === round.id) push(NEAR_FULL + 0.5, 0, `n:${round.id}`, () => element('li', 'sys', 'Банка почти полна — осталось меньше 50 бросков'));
+    for (const grain of grains) push(grain.number, 0, grainKey(grain), () => throwRow(grain));
   }
-  if (!plated) plate();
-  if (!neared) near();
-  if (!items.length) push('empty', () => element('li', 'muted', 'В этом раунде пока нет бросков.'));
+  for (const row of localRows) push(round && row.round === round.id ? row.after + 0.5 : -1, row.seq, row.key, row.make);
+  items.sort((a, b) => a.pos - b.pos || a.sub - b.sub);
+  if (!items.length) {
+    if (!data) return;
+    push(0, 0, 'empty', () => element('li', 'muted', 'В этом раунде пока нет бросков.'));
+  }
   const shown = items.slice(-CHAT_ROWS);
   const keys = shown.map((item) => item.key);
   const list = $('activityList');
@@ -215,6 +234,37 @@ function renderFeed(data) {
     list.replaceChildren(...shown.map((item) => item.make()));
   }
   chatKeys = keys;
+}
+
+// Dev site only (config.test_coins, never the live one): invented viewers «throw» into
+// the chat every 4–9 s, as in the prototype, five of them already there on entering.
+// Chat lines only, without a number: the counter, the pot, the jar and every №N stay
+// the database's (real throws are tested there), and nothing is sent anywhere.
+const FAKE_NICKS = ['lexa_ton', 'marina.k', 'Тёмный_Лорд', 'kris', 'дед_инсайд', 'sasha_k', 'vovan228'];
+let fakeTimer = null;
+function fakeThrow(index, options) {
+  const nick = FAKE_NICKS[index];
+  addLocal({ text: `${nick} закинул`, make: () => {
+    const li = element('li', 'throw', '');
+    const name = element('b', '', nick);
+    name.style.color = NICK_COLORS[index % NICK_COLORS.length];
+    li.append(name, ' ', element('span', 'muted', 'закинул песчинку'));
+    return li;
+  } }, options);
+}
+function startFakeViewers() {
+  if (fakeTimer) return;
+  for (let n = 0; n < 5; n++) fakeThrow(n, { top: true });
+  const next = () => {
+    fakeTimer = setTimeout(() => {
+      // not behind the slot-machine gate, and not while the jar is tipped
+      if (snapshot?.round.status === 'open' && !document.documentElement.classList.contains('gated')) {
+        fakeThrow(Math.floor(Math.random() * FAKE_NICKS.length));
+      }
+      next();
+    }, 4000 + Math.random() * 5000);
+  };
+  next();
 }
 
 // The ticker (efir.js) says which jar is on and who took the last one, as in the prototype.
@@ -337,7 +387,7 @@ function showWinner() {
 
 async function refresh() {
   try { await store?.refresh(); }
-  catch (error) { connection('offline'); showToast(error.message || 'Не удалось прочитать состояние игры.'); }
+  catch (error) { connection('offline'); say(error.message || 'Не удалось прочитать состояние игры.'); }
 }
 
 let checkingBalance = false;
@@ -352,7 +402,7 @@ async function throwMine({ propagate = false } = {}) {
   // no grains left: nothing is thrown, the stream answers with an "out of grains" meme
   if (grainBalance() === 0 && !store?.pending && !$('throwButton').disabled) {
     signal('empty');
-    showToast('Песчинки кончились — купите ещё, чтобы бросать.');
+    say('Песчинки кончились — купите ещё, чтобы бросать.');
     if (propagate) throw new Error('Песчинки кончились.');
     return null;
   }
@@ -370,12 +420,14 @@ async function throwMine({ propagate = false } = {}) {
     // If our Realtime INSERT arrived before the RPC response, expose its real metadata only now,
     // after core confirmation and the confirmed-grain animation have been applied.
     store.flushDeferredRealtime(result);
-    showToast(`Песчинка #${result.grain_number} подтверждена${result.replayed ? ' · повтор без второго броска' : ''}`);
+    // A confirmed throw is its own chat row, «вы закинули №N», as in the prototype (it comes
+    // with the grain's row); only a repeated request says that nothing was thrown twice.
+    if (result.replayed) say(`Песчинка №${result.grain_number} уже в банке — повтор без второго броска.`);
     if (!result.replayed) signal('throw', { number: result.grain_number });
     syncCooldown();
     return result;
   } catch (error) {
-    showToast(error.message || 'Не удалось отправить бросок.');
+    say(error.message || 'Не удалось отправить бросок.');
     syncCooldown();
     if (error?.code === 'PT402') { profile?.setBalances({ grain_balance: 0 }); shop?.open(); }
     // Only ambiguous transport/server failures need an immediate reconciliation:
@@ -392,7 +444,7 @@ async function throwMine({ propagate = false } = {}) {
 async function nextRound() {
   if (busy || !store) return;
   try { await store.followActive(); document.title = 'Бурмалда'; }
-  catch (error) { connection('offline'); showToast(error.message); }
+  catch (error) { connection('offline'); say(error.message); }
 }
 
 $('throwButton').addEventListener('click', () => { void throwMine(); });
@@ -473,8 +525,9 @@ function initialize() {
       // The profile decides whose grains and TON this session spends.
       if (!profile) {
         const api = createApi(client);
-        profile = createProfile({ client, api, config, showToast, signal, onChange: updateButton });
-        shop = createShop({ api, profile, config, signal });
+        profile = createProfile({ client, api, config, say, signal, onChange: updateButton });
+        shop = createShop({ api, profile, config, say, signal });
+        if (config.test_coins === true) startFakeViewers();
       }
       await profile.start();
       openPending();
@@ -484,7 +537,7 @@ function initialize() {
       if (!profile?.ready()) $('profileLoading').textContent = 'Профиль не загрузился. Проверьте связь и нажмите «Обновить состояние».';
       $('statusLabel').textContent = 'ПОДКЛЮЧЕНИЕ НЕ ГОТОВО';
       $('statusHint').textContent = error.message || 'Проверьте подключение и конфигурацию Supabase.';
-      showToast($('statusHint').textContent);
+      say($('statusHint').textContent);
     }
   })().finally(() => { initializing = null; });
   return initializing;

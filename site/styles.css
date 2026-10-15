@@ -229,9 +229,6 @@ footer .text-button { font-size: 12px; }
 @keyframes dropIn { to { transform: rotate(var(--rot)) scale(1); opacity: 1; } }
 .drop canvas { display: block; width: 100%; height: auto; }
 
-.toast { position: fixed; z-index: 40; left: 50%; bottom: 25px; transform: translate(-50%, 20px); opacity: 0; pointer-events: none; background: var(--fg); color: var(--on-accent); border: 3px solid var(--on-accent); box-shadow: 5px 5px 0 var(--accent); padding: 10px 16px; font-size: 14px; font-weight: 700; transition: .3s ease; }
-.toast.show { opacity: 1; transform: translate(-50%, 0); }
-
 /* ---------- gate: slot machine ---------- */
 #gate { position: fixed; inset: 0; z-index: 30; background: var(--bg); display: none; flex-direction: column; }
 html.gated #gate { display: flex; }

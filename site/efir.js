@@ -11,11 +11,12 @@ try { muted = localStorage.getItem('burmalda-muted') === '1'; } catch { /* optio
 
 /* ================= media players (primed during the lever pull so phones allow sound later) ================= */
 const mkVideo = () => { const v = document.createElement('video'); v.playsInline = true; v.preload = 'auto'; v.setAttribute('playsinline', ''); return v; };
-const players = { vids: [mkVideo(), mkVideo(), mkVideo()], auds: [new Audio(), new Audio()], camVid: mkVideo(), camAud: new Audio() };
-players.camVid.muted = true;
+// the webcam has two video elements: the next clip loads in one while the other is still on screen
+const players = { vids: [mkVideo(), mkVideo(), mkVideo()], auds: [new Audio(), new Audio()], camVids: [mkVideo(), mkVideo()], camAud: new Audio() };
+players.camVids.forEach((v) => { v.muted = true; });
 function primeAll() {
   const asrc = D?.items[D.webcamSounds[0]]?.src;
-  [...players.vids, ...players.auds, players.camAud, players.camVid].forEach((m) => {
+  [...players.vids, ...players.auds, players.camAud, ...players.camVids].forEach((m) => {
     const isV = m.tagName === 'VIDEO';
     if (!isV && !asrc) return;
     m.src = isV ? 'memes/ludo.mp4' : asrc; m.muted = true; m.dataset.prime = '1';
@@ -74,6 +75,7 @@ const GLK = (() => {
     const uR = gl.getUniformLocation(prog, 'r'), uK = gl.getUniformLocation(prog, 'k');
     return {
       canvas,
+      lost: () => gl.isContextLost(),
       render(src, rect, w, h, key) {
         if (canvas.width !== w) canvas.width = w;
         if (canvas.height !== h) canvas.height = h;
@@ -93,7 +95,7 @@ const cpuTmp = document.createElement('canvas'), cpuCtx = cpuTmp.getContext('2d'
 function paint(ctx, src, rect, w, h, key, dx = 0, dy = 0) {
   w = Math.max(1, Math.round(w)); h = Math.max(1, Math.round(h));
   if (!key) { ctx.drawImage(src, rect.x, rect.y, rect.w, rect.h, dx, dy, w, h); return; }
-  if (GLK) { GLK.render(src, rect, w, h, true); ctx.drawImage(GLK.canvas, 0, 0, w, h, dx, dy, w, h); return; }
+  if (GLK && !GLK.lost()) { GLK.render(src, rect, w, h, true); ctx.drawImage(GLK.canvas, 0, 0, w, h, dx, dy, w, h); return; }
   cpuTmp.width = w; cpuTmp.height = h; keyInto(cpuCtx, src, w, h, rect); ctx.drawImage(cpuTmp, dx, dy);
 }
 const whenFrame = (v) => new Promise((r) => { if (v.readyState >= 2) return r(); const done = () => r(); v.addEventListener('loadeddata', done, { once: true }); setTimeout(done, 2500); });
@@ -131,7 +133,7 @@ function draw(key, list) {
 const CAM_VOL = 0.3, CAM_DUCKED = 0.05;   // all clips are levelled to -16 LUFS; the webcam sits under the memes
 const queue = [];
 let active = 0, cutDrop = null;
-function duck(on) { players.camAud.volume = on ? CAM_DUCKED : CAM_VOL; players.camVid.volume = on ? CAM_DUCKED : CAM_VOL; }
+function duck(on) { players.camAud.volume = on ? CAM_DUCKED : CAM_VOL; players.camVids.forEach((v) => { v.volume = on ? CAM_DUCKED : CAM_VOL; }); }
 // One meme at a time and no backlog: clicks while a meme plays throw grains but spawn no memes.
 // Only forced memes (the gate's intro, the round's end) wait for the screen.
 function trigger(ev, opts = {}) {
@@ -203,7 +205,57 @@ async function playDrop(job) {
 // Segments: a long real clip with its own sound (played out), or a whole long song with silent GIFs and
 // silent clips shown one after another until the song ends, and now and then a short real clip.
 // A clip with its own voice never cuts into a song.
-const cam = { on: false, voice: false, stop: null, t: 0, block: null, ctx: $('camCanvas').getContext('2d') };
+// How one clip follows another (the owner saw clips cut short, small stutters, the seam between clips
+// and green flashes):
+// - every clip is fetched whole into memory while the one before it plays, so it starts at once and its
+//   loops never wait for the network (the site does not answer byte ranges);
+// - the next clip loads in the second video element while the current one stays on screen, and they
+//   change over on the new clip's first decoded frame with a short cross-fade: no frozen or empty gap;
+// - one drawing loop for the webcam, and every clip has a number: an answer for a clip that was already
+//   replaced is ignored. (Before, a song ending while a clip was still loading left a second drawing
+//   loop running for good: it drew every later clip with the old clip's settings, so green clips
+//   flashed their green background at each start, and the work per frame doubled.)
+// - a clip's length counts from its first frame and its real duration: a voiced clip plays to its end
+//   (the old timer used the rounded length from memes.json and the moment the address was set, so it
+//   cut most voiced clips 0.3–2.6 s early); a silent GIF loops whole passes; a silent clip plays once.
+const CAM_FADE = 180;   // ms of cross-fade between two clips
+const cam = { on: false, paused: false, gen: 0, cur: null, prev: null, fadeAt: 0, block: null, nextFill: null, nextSeg: null, t: 0, raf: 0, ctx: $('camCanvas').getContext('2d') };
+
+// clips kept in memory as blob: addresses, the latest few
+const clipCache = new Map();
+const inUse = (url) => !!url && [...players.camVids, players.camAud].some((m) => m.src === url);
+function fetchClip(src) {
+  let e = clipCache.get(src);
+  if (e) { clipCache.delete(src); clipCache.set(src, e); return e; }
+  e = { url: null, p: null };
+  e.p = fetch(src).then((r) => (r.ok ? r.blob() : null))
+    .then((b) => { if (b && b.size && clipCache.get(src) === e) e.url = URL.createObjectURL(b); })
+    .catch(() => {});
+  clipCache.set(src, e);
+  for (const [k, old] of clipCache) {
+    if (clipCache.size <= 8) break;
+    if (old === e || inUse(old.url)) continue;
+    if (old.url) URL.revokeObjectURL(old.url);
+    clipCache.delete(k);
+  }
+  return e;
+}
+// resolves true on the first decoded frame, false when the clip cannot be shown
+function firstFrame(v) {
+  return new Promise((res) => {
+    const done = (ok) => {
+      clearTimeout(to);
+      v.removeEventListener('loadeddata', check); v.removeEventListener('playing', check); v.removeEventListener('error', bad);
+      res(ok);
+    };
+    const check = () => { if (v.readyState >= 2 && v.videoWidth) done(true); };
+    const bad = () => done(false);
+    const to = setTimeout(() => done(v.readyState >= 2 && !!v.videoWidth), 8000);
+    v.addEventListener('loadeddata', check); v.addEventListener('playing', check); v.addEventListener('error', bad);
+    check();
+  });
+}
+
 function camPools() {
   // Without memes.json (or without this pool) the webcam simply stays empty (audit L4).
   const pool = D.pools?.webcam_idle ?? { video: [], gif: [] }, its = D.items;
@@ -214,61 +266,169 @@ function camPools() {
     filler: [...pool.gif, ...pool.video.filter((i) => !its[i].voice)],
   };
 }
+// the next segment is chosen one step ahead, so its clip is already in memory when it is needed
+function pickSeg() {
+  const { long, short, filler } = camPools(), r = Math.random();
+  if (r < 0.45 && long.length) return { voice: draw('camLong', long) };
+  if (r < 0.85 && filler.length && D.webcamSounds.length) return { song: draw('camAud', D.webcamSounds) };
+  if (short.length || long.length) return { voice: draw('camShort', short.length ? short : long) };
+  return null;
+}
+function prefetchAhead() {
+  const { filler } = camPools();
+  if (!cam.nextFill && filler.length) cam.nextFill = draw('camFill', filler);
+  if (!cam.nextSeg) cam.nextSeg = pickSeg();
+  if (cam.nextFill) fetchClip(D.items[cam.nextFill].src);
+  const s = cam.nextSeg;
+  if (s) fetchClip(D.items[s.voice || s.song].src);
+}
 function camNext() {
   if (!cam.on || !D || cam.paused) return;
-  const { long, short, filler } = camPools();
-  if (cam.block && !cam.block.done && filler.length) { camShow(draw('camFill', filler), false); return; }
+  const { filler } = camPools();
+  if (cam.block && !cam.block.done && filler.length) {
+    const id = cam.nextFill || draw('camFill', filler); cam.nextFill = null;
+    camShow(id, false); return;
+  }
   cam.block = null;
-  const r = Math.random();
-  if (r < 0.45 && long.length) camVoiced(draw('camLong', long));
-  else if (r < 0.85 && filler.length && D.webcamSounds.length) camSong();
-  else if (short.length || long.length) camVoiced(draw('camShort', short.length ? short : long));
+  const seg = cam.nextSeg || pickSeg(); cam.nextSeg = null;
+  if (!seg) return;
+  if (seg.voice) { players.camAud.pause(); players.camAud.onended = null; camShow(seg.voice, true); } else camSong(seg.song);
 }
-function camVoiced(id) { players.camAud.pause(); camShow(id, true); }
-function camSong() {
-  const sid = draw('camAud', D.webcamSounds), a = take(players.camAud), block = { done: false };
+const songLeft = () => { const a = players.camAud; return Number.isFinite(a.duration) ? a.duration - a.currentTime : Infinity; };
+function camSong(sid) {
+  const it = D.items[sid], a = take(players.camAud), block = { done: false }, e = fetchClip(it.src);
   cam.block = block;
-  a.src = D.items[sid].src; a.muted = muted; a.volume = active ? CAM_DUCKED : CAM_VOL; a.currentTime = 0;
-  a.onended = () => { block.done = true; if (cam.block === block) camNext(); };
+  a.src = e.url || it.src; a.muted = muted; a.volume = active ? CAM_DUCKED : CAM_VOL; a.currentTime = 0;
+  a.onended = () => { block.done = true; if (cam.block === block) songOver(); };
   a.play().catch(() => {});
   camNext();
 }
+// the song is over: a GIF that is about to finish its pass finishes it, otherwise the next segment starts now
+function songOver() {
+  const c = cam.cur;
+  if (c && !c.voice && c.gen === cam.gen && !c.hold) {
+    const left = c.dur - c.v.currentTime;
+    if (Number.isFinite(left) && left <= 2.5) { c.want = c.passes; c.v.loop = false; return; }
+  }
+  camNext();
+}
+function clipDone() {
+  const c = cam.cur;
+  // a silent clip that ends in the song's last moments stays on (looping) until the song ends,
+  // instead of a new clip flashing up for a second
+  if (c && !c.voice && cam.block && !cam.block.done && songLeft() < 2.5) { c.hold = true; c.v.loop = true; c.v.play().catch(() => {}); return; }
+  camNext();
+}
 function camShow(id, voice) {
-  if (!id) return;
-  const it = D.items[id], v = players.camVid, cv = $('camCanvas'), CW = cv.width, CH = cv.height;
-  cam.stop?.();
-  cam.voice = voice;
-  take(v); v.src = it.src; v.loop = !voice; v.muted = muted || !voice; v.volume = active ? CAM_DUCKED : CAM_VOL; v.currentTime = 0;
-  whenFrame(v).then(() => {
-    const vw = v.videoWidth || 360, vh = v.videoHeight || 640, cb = boxPx(it.cb, vw, vh);
-    const crop = it.green ? camCrop(it.fig ? boxPx(it.fig, vw, vh) : cb, cb) : null;
-    cam.stop = loopFrames(v, () => {
-      if (v.readyState < 2) return;
-      cam.ctx.clearRect(0, 0, CW, CH);
-      if (!crop) {   // plain clip: fill the box, crop the sides
-        const s = Math.max(CW / cb.w, CH / cb.h), dw = cb.w * s, dh = cb.h * s;
-        cam.ctx.drawImage(v, cb.x, cb.y, cb.w, cb.h, (CW - dw) / 2, (CH - dh) / 2, dw, dh); return;
-      }
-      const s = Math.min(CW / crop.w, CH / crop.h), dw = crop.w * s, dh = crop.h * s;
-      paint(cam.ctx, v, crop, dw, dh, true, (CW - dw) / 2, CH - dh);
+  const it = id && D.items[id];
+  if (!it) return;
+  const gen = ++cam.gen, out = cam.cur, e = fetchClip(it.src);
+  clearTimeout(cam.t);
+  if (out) { out.v.onended = null; out.v.muted = true; }   // the clip on air keeps its picture, not its sound
+  const v = idleVid();
+  if (cam.prev?.v === v) cam.prev = null;   // a cross-fade still drawing this element ends now
+  take(v); v.onended = null;
+  // the clip may already wait in this element, decoded (prepareNext); else wait a little for the clip
+  // in memory; a clip not fetched yet plays from the network
+  const ready = v.dataset.prep === it.src && v.readyState >= 2;
+  delete v.dataset.prep;
+  if (!ready) v.pause();
+  (ready ? Promise.resolve() : Promise.race([e.p, wait(1500)])).then(() => {
+    if (gen !== cam.gen) return null;
+    if (!ready) v.src = e.url || it.src;
+    v.loop = false; v.muted = muted || !voice; v.volume = active ? CAM_DUCKED : CAM_VOL;
+    v.play().catch((err) => {
+      // a voiced clip the browser will not start with sound yet is shown silently
+      if (gen === cam.gen && err?.name === 'NotAllowedError' && !v.muted) { v.muted = true; v.play().catch(() => {}); }
     });
+    return firstFrame(v);
+  }).then((ok) => {
+    if (gen !== cam.gen || ok === null) return;
+    if (!ok) { cam.t = setTimeout(camNext, 300); return; }   // a broken clip is skipped
+    onAir(gen, v, it, voice);
   });
-  // a voiced clip plays out (up to 30 s); a silent GIF or clip loops for ~7 s under the song.
-  // A music edit always plays to its end: past its length the timer waits while the clip still moves or
-  // buffers (at most a minute more), so only a broken or stuck clip is skipped.
-  const len = voice ? (it.music ? (it.d || 30) + 2 : Math.min(30, it.d || 12)) : Math.min(9, Math.max(5, it.d || 7));
-  let seen = -1, waits = 0;
-  const out = () => {
-    if (it.music && !v.ended && !v.error && (v.currentTime > seen || v.readyState < 3) && waits++ < 20) { seen = v.currentTime; cam.t = setTimeout(out, 3000); } else camNext();
+}
+const idleVid = () => players.camVids[cam.cur && cam.cur.v === players.camVids[0] ? 1 : 0];
+// what comes after the clip on air, judged as clipDone and camNext will judge it
+function expectedNext(left) {
+  const b = cam.block;
+  if (b && !b.done && songLeft() > left + 2.5) return cam.nextFill;
+  const s = cam.nextSeg;
+  return s ? (s.voice || cam.nextFill) : null;
+}
+// Shortly before the clip on air ends, the next one is put in the other element and decoded to its first
+// frame, so the change is instant. A wrong guess (the song ended early) costs nothing: camShow loads.
+function prepareNext() {
+  const c = cam.cur;
+  if (!c || c.prepared || cam.prev) return;
+  const left = c.voice ? c.dur - c.v.currentTime : (c.want - c.passes) * c.dur + c.dur - c.v.currentTime;
+  if (!(left < 2.2)) return;
+  const id = expectedNext(left), it = id && D.items[id], e = it && clipCache.get(it.src);
+  if (!e?.url) return;
+  const v = idleVid();
+  c.prepared = true;
+  if (v.dataset.prep === it.src) return;
+  take(v); v.onended = null; v.pause(); v.muted = true; v.loop = false;
+  v.src = e.url; v.dataset.prep = it.src;
+}
+function onAir(gen, v, it, voice) {
+  const vw = v.videoWidth, vh = v.videoHeight, cb = boxPx(it.cb, vw, vh);
+  const crop = it.green ? camCrop(it.fig ? boxPx(it.fig, vw, vh) : cb, cb) : null;
+  const out = cam.cur, dur = v.duration;
+  if (out && out.v !== v) { cam.prev = out; cam.fadeAt = performance.now(); } else cam.prev = null;
+  // a silent GIF loops whole passes, about 7 s in all; a silent clip and a voiced clip play once
+  const want = !voice && Number.isFinite(dur) && dur > 0 ? Math.max(1, Math.round(7 / dur)) : 1;
+  const c = cam.cur = { v, it, cb, crop, voice, dur, gen, last: -1, passes: 1, want, hold: false, prepared: false };
+  v.loop = want > 1;
+  v.onended = () => { if (gen === cam.gen) clipDone(); };
+  // a guard, not the length: a voiced clip stops at 30 s (music edits play whole), a clip that stops
+  // moving for 10 s is skipped
+  let seen = -1, still = 0;
+  const watch = () => {
+    if (gen !== cam.gen) return;
+    const t = v.currentTime;
+    if (voice && !it.music && t >= 30) { camNext(); return; }
+    still = t === seen && !v.ended && !c.hold ? still + 1 : 0; seen = t;
+    if (still >= 40) { camNext(); return; }
+    prepareNext();
+    cam.t = setTimeout(watch, 250);
   };
-  v.onended = voice ? () => camNext() : null;
-  clearTimeout(cam.t); cam.t = setTimeout(out, (len + 0.3) * 1000);
-  v.play().catch(() => {});
+  cam.t = setTimeout(watch, 250);
+  prefetchAhead();
+}
+// one loop draws the webcam; it draws only when the picture changes
+function drawClip(c, CW, CH) {
+  const { v, cb, crop } = c;
+  if (!crop) {   // plain clip: fill the box, crop the sides
+    const s = Math.max(CW / cb.w, CH / cb.h), dw = cb.w * s, dh = cb.h * s;
+    cam.ctx.drawImage(v, cb.x, cb.y, cb.w, cb.h, (CW - dw) / 2, (CH - dh) / 2, dw, dh); return;
+  }
+  const s = Math.min(CW / crop.w, CH / crop.h), dw = crop.w * s, dh = crop.h * s;
+  paint(cam.ctx, v, crop, dw, dh, true, (CW - dw) / 2, CH - dh);
+}
+function camFrame() {
+  cam.raf = requestAnimationFrame(camFrame);
+  const c = cam.cur;
+  if (!c || c.v.readyState < 2) return;
+  const p = cam.prev, k = p ? (performance.now() - cam.fadeAt) / CAM_FADE : 1;
+  if (p && k >= 1) { if (p.v !== c.v) p.v.pause(); cam.prev = null; c.last = -1; }
+  const t = c.v.currentTime;
+  if (t === c.last && !(p && k < 1)) return;
+  if (t < c.last - 0.2 && ++c.passes >= c.want && !c.hold) c.v.loop = false;   // one more pass done
+  c.last = t;
+  const cv = cam.ctx.canvas, CW = cv.width, CH = cv.height;
+  cam.ctx.clearRect(0, 0, CW, CH);
+  if (p && k < 1 && p.v.readyState >= 2) {
+    cam.ctx.globalAlpha = 1 - k; drawClip(p, CW, CH);
+    cam.ctx.globalAlpha = k; drawClip(c, CW, CH);
+    cam.ctx.globalAlpha = 1;
+  } else drawClip(c, CW, CH);
 }
 function startCam() {
   if (cam.on || !D) return;
   cam.on = true;
   if (document.hidden) { cam.paused = true; return; }   // opened in a background tab: start on first look
+  if (!cam.raf) cam.raf = requestAnimationFrame(camFrame);
   camNext();
 }
 // A background tab neither plays nor downloads clips (audit L12): the webcam stops
@@ -276,15 +436,17 @@ function startCam() {
 function pauseCam() {
   if (!cam.on || cam.paused) return;
   cam.paused = true;
+  cam.gen++;   // whatever was loading is dropped
   clearTimeout(cam.t);
-  cam.stop?.(); cam.stop = null;
-  cam.block = null;
-  players.camVid.pause(); players.camVid.onended = null;
+  cancelAnimationFrame(cam.raf); cam.raf = 0;
+  cam.block = null; cam.prev = null;
+  players.camVids.forEach((v) => { v.pause(); v.onended = null; });
   players.camAud.pause(); players.camAud.onended = null;
 }
 function resumeCam() {
   if (!cam.on || !cam.paused) return;
   cam.paused = false;
+  if (!cam.raf) cam.raf = requestAnimationFrame(camFrame);
   camNext();
 }
 document.addEventListener('visibilitychange', () => { if (document.hidden) pauseCam(); else resumeCam(); });
@@ -342,7 +504,7 @@ function renderMute() {
 $('muteButton').addEventListener('click', () => {
   muted = !muted; try { localStorage.setItem('burmalda-muted', muted ? '1' : '0'); } catch { /* optional */ }
   renderMute();
-  players.camAud.muted = muted; players.camVid.muted = muted || !cam.voice;
+  players.camAud.muted = muted; if (cam.cur) cam.cur.v.muted = muted || !cam.cur.voice;
   players.auds.forEach((a) => { a.muted = muted; }); players.vids.forEach((v) => { if (!v.loop) v.muted = muted; });
 });
 renderMute();

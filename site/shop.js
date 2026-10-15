@@ -16,7 +16,7 @@ export function throwsLeftText(left) {
   return `${left} ${word}`;
 }
 
-export function createShop({ api, profile, config, signal }) {
+export function createShop({ api, profile, config, say, signal }) {
   const price = nano(config.grain_price_nanoton) ?? 8000000n;
   // A purchase whose answer was lost keeps its request id, so pressing the
   // same pack again repeats it instead of paying twice.
@@ -67,6 +67,8 @@ export function createShop({ api, profile, config, signal }) {
       profile.setBalances(result);
       $('shopBalance').textContent = formatTon(profile.tonBalance());
       $('shopStatus').textContent = `Готово: +${result.grains} ${grainsWord(result.grains)}, списано ${formatTon(result.cost_nanoton)} TON`;
+      // the chat line of the prototype: «Вы купили 10 песчинок за 0,08 TON (тест)»
+      say(`Вы купили ${result.grains} ${grainsWord(result.grains)} за ${formatTon(result.cost_nanoton)} TON${config.test_coins === true ? ' (тест)' : ''}`);
       signal('topup');
       setTimeout(close, 700);
     } catch (error) {

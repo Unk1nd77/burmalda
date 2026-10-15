@@ -57,7 +57,8 @@ export function shownNickname(value) {
 
 const letter = (nick) => (Array.from(String(nick ?? '').replace(/^@/, ''))[0] || '?').toUpperCase();
 
-export function createProfile({ client, api, config, showToast, signal, onChange }) {
+// `say` writes a line into the bank chat (app.js), where the game talks to the player.
+export function createProfile({ client, api, config, say, signal, onChange }) {
   let profile = null; // null while unknown, { signed_in: false } for a guest
   let method = 'ton', amount = null, waiting = null, pollTimer = null, busy = false;
   // «Вывод» (migration 019): what the server said last, and a request that got
@@ -70,7 +71,7 @@ export function createProfile({ client, api, config, showToast, signal, onChange
   const starsConfig = () => config.topup?.stars ?? null;
   const tonTopup = () => config.topup?.ton ?? null;
 
-  const ton = createTonConnect({ api, showToast, onSignedIn: (next, linked) => signedInWith(next, linked ? 'link' : 'signin') });
+  const ton = createTonConnect({ api, showToast: say, onSignedIn: (next, linked) => signedInWith(next, linked ? 'link' : 'signin', 'ton') });
 
   function renderHeader() {
     const nick = signedIn() ? profile.nickname : null;
@@ -251,7 +252,7 @@ export function createProfile({ client, api, config, showToast, signal, onChange
       stopPolling();
       $('manualTransfer').hidden = true;
       $('topupStatus').textContent = `Готово: +${formatTon(grew)} TON`;
-      showToast(`Баланс пополнен на ${formatTon(grew)} TON`);
+      say(`Баланс пополнен на ${formatTon(grew)} TON`);
       signal('topup');
       setTimeout(() => { if ($('profileModal').open) $('profileModal').close(); }, 700);
     }
@@ -313,11 +314,14 @@ export function createProfile({ client, api, config, showToast, signal, onChange
   }
 
   // After any sign-in: the same dialog turns into the profile view.
-  function signedInWith(next, how) {
+  // The chat says it as the prototype does: «Вы вошли через Telegram как @player (тест)».
+  function signedInWith(next, how, via) {
     apply(next);
     if (!signedIn()) return;
-    if (how === 'link') showToast('Способ входа привязан.');
-    else showToast(`Вы вошли как ${profile.nickname}`);
+    const test = testMode() ? ' (тест)' : '';
+    const name = VIA[via] ?? VIA[profile.via];
+    if (how === 'link') say(name ? `${name} привязан к профилю${test}` : `Способ входа привязан${test}`);
+    else say(name ? `Вы вошли через ${name} как ${profile.nickname}${test}` : `Вы вошли как ${profile.nickname}${test}`);
     // Back in a profile that already existed: a "hello again" meme.
     if (next.returning === true) signal('login');
     open({ fresh: true });
@@ -340,24 +344,24 @@ export function createProfile({ client, api, config, showToast, signal, onChange
   async function signInTelegram(link) {
     const botId = config.login?.telegram?.bot_id;
     if (!botId) {
-      showToast('Вход через Telegram пока не настроен.');
+      say('Вход через Telegram пока не настроен.');
       return;
     }
     let login;
     try { login = await loadTelegramWidget(); }
     catch {
-      showToast('Telegram не открылся. Проверьте связь и повторите.');
+      say('Telegram не открылся. Проверьте связь и повторите.');
       return;
     }
     login.auth({ bot_id: botId, request_access: false }, async (user) => {
       if (!user) {
-        showToast('Вход через Telegram отменён.');
+        say('Вход через Telegram отменён.');
         return;
       }
       try {
-        signedInWith(await api('/api/account/telegram', { auth: user, link }), link ? 'link' : 'signin');
+        signedInWith(await api('/api/account/telegram', { auth: user, link }), link ? 'link' : 'signin', 'telegram');
       } catch (error) {
-        showToast(error.message || 'Telegram не подтвердил вход.');
+        say(error.message || 'Telegram не подтвердил вход.');
       }
     });
   }
@@ -377,7 +381,7 @@ export function createProfile({ client, api, config, showToast, signal, onChange
 
   async function signInGoogle(link) {
     if (!await googleEnabled()) {
-      showToast('Вход через Google пока не настроен.');
+      say('Вход через Google пока не настроен.');
       return;
     }
     const redirectTo = `${location.origin}/?intro=0`;
@@ -388,7 +392,7 @@ export function createProfile({ client, api, config, showToast, signal, onChange
       : await client.auth.signInWithOAuth({ provider: 'google', options: { redirectTo } });
     if (error) {
       try { sessionStorage.removeItem(OAUTH_KEY); } catch { /* optional */ }
-      showToast(link ? 'Google не привязался: эта настройка ещё не включена.' : 'Вход через Google пока не настроен.');
+      say(link ? 'Google не привязался: эта настройка ещё не включена.' : 'Вход через Google пока не настроен.');
     }
   }
 
@@ -398,7 +402,7 @@ export function createProfile({ client, api, config, showToast, signal, onChange
     await refresh();
     if (!signedIn() || profile.link_window_ms !== 0) return true;
     $('linksStatus').textContent = REAUTH_TEXT;
-    showToast('Сначала войдите заново.');
+    say('Сначала войдите заново.');
     return false;
   }
 
@@ -411,9 +415,9 @@ export function createProfile({ client, api, config, showToast, signal, onChange
       // Dev site until launch: like the prototype, every method signs in at once (migration 023).
       if (testMode()) {
         try {
-          signedInWith(await api('/api/account/test-login', { method: via, link }), link ? 'link' : 'signin');
+          signedInWith(await api('/api/account/test-login', { method: via, link }), link ? 'link' : 'signin', via);
         } catch (error) {
-          showToast(error.message || 'Вход не завершён. Повторите попытку.');
+          say(error.message || 'Вход не завершён. Повторите попытку.');
         }
         return;
       }
@@ -436,11 +440,11 @@ export function createProfile({ client, api, config, showToast, signal, onChange
     if (profile?.link_error) {
       open({ fresh: true });
       $('linksStatus').textContent = LINK_ERRORS[profile.link_error] ?? 'Google не привязался.';
-      showToast('Google не привязался.');
+      say('Google не привязался.');
       return;
     }
     // The server also says when this request was the Google session's first.
-    if ((how || profile?.signed_in_now === true) && signedIn()) signedInWith(profile, how === 'link' ? 'link' : 'signin');
+    if ((how || profile?.signed_in_now === true) && signedIn()) signedInWith(profile, how === 'link' ? 'link' : 'signin', 'google');
   }
 
   // First read of the profile. Only a page coming back from Google (it set
@@ -553,14 +557,17 @@ export function createProfile({ client, api, config, showToast, signal, onChange
   async function topupTest() {
     testPending ??= crypto.randomUUID();   // the same request again after an unclear answer — never credited twice
     $('topupButton').disabled = true;
-    $('topupButton').textContent = 'ПОПОЛНЯЕМ…';
+    $('topupButton').textContent = method === 'ton' ? 'ЖДЁМ ПЕРЕВОД…' : 'ОПЛАТА ЗВЁЗДАМИ…';
     try {
       const result = await api('/api/test-coins', { request_id: testPending, amount_nanoton: String(testGets) });
       testPending = null;
       setBalances({ ton_balance: result.ton_balance });
-      $('topupStatus').textContent = `+${formatTon(result.credited_nanoton)} TON (тест). Это не настоящие деньги.`;
+      // As in the prototype: «Готово: +0,5 TON», the chat line, and the dialog closes.
+      $('topupStatus').textContent = `Готово: +${formatTon(result.credited_nanoton)} TON`;
+      say(`Баланс пополнен на ${formatTon(result.credited_nanoton)} TON (тест)`);
       renderDialog();
-      window.dispatchEvent(new CustomEvent('burmalda:topup'));
+      signal('topup');
+      setTimeout(() => { if ($('profileModal').open) $('profileModal').close(); }, 700);
     } catch (error) {
       if (!error.ambiguous) testPending = null;
       $('topupStatus').textContent = error.message || 'Не зачислилось. Повторите попытку.';
