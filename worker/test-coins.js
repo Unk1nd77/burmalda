@@ -47,3 +47,30 @@ export async function testCoins(request, env) {
   logDependencyFailure('supabase.grant_test_coins', new Error(`HTTP ${result.status}`), [authorization, env.SAND_WORKER_SECRET]);
   return upstreamUnavailable(failure);
 }
+
+// POST /api/account/test-login { method, link }: the dev site's sign-in without a
+// wallet, Telegram or Google — like the prototype (migration 023). One test
+// profile per method; the same guard as test coins.
+const TEST_METHODS = new Set(['ton', 'telegram', 'google']);
+export async function testLogin(request, env) {
+  if (!testCoinsOn(request, env)) return json({ code: 'NOT_FOUND', message: 'API route not found' }, 404);
+  const input = await readUserJson(request, env, { scope: 'test-login', retryHint: 'Повторите попытку.' });
+  if (input instanceof Response) return input;
+  const { authorization, body } = input;
+  if (!TEST_METHODS.has(body?.method)) return json({ code: 'INVALID_IDENTITY', message: 'Неизвестный способ входа.' }, 400);
+  if (!gatewayConfigured(env)) return gatewayNotConfigured();
+
+  const failure = 'Вход не завершён. Повторите попытку.';
+  let result;
+  try {
+    result = await callRpc(env, 'sign_in_test', { p_method: body.method, p_link: body?.link === true }, authorization);
+  } catch (error) {
+    logDependencyFailure('supabase.sign_in_test', error, [authorization, env.SAND_WORKER_SECRET]);
+    return upstreamUnavailable(failure);
+  }
+  if (result.ok) return json(result.body);
+  const refusal = rpcRefusal(result);
+  if (refusal) return refusal;
+  logDependencyFailure('supabase.sign_in_test', new Error(`HTTP ${result.status}`), [authorization, env.SAND_WORKER_SECRET]);
+  return upstreamUnavailable(failure);
+}

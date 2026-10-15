@@ -9,7 +9,7 @@ import {
 import { isHtml, withSecurityHeaders } from './security-headers.js';
 import { withdrawRequest, withdrawalsGet } from './withdrawals.js';
 import { handleAdmin } from './admin.js';
-import { testCoins } from './test-coins.js';
+import { testCoins, testLogin } from './test-coins.js';
 
 // Public custom domain stays closed until launch; the real application is
 // served only on workers.dev. To launch: drop this hostname check (and its test).
@@ -139,6 +139,7 @@ export default {
     if (url.pathname === '/api/account/unlink') return profileUnlink(request, env);
     if (url.pathname === '/api/account/nickname') return profileNickname(request, env);
     if (url.pathname === '/api/account/telegram') return telegramLogin(request, env);
+    if (url.pathname === '/api/account/test-login') return testLogin(request, env);
     if (url.pathname === '/api/account/stars') return starsInvoice(request, env);
     if (url.pathname === '/api/telegram/webhook') return telegramWebhook(request, env);
     if (url.pathname === '/api/account/buy') return buyGrains(request, env);

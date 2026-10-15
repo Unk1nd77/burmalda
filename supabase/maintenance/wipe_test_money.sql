@@ -19,6 +19,10 @@ TRUNCATE sand_private.withdrawals, sand_private.ton_ledger RESTART IDENTITY;
 UPDATE sand_private.accounts SET ton_balance = 0, updated_at = now() WHERE ton_balance <> 0;
 UPDATE sand_private.grain_balances SET balance = 0, updated_at = now() WHERE balance <> 0;
 DELETE FROM sand_private.throw_cooldowns;
+-- Test sign-ins of the dev site (023): the sessions and the 'test:*' sign-in methods.
+DELETE FROM sand_private.account_sessions s USING sand_private.account_identities i
+WHERE i.subject LIKE 'test:%' AND s.account_id = i.account_id;
+DELETE FROM sand_private.account_identities WHERE subject LIKE 'test:%';
 
 -- Round 1, open, at the current price and commission.
 INSERT INTO public.rounds DEFAULT VALUES;

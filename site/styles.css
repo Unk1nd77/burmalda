@@ -292,3 +292,6 @@ html.entering .flash { animation: flash .9s ease-out; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; scroll-behavior: auto !important; }
 }
+
+/* dev site until launch: the prototype's test note */
+.test-note { margin: 10px 0 16px; padding: 8px 10px; border: 2px dashed var(--accent); color: var(--accent); font-size: 14px; }

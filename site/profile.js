@@ -208,6 +208,7 @@ export function createProfile({ client, api, config, showToast, signal, onChange
     if (profile == null) return;
     $('profileLoading').hidden = true;
     $('profileLogin').hidden = signedIn();
+    $('testLoginNote').hidden = !testMode();
     $('profileAccount').hidden = !signedIn();
     if (!signedIn()) return;
     $('profileAvatarBig').textContent = letter(profile.nickname);
@@ -407,6 +408,15 @@ export function createProfile({ client, api, config, showToast, signal, onChange
     try {
       if (link) $('linksStatus').textContent = '';
       if (link && !await linkAllowed()) return;
+      // Dev site until launch: like the prototype, every method signs in at once (migration 023).
+      if (testMode()) {
+        try {
+          signedInWith(await api('/api/account/test-login', { method: via, link }), link ? 'link' : 'signin');
+        } catch (error) {
+          showToast(error.message || 'Вход не завершён. Повторите попытку.');
+        }
+        return;
+      }
       if (via === 'telegram') await signInTelegram(link);
       else if (via === 'ton') await (link ? ton.link() : ton.signIn());
       else if (via === 'google') await signInGoogle(link);
