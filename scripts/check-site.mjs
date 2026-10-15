@@ -107,8 +107,8 @@ const wranglerVar = (name) => wranglerText.match(new RegExp(`^\\s*"${name}":\\s*
 assert.ok(price020, '020 must set the grain price');
 assert.equal(wranglerVar('GRAIN_PRICE_NANOTON'), price020, 'GRAIN_PRICE_NANOTON must equal the database price (020)');
 assert.equal(wranglerVar('STAR_PRICE_NANOTON'), price020, 'STAR_PRICE_NANOTON must equal the grain price (1 star = 1 grain)');
-// 021: test coins only through the Worker (gateway secret, player JWT); never anon, never Realtime.
-const testCoins021 = readFileSync('supabase/migrations/021_test_coins_and_last_winner.sql', 'utf8');
+// 022: test coins only through the Worker (gateway secret, player JWT); never anon, never Realtime.
+const testCoins021 = readFileSync('supabase/migrations/022_test_coins.sql', 'utf8');
 assert.match(testCoins021, /PERFORM sand_private\.assert_worker_gateway\(p_gateway_secret\)/);
 assert.doesNotMatch(testCoins021, /GRANT EXECUTE ON FUNCTION public\.grant_test_coins\([^)]*\) TO [^;]*anon/i, 'test coins are not for anon');
 assert.doesNotMatch(testCoins021, /ALTER PUBLICATION/i);

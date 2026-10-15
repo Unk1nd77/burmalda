@@ -38,9 +38,9 @@
     // More than 100000000 (0.1 TON per star) is taken for a typo and keeps Stars off.
     "STAR_PRICE_NANOTON": "8000000",
     // TEST COINS — REMOVE AT LAUNCH (with supabase/maintenance/wipe_test_money.sql).
-    // "on": the profile shows «+1 TON (тест)» (POST /api/test-coins, migration 021),
+    // "on": the profile shows «+1 TON (тест)» (POST /api/test-coins, migration 022),
     // and only on *.workers.dev — never on burmalda.fans.
-    "TEST_COINS": "on"
+    "TEST_COINS": "off"
   },
 
   "ratelimits": [
