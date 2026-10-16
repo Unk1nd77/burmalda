@@ -1,4 +1,4 @@
-import { SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY } from './supabase-config.js';
+import { SUPABASE_BROWSER_URL, SUPABASE_PUBLISHABLE_KEY, SUPABASE_STORAGE_KEY } from './supabase-config.js';
 
 let clientPromise;
 export function getSupabaseClient() {
@@ -10,10 +10,12 @@ export function getSupabaseClient() {
       }
       // Vendored (scripts/vendor.mjs, exact version in package.json): no CDN at start-up.
       const { createClient } = await import('./vendor/supabase.js');
-      return createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
+      return createClient(SUPABASE_BROWSER_URL, SUPABASE_PUBLISHABLE_KEY, {
         // PKCE + detectSessionInUrl: coming back from Google sign-in (profile.js)
         // exchanges the ?code= for the session before anything else runs.
-        auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true, flowType: 'pkce' },
+        auth: {
+          persistSession: true, autoRefreshToken: true, detectSessionInUrl: true, flowType: 'pkce', storageKey: SUPABASE_STORAGE_KEY,
+        },
         global: { fetch: (url, options) => fetch(url, {
           ...options, signal: options?.signal ?? AbortSignal.timeout(15000),
         }) },

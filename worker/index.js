@@ -11,6 +11,7 @@ import { withdrawRequest, withdrawalsGet } from './withdrawals.js';
 import { handleAdmin } from './admin.js';
 import { testCoins, testLogin } from './test-coins.js';
 import { runBots } from './bots.js';
+import { isSupabaseProxyPath, supabaseProxy } from './supabase-proxy.js';
 
 // Public custom domain stays closed until launch; the real application is
 // served only on workers.dev. To launch: drop this hostname check (and its test).
@@ -124,11 +125,13 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.hostname === CLOSED_HOSTNAME) {
-      if (url.pathname.startsWith('/api/')) {
+      if (url.pathname.startsWith('/api/') || isSupabaseProxyPath(url.pathname)) {
         return json({ code: 'SITE_NOT_LIVE', message: 'Site is not publicly available yet' }, 503);
       }
       return maintenancePage();
     }
+    // The page reaches Supabase through this site (worker/supabase-proxy.js).
+    if (isSupabaseProxyPath(url.pathname)) return supabaseProxy(request, env);
     if (url.pathname === '/api/throw-grain') return throwGrain(request, env);
     if (url.pathname === '/api/checkout') return checkout();
     if (url.pathname === '/api/wallet/challenge') return walletChallenge(request, env);

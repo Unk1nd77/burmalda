@@ -1,7 +1,7 @@
 // Player profile: sign-in (Telegram, TON wallet, Google), nickname, the one
 // TON balance and its top-ups. The balance lives in the database; this module
 // shows it and asks the Worker to change it. Nothing here is rendered as HTML.
-import { SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY } from './supabase-config.js';
+import { SUPABASE_BROWSER_URL, SUPABASE_PUBLISHABLE_KEY } from './supabase-config.js';
 import { createTonConnect } from './account.js';
 import { NANO, formatTon, nano } from './ton.js';
 import { grainsWord } from './shop.js';
@@ -368,7 +368,7 @@ export function createProfile({ client, api, config, say, signal, onChange }) {
 
   async function googleEnabled() {
     try {
-      const response = await fetch(`${SUPABASE_URL}/auth/v1/settings`, {
+      const response = await fetch(`${SUPABASE_BROWSER_URL}/auth/v1/settings`, {
         headers: { apikey: SUPABASE_PUBLISHABLE_KEY },
         signal: AbortSignal.timeout(8000),
       });
