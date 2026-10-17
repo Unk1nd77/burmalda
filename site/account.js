@@ -29,6 +29,24 @@ export function createTonConnect({ api, showToast, onSignedIn }) {
     }
   }
 
+  // The TON Connect window is an ordinary element; an open <dialog> (the profile)
+  // sits in the browser's top layer above anything, so it would cover the window.
+  // Step our dialogs aside while it is open and bring them back when it closes.
+  function openWalletWindow() {
+    const hidden = [...document.querySelectorAll('dialog[open]')];
+    hidden.forEach((dialog) => dialog.close());
+    const stop = ui.onModalStateChange((state) => {
+      if (state?.status !== 'closed') return;
+      stop();
+      setTimeout(() => hidden.forEach((dialog) => { if (!dialog.open) dialog.showModal(); }), 0);
+    });
+    return ui.openModal().catch((error) => {
+      stop();
+      hidden.forEach((dialog) => { if (!dialog.open) dialog.showModal(); });
+      throw error;
+    });
+  }
+
   function load() {
     ready ??= (async () => {
       const { TonConnectUI } = await import(TON_CONNECT_URL);
@@ -56,7 +74,7 @@ export function createTonConnect({ api, showToast, onSignedIn }) {
       const { payload } = await api('/api/wallet/challenge');
       ui.setConnectRequestParameters({ state: 'ready', value: { tonProof: payload } });
       mode = nextMode;
-      await ui.openModal();
+      await openWalletWindow();
     } catch (error) {
       mode = null;
       ui?.setConnectRequestParameters(null);
@@ -92,7 +110,7 @@ export function createTonConnect({ api, showToast, onSignedIn }) {
           if (state.closeReason === 'wallet-selected') timer ??= setTimeout(() => finish(Boolean(ui.wallet)), 120000);
           else finish(false);
         }));
-        ui.openModal().catch(() => finish(false));
+        openWalletWindow().catch(() => finish(false));
       });
     },
     send: (transaction) => ui.sendTransaction(transaction),
