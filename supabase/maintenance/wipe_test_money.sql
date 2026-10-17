@@ -13,13 +13,28 @@
 --   SELECT entry_type, count(*), sum(amount) FROM sand_private.ton_ledger GROUP BY 1;
 -- And at the same release remove "TEST_COINS" and "BOT_THROWS_PER_MIN" from
 -- wrangler.jsonc and deploy the Worker FIRST (so no bot throws during the wipe).
+--
+-- Needs migration 025. Since 025 the money journal and the balances refuse any
+-- hand edit. This wipe is the one sanctioned exception, and only inside its own
+-- transaction: it switches the three guard triggers off, wipes, and switches them
+-- back on before COMMIT. If anything fails, ROLLBACK undoes all of it (the
+-- triggers stay on). Run it as the tables' owner (postgres in the SQL editor).
 
 BEGIN;
+
+ALTER TABLE sand_private.ton_ledger DISABLE TRIGGER ton_ledger_guard_truncate;
+ALTER TABLE sand_private.accounts DISABLE TRIGGER accounts_ton_balance_guard;
+ALTER TABLE sand_private.grain_balances DISABLE TRIGGER grain_balances_guard;
 
 TRUNCATE public.rounds, public.grains, sand_private.grain_owners, sand_private.round_payouts RESTART IDENTITY;
 TRUNCATE sand_private.withdrawals, sand_private.ton_ledger RESTART IDENTITY;
 UPDATE sand_private.accounts SET ton_balance = 0, updated_at = now() WHERE ton_balance <> 0;
 UPDATE sand_private.grain_balances SET balance = 0, updated_at = now() WHERE balance <> 0;
+
+ALTER TABLE sand_private.ton_ledger ENABLE TRIGGER ton_ledger_guard_truncate;
+ALTER TABLE sand_private.accounts ENABLE TRIGGER accounts_ton_balance_guard;
+ALTER TABLE sand_private.grain_balances ENABLE TRIGGER grain_balances_guard;
+
 DELETE FROM sand_private.throw_cooldowns;
 -- Test sign-ins of the dev site (023): the sessions and the 'test:*' sign-in methods.
 DELETE FROM sand_private.account_sessions s USING sand_private.account_identities i

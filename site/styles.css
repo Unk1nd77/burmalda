@@ -190,9 +190,7 @@ footer .text-button { font-size: 12px; }
 .method { min-height: 46px; background: var(--panel-2); color: var(--fg); border: 3px solid var(--line); font-weight: 700; cursor: pointer; }
 .method[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
 .rate-note { font-size: 12px; color: var(--muted); margin: 8px 0 0; }
-.manual-transfer { margin-top: 14px; font-size: 14px; color: var(--muted); }
-.manual-transfer p { margin: 6px 0; }
-.manual-transfer b { color: var(--fg); }
+.topup-amount { margin-bottom: 10px; }
 .manual-link { display: inline-flex; align-items: center; justify-content: center; margin-top: 10px; text-decoration: none; }
 .links { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
 .links li { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 8px 10px; background: var(--panel-2); }

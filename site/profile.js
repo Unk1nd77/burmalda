@@ -23,6 +23,9 @@ const LINK_ERRORS = {
 const CONFIRM_MS = 4000;
 const WITHDRAW_STATUS = { requested: 'ждёт отправки', sent: 'отправлено', rejected: 'отклонено, TON вернулись на баланс' };
 const WITHDRAW_MIN_FALLBACK = 100000000n;
+const TOPUP_MAX_FALLBACK = 10n ** 13n;
+// Test coins (migration 022): at most 10 TON at a time.
+const TEST_TOPUP_MAX = 10n * NANO;
 
 // What a player types as TON ("0,5", "2", "1.25") -> nanoTON, or null.
 export function parseTon(text) {
@@ -145,13 +148,47 @@ export function createProfile({ client, api, config, say, signal, onChange }) {
     return price && gets > 0n && gets % price === 0n ? Number(gets / price) : null;
   }
 
+  // TON top-up: the player gives only the amount (owner, 17.10). The limits the
+  // Worker serves; test coins are at most 10 TON.
+  function tonLimits() {
+    const min = nano(tonTopup()?.min_nanoton) ?? 1n;
+    const max = nano(tonTopup()?.max_nanoton) ?? TOPUP_MAX_FALLBACK;
+    return { min, max: testMode() && max > TEST_TOPUP_MAX ? TEST_TOPUP_MAX : max };
+  }
+
+  function topupLabel(text) {
+    $('topupButton').disabled = true;
+    $('topupButton').textContent = text;
+  }
+
+  // The amount field changed (typed, or a quick button): the button says what happens.
+  function tonAmountChanged() {
+    const value = parseTon($('topupAmount').value);
+    $('topupAmounts').querySelectorAll('.pack').forEach((button) => {
+      button.setAttribute('aria-pressed', String(value != null && button.dataset.nano === value.toString()));
+    });
+    amount = null;
+    const { min, max } = tonLimits();
+    if (value == null || value <= 0n) topupLabel('ВВЕДИТЕ СУММУ');
+    else if (value < min) topupLabel(`МИНИМУМ ${formatTon(min, { max: 9 })} TON`);
+    else if (value > max) topupLabel(`МАКСИМУМ ${formatTon(max, { max: 9 })} TON`);
+    else {
+      amount = value.toString();
+      testGets = value;
+      $('topupButton').disabled = false;
+      $('topupButton').textContent = `ПОПОЛНИТЬ НА ${formatTon(value, { max: 9 })} TON${testMode() ? ' (ТЕСТ)' : ''}`;
+    }
+  }
+
   function renderAmounts() {
     const box = $('topupAmounts');
     box.replaceChildren();
     amount = null;
-    $('topupButton').disabled = true;
-    $('topupButton').textContent = 'ВЫБЕРИТЕ СУММУ';
+    topupLabel(method === 'ton' ? 'ВВЕДИТЕ СУММУ' : 'ВЫБЕРИТЕ СУММУ');
     for (const id of ['methodTon', 'methodStars']) $(id).setAttribute('aria-pressed', String((id === 'methodTon') === (method === 'ton')));
+    $('topupAmountRow').hidden = !(method === 'ton' && tonTopup());
+    $('topupAmount').value = '';
+    $('topupAmount').disabled = Boolean(waiting);
 
     const tonLabel = (gets) => `${formatTon(gets)} TON`;
     const test = testMode();
@@ -181,11 +218,20 @@ export function createProfile({ client, api, config, say, signal, onChange }) {
       unit.textContent = option.unit;
       note.textContent = option.note;
       button.append(big, unit, note);
-      button.addEventListener('click', () => {
-        amount = option.value;
-        testGets = option.gets ?? nano(option.value);
-        selectAmount(button, test ? `${option.label} (тест)` : option.label);
-      });
+      if (method === 'ton') {
+        // A quick button only fills the field: one amount, one place.
+        button.dataset.nano = String(option.value);
+        button.addEventListener('click', () => {
+          $('topupAmount').value = formatTon(option.value, { max: 9 }).replace(/[\s\u00A0\u202F]/g, '');
+          tonAmountChanged();
+        });
+      } else {
+        button.addEventListener('click', () => {
+          amount = option.value;
+          testGets = option.gets ?? nano(option.value);
+          selectAmount(button, test ? `${option.label} (тест)` : option.label);
+        });
+      }
       box.append(button);
     }
 
@@ -193,7 +239,7 @@ export function createProfile({ client, api, config, say, signal, onChange }) {
       $('rateNote').textContent = 'Тест: деньги ненастоящие, баланс пополнится сразу. Перед запуском всё тестовое сотрём.';
     } else if (method === 'ton') {
       $('rateNote').textContent = tonTopup()
-        ? `Минимум ${formatTon(tonTopup().min_nanoton)} TON. Перевод с вашего кошелька, комиссию сети платит кошелёк.`
+        ? `От ${formatTon(tonTopup().min_nanoton)} TON. Кошелёк откроется с готовой суммой — останется только подтвердить. Комиссию сети платит кошелёк.`
         : 'Пополнение с TON-кошелька пока не настроено.';
     } else {
       const rate = nano(starsConfig()?.star_price_nanoton);
@@ -250,7 +296,7 @@ export function createProfile({ client, api, config, say, signal, onChange }) {
     if (waiting && grew > 0n) {
       waiting = null;
       stopPolling();
-      $('manualTransfer').hidden = true;
+      $('topupAmount').disabled = false;
       $('topupStatus').textContent = `Готово: +${formatTon(grew)} TON`;
       say(`Баланс пополнен на ${formatTon(grew)} TON`);
       signal('topup');
@@ -264,6 +310,7 @@ export function createProfile({ client, api, config, say, signal, onChange }) {
     if (waiting && Date.now() - waiting.since > PENDING_MAX_MS) {
       waiting = null;
       stopPolling();
+      $('topupAmount').disabled = false;
     }
     try {
       const { data, error } = await client.rpc('get_my_balances');
@@ -303,7 +350,6 @@ export function createProfile({ client, api, config, say, signal, onChange }) {
     if (signedIn() && reset) {
       $('topupStatus').textContent = '';
       $('linksStatus').textContent = '';
-      $('manualTransfer').hidden = true;
       $('withdrawBox').hidden = true;
       $('withdrawStatus').textContent = '';
       renderAmounts();
@@ -515,37 +561,28 @@ export function createProfile({ client, api, config, say, signal, onChange }) {
 
   // ---- top-up
 
-  function showManualTransfer(payment) {
-    $('manualAmount').textContent = formatTon(payment.amount_nanoton, { max: 9 });
-    $('manualAddress').textContent = payment.address;
-    $('manualComment').textContent = payment.comment;
-    $('manualLink').href = payment.pay_url;
-    $('manualLink').textContent = 'Открыть кошелёк';
-    $('manualTransfer').hidden = false;
-  }
-
+  // Only through a connected wallet (TON Connect): connect first if needed, then
+  // the wallet opens with the address, the amount and the comment filled in —
+  // the player only confirms. Nothing is shown to copy, nothing is typed by hand.
   async function topupWithTon() {
+    $('topupButton').textContent = 'ПОДКЛЮЧИТЕ КОШЕЛЁК…';
+    if (!await ton.ensureWallet()) throw new Error('Кошелёк не подключён. Жмите «Пополнить» ещё раз.');
+    $('topupButton').textContent = 'ПОДТВЕРДИТЕ В КОШЕЛЬКЕ…';
     const payment = await api('/api/account/topup', { amount_nanoton: amount });
-    if (await ton.hasWallet()) {
-      try {
-        await ton.send({
-          validUntil: Math.floor(Date.now() / 1000) + TRANSFER_VALID_SECONDS,
-          messages: [{ address: payment.address, amount: payment.amount_nanoton, payload: payment.payload }],
-        });
-      } catch {
-        throw new Error('Перевод не подтверждён в кошельке.');
-      }
-      awaitPayment('Перевод отправлен. Ждём зачисления — обычно пара минут, окно закроется само.');
-      return;
+    try {
+      await ton.send({
+        validUntil: Math.floor(Date.now() / 1000) + TRANSFER_VALID_SECONDS,
+        messages: [{ address: payment.address, amount: payment.amount_nanoton, payload: payment.payload }],
+      });
+    } catch {
+      throw new Error('Перевод не подтверждён в кошельке. Деньги не ушли.');
     }
-    // No wallet connected here: the player sends the transfer by hand.
-    showManualTransfer(payment);
-    awaitPayment('Ждём перевод. Комментарий обязателен — по нему мы найдём платёж.');
+    $('topupButton').textContent = 'ЖДЁМ ПЕРЕВОД…';
+    awaitPayment('Перевод ушёл. Ждём зачисления — обычно пара минут, окно закроется само.');
   }
 
   async function topupWithStars() {
     const invoice = await api('/api/account/stars', { stars: amount });
-    $('manualTransfer').hidden = true;
     const link = $('starsInvoice');
     link.href = invoice.invoice_url;
     link.hidden = false;
@@ -568,18 +605,28 @@ export function createProfile({ client, api, config, say, signal, onChange }) {
       renderDialog();
       signal('topup');
       setTimeout(() => { if ($('profileModal').open) $('profileModal').close(); }, 700);
+      renderAmounts();
     } catch (error) {
       if (!error.ambiguous) testPending = null;
       $('topupStatus').textContent = error.message || 'Не зачислилось. Повторите попытку.';
+      restoreTopup();
     } finally {
       busy = false;
-      renderAmounts();
     }
+  }
+
+  // After a failure the TON amount stays in the field, ready for another try.
+  function restoreTopup() {
+    $('topupAmount').disabled = false;
+    if (method === 'ton') tonAmountChanged();
+    else renderAmounts();
   }
 
   async function topup() {
     if (amount == null || busy || waiting) return;
     busy = true;
+    $('topupStatus').textContent = '';
+    $('topupAmount').disabled = true;
     if (testMode()) { await topupTest(); return; }
     $('topupButton').disabled = true;
     $('topupButton').textContent = method === 'ton' ? 'ЖДЁМ ПЕРЕВОД…' : 'ОПЛАТА ЗВЁЗДАМИ…';
@@ -589,7 +636,7 @@ export function createProfile({ client, api, config, say, signal, onChange }) {
     } catch (error) {
       $('topupStatus').textContent = error.code === 'PAYMENTS_NOT_CONFIGURED' || error.code === 'STARS_NOT_CONFIGURED'
         ? 'Этот способ пополнения пока не настроен.' : error.message || 'Пополнение не создано.';
-      renderAmounts();
+      restoreTopup();
     } finally {
       busy = false;
     }
@@ -730,6 +777,8 @@ export function createProfile({ client, api, config, say, signal, onChange }) {
   $('methodTon').addEventListener('click', () => { method = 'ton'; renderAmounts(); });
   $('methodStars').addEventListener('click', () => { method = 'stars'; renderAmounts(); });
   $('topupButton').addEventListener('click', () => { void topup(); });
+  $('topupAmount').addEventListener('input', () => { if (!busy && !waiting) tonAmountChanged(); });
+  $('topupAmount').addEventListener('keydown', (event) => { if (event.key === 'Enter') void topup(); });
   $('nickSave').addEventListener('click', () => { void saveNickname(); });
   $('nickInput').addEventListener('keydown', (event) => { if (event.key === 'Enter') void saveNickname(); });
   $('logoutButton').addEventListener('click', () => { void logout(); });

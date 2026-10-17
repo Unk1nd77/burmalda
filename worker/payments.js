@@ -1,3 +1,4 @@
+import { Address } from '@ton/core';
 import { UUID_RE, gatewayConfigured, json, logDependencyFailure, readBodyText, tonWallet, topupMinimum } from './shared.js';
 
 // Incoming payments (ledger: migrations 009 and 011).
@@ -78,8 +79,9 @@ export function checkout() {
   return json({ code: 'CHECKOUT_REPLACED', message: 'Песчинки покупаются с баланса профиля.' }, 410);
 }
 
-// Scheduled: reads the game wallet's new transactions and settles the payments
-// named in their comments. The scan remembers how far it read (migration 012):
+// Scheduled: reads the game wallet's new transactions: settles the payments
+// named in incoming comments (or credits a linked sender's wallet), and marks
+// withdrawals and refunds sent when their outgoing transfer is on chain (025). The scan remembers how far it read (migration 012):
 // it pages back from the newest transaction to that point, at most MAX_PAGES
 // pages per run; a stretch it could not finish is kept as a "gap" and read on
 // the next runs, so a payment cannot slip out of view. Safe to repeat — every
@@ -127,24 +129,72 @@ const writeScanState = ({ doneLt, gaps }) => ({
   gaps: gaps.map((gap) => ({ from_lt: gap.from.lt.toString(), from_hash: gap.from.hash, until_lt: gap.untilLt.toString() })),
 });
 
-// Incoming transfers only: a sender, nothing sent back out (a bounce would
-// have an outgoing message), a plain-text comment holding a payment ID.
-function paymentTransfers(transactions) {
+// Raw "0:<hex>" for any address form toncenter gives (EQ…, UQ…, raw), or null.
+// The database stores and compares wallets only in this form (account_identities).
+export function rawAddress(value) {
+  if (typeof value !== 'string' || !value) return null;
+  try {
+    return Address.parse(value).toRawString();
+  } catch {
+    return null;
+  }
+}
+
+const textComment = (message) => (message?.msg_data?.['@type'] === 'msg.dataText' && typeof message.message === 'string'
+  ? message.message.trim() : '');
+const WITHDRAW_COMMENT_RE = /^w:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+const REFUND_COMMENT_RE = /^r:(\d{1,18})$/;
+
+// Incoming transfers: every one with a sender and a value, nothing sent back
+// out (a bounce would have an outgoing message). The comment names a payment
+// when it is a payment id; otherwise the sender's linked wallet decides, and an
+// unknown sender is listed in /admin for a refund (migration 025).
+export function incomingTransfers(transactions) {
   const transfers = [];
   for (const transaction of transactions) {
     const message = transaction?.in_msg;
-    const comment = typeof message?.message === 'string' ? message.message.trim() : '';
     if (!message?.source || transaction.out_msgs?.length) continue;
-    if (message.msg_data?.['@type'] !== 'msg.dataText' || !UUID_RE.test(comment)) continue;
-    if (!/^[1-9]\d*$/.test(String(message.value)) || typeof transaction.transaction_id?.hash !== 'string') continue;
+    if (!/^[1-9]\d{0,30}$/.test(String(message.value)) || typeof transaction.transaction_id?.hash !== 'string') continue;
+    const comment = textComment(message);
     transfers.push({
-      payment_id: comment.toLowerCase(),
+      payment_id: UUID_RE.test(comment) ? comment.toLowerCase() : null,
       tx_hash: transaction.transaction_id.hash,
       value: String(message.value),
       lt: ltOf(transaction)?.toString() ?? null,
+      sender: rawAddress(message.source),
+      comment: comment ? comment.slice(0, 120) : null,
     });
   }
   return transfers;
+}
+
+// Outgoing messages of the game wallet that carry the game's comments:
+// 'w:<withdrawal id>' (a withdrawal sent from /admin) or 'r:<transfer id>' (a
+// refund of an unidentified transfer). The database marks them done (025).
+export function outgoingTransfers(transactions) {
+  const outgoing = [];
+  for (const transaction of transactions) {
+    // Sent by the wallet itself: an external in-message (no source).
+    if (transaction?.in_msg?.source || !Array.isArray(transaction?.out_msgs)) continue;
+    if (typeof transaction.transaction_id?.hash !== 'string') continue;
+    for (const message of transaction.out_msgs) {
+      const comment = textComment(message);
+      const withdrawal = WITHDRAW_COMMENT_RE.exec(comment);
+      const refund = REFUND_COMMENT_RE.exec(comment);
+      if (!withdrawal && !refund) continue;
+      const destination = rawAddress(message.destination);
+      if (!destination || !/^[1-9]\d{0,30}$/.test(String(message.value))) continue;
+      outgoing.push({
+        kind: withdrawal ? 'w' : 'r',
+        ref: withdrawal ? withdrawal[1].toLowerCase() : refund[1],
+        tx_hash: transaction.transaction_id.hash,
+        lt: ltOf(transaction)?.toString() ?? null,
+        destination,
+        value: String(message.value),
+      });
+    }
+  }
+  return outgoing;
 }
 
 // One loud, searchable line per failed scan (audit M9); the cron run itself is
@@ -238,19 +288,35 @@ export async function scanTonWallet(env) {
     gaps.length = MAX_GAPS;
   }
 
-  const transfers = paymentTransfers([...collected.values()]);
+  const transactions = [...collected.values()];
+  const transfers = incomingTransfers(transactions);
+  const outgoing = outgoingTransfers(transactions);
   const next = { doneLt: newestLt, gaps };
   const unchanged = JSON.stringify(writeScanState(next)) === JSON.stringify(writeScanState(state));
-  if (!transfers.length && unchanged) return { configured: true, matched: 0, applied: 0, gaps: gaps.length };
+  if (!transfers.length && !outgoing.length && unchanged) return { configured: true, matched: 0, applied: 0, gaps: gaps.length };
 
   try {
-    // Transfers below the minimum top-up are parked for a person, not credited (audit2 L1).
+    // Below the minimum top-up: not credited, listed in /admin for a refund (audit2 L1, 025).
     const min = topupMinimum(env);
     const result = await supabaseRpc(env, 'confirm_ton_transfers', {
-      p_transfers: transfers, p_scan_state: writeScanState(next), ...(min ? { p_min_nanoton: min.toString() } : {}),
+      p_transfers: transfers,
+      p_outgoing: outgoing,
+      p_scan_state: writeScanState(next),
+      ...(min ? { p_min_nanoton: min.toString() } : {}),
     });
     if (result?.failed) console.error('[sand-jar ton scan] transfers failed to settle; see sand_private.ton_transfers', { failed: result.failed });
-    return { configured: true, matched: transfers.length, applied: result?.applied ?? 0, gaps: gaps.length };
+    // An outgoing transfer of the game that settled nothing: e.g. a withdrawal paid twice.
+    if (Array.isArray(result?.unsettled) && result.unsettled.length) {
+      console.error('[sand-jar ton scan] OUTGOING transfers that settled nothing — check by hand', { unsettled: result.unsettled });
+    }
+    return {
+      configured: true,
+      matched: transfers.length,
+      applied: result?.applied ?? 0,
+      withdrawals_sent: result?.withdrawals_sent ?? 0,
+      refunded: result?.refunded ?? 0,
+      gaps: gaps.length,
+    };
   } catch (error) {
     logDependencyFailure('supabase.confirm_ton_transfers', error, sensitive);
     scanFailed('supabase.confirm_ton_transfers', env);

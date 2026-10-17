@@ -4,13 +4,14 @@ import {
 import { withSecurityHeaders } from './security-headers.js';
 import { friendlyAddress } from './withdrawals.js';
 
-// The owner's page (migration 019): withdrawal requests to send by hand and
-// rounds whose payout needs a person. Served only when the ADMIN_TOKEN secret
+// The owner's page (migrations 019, 025): withdrawal requests to send from the
+// owner's wallet, unidentified incoming transfers to send back, and rounds
+// whose payout needs a person. Nothing here marks money as sent or credits
+// anyone: the wallet scan (worker/payments.js) sees the transfers on chain. Served only when the ADMIN_TOKEN secret
 // is set (32+ characters); otherwise every /admin path is a plain 404.
 // The page itself holds no data: it asks /admin/api/* with the token as a
 // Bearer header (missing → 404, wrong → 403). Rate-limited like /api.
 const FRESH_WALLET_MS = 24 * 60 * 60 * 1000;
-const TX_HASH_RE = /^[A-Za-z0-9+/=_-]{1,128}$/;
 
 export const adminConfigured = (env) => typeof env.ADMIN_TOKEN === 'string' && env.ADMIN_TOKEN.length >= 32;
 
@@ -41,18 +42,32 @@ async function rateLimited(request, env) {
   return json({ code: 'RATE_LIMITED', message: 'Слишком много запросов. Подождите минуту.', retry_after_seconds: 60 }, 429, { 'retry-after': '60' });
 }
 
+// ton://transfer with the amount and the comment that tells the wallet scan
+// what this transfer settles ('w:<withdrawal id>' or 'r:<transfer id>', 025).
+const transferUrl = (to, amount, comment) => (to && /^\d{1,20}$/.test(amount ?? '')
+  ? `ton://transfer/${to}?amount=${amount}&text=${encodeURIComponent(comment)}` : null);
+
 // A withdrawal row for the owner: the wallet as Tonkeeper shows it, a
-// ton://transfer link with the amount, and how old the wallet link was.
+// ton://transfer link with the amount and 'w:<id>', and how old the wallet link was.
 function forOwner(item) {
   const destination = friendlyAddress(item.destination);
   const walletAgeMs = Date.parse(item.created_at) - Date.parse(item.wallet_linked_at);
   return {
     ...item,
     destination_friendly: destination,
-    transfer_url: destination && /^\d{1,20}$/.test(item.amount_nanoton ?? '')
-      ? `ton://transfer/${destination}?amount=${item.amount_nanoton}` : null,
+    transfer_url: item.status === 'requested' ? transferUrl(destination, item.amount_nanoton, `w:${item.id}`) : null,
     wallet_age_ms: Number.isFinite(walletAgeMs) ? walletAgeMs : null,
     fresh_wallet: !Number.isFinite(walletAgeMs) || walletAgeMs < FRESH_WALLET_MS,
+  };
+}
+
+// An unidentified incoming transfer: one way out, back to the sender with 'r:<id>'.
+function unidentifiedForOwner(item) {
+  const sender = typeof item.sender === 'string' ? friendlyAddress(item.sender) : null;
+  return {
+    ...item,
+    sender_friendly: sender,
+    refund_url: /^\d{1,18}$/.test(item.id ?? '') ? transferUrl(sender, item.value_nanoton, `r:${item.id}`) : null,
   };
 }
 
@@ -72,7 +87,8 @@ async function ownerRpc(env, token, name, args, shape = (body) => body) {
 }
 
 async function adminApi(request, env, action) {
-  if (!['overview', 'sent', 'reject'].includes(action)) return notFound();
+  // No «sent» action (025): only the blockchain marks a withdrawal sent.
+  if (!['overview', 'reject'].includes(action)) return notFound();
   if (request.method !== 'POST') return json({ code: 'METHOD_NOT_ALLOWED', message: 'POST required' }, 405);
 
   const authorization = request.headers.get('authorization') || '';
@@ -96,19 +112,14 @@ async function adminApi(request, env, action) {
     return ownerRpc(env, token, 'admin_overview', {}, (data) => ({
       withdrawals: Array.isArray(data?.withdrawals) ? data.withdrawals.map(forOwner) : [],
       reviews: Array.isArray(data?.reviews) ? data.reviews : [],
+      unidentified: Array.isArray(data?.unidentified) ? data.unidentified.map(unidentifiedForOwner) : [],
+      dust: Number.isInteger(data?.dust) ? data.dust : 0,
     }));
   }
 
   const id = body?.id;
   if (typeof id !== 'string' || !UUID_RE.test(id)) return json({ code: 'INVALID_ID', message: 'Нет такой заявки.' }, 400);
-  if (action === 'reject') return ownerRpc(env, token, 'admin_reject_withdrawal', { p_withdrawal_id: id.toLowerCase() });
-
-  const hash = typeof body?.tx_hash === 'string' ? body.tx_hash.trim() : '';
-  if (body?.tx_hash != null && typeof body.tx_hash !== 'string') return json({ code: 'INVALID_TX_HASH', message: 'Хэш — строка.' }, 400);
-  if (hash && !TX_HASH_RE.test(hash)) {
-    return json({ code: 'INVALID_TX_HASH', message: 'Хэш транзакции: только латинские буквы, цифры и + / = _ -.' }, 400);
-  }
-  return ownerRpc(env, token, 'admin_mark_withdrawal_sent', { p_withdrawal_id: id.toLowerCase(), p_tx_hash: hash || null });
+  return ownerRpc(env, token, 'admin_reject_withdrawal', { p_withdrawal_id: id.toLowerCase() });
 }
 
 export async function handleAdmin(request, env) {
@@ -163,6 +174,7 @@ const ADMIN_HTML = `<!doctype html>
     .flag { color: var(--bg); background: var(--red); font-weight: 800; padding: 1px 6px; }
     .status { font-weight: 700; }
     .status.sent { color: var(--green); } .status.rejected { color: var(--red); } .status.requested { color: var(--yellow); }
+    code { color: var(--yellow); }
     .muted { color: var(--dim); font-size: 13px; }
     #msg { min-height: 1.4em; color: var(--yellow); }
   </style>
@@ -170,7 +182,7 @@ const ADMIN_HTML = `<!doctype html>
 <body>
   <main>
     <h1>КАССА БУРМАЛДЫ</h1>
-    <p>Заявки на вывод и раунды для ручного разбора. TON отправляете вы сами из своего кошелька.</p>
+    <p>TON отправляете вы сами из кошелька игры — по кнопке, с готовой суммой и комментарием. Отмечать ничего не нужно: касса сама видит перевод в блокчейне.</p>
     <form id="login" class="row" hidden>
       <input id="token" type="password" autocomplete="current-password" placeholder="ADMIN_TOKEN" size="40" required>
       <button class="primary" type="submit">Войти</button>
@@ -179,7 +191,11 @@ const ADMIN_HTML = `<!doctype html>
       <div class="row"><button id="reload" type="button">Обновить</button><button id="logout" type="button">Выйти</button></div>
       <p id="msg" role="status"></p>
       <h2>Заявки на вывод</h2>
+      <p class="muted">«Открыть в Tonkeeper» — адрес, сумма и комментарий <code>w:…</code> уже вписаны. Не меняйте их: по комментарию касса узнаёт перевод и сама ставит «отправлено» (1–2 минуты).</p>
       <div id="withdrawals"></div>
+      <h2>Неопознанные переводы</h2>
+      <p class="muted">Пришли без платежа и не с кошелька игрока, или меньше минимума. Никому не зачисляются — только назад отправителю, с комментарием <code>r:…</code>. Деньги с биржи лучше сначала уточнить: возврат на адрес биржи может потеряться.</p>
+      <div id="unidentified"></div>
       <h2>Раунды на ручной разбор</h2>
       <p class="muted">У выигравшей песчинки нет хозяина — выплата не сделана. Выплатить вручную: в SQL-редакторе Supabase
         <code>SELECT sand_private.pay_round_manually(&lt;раунд&gt;, '&lt;id профиля&gt;');</code> (см. docs/account-setup.md).</p>
@@ -219,7 +235,9 @@ const ADMIN_JS = `'use strict';
     if (text != null) node.textContent = text;
     return node;
   };
-  const STATUS = { requested: 'ждёт отправки', sent: 'отправлено', rejected: 'отклонено, TON вернулись' };
+  const STATUS = { requested: 'ждём перевод в блокчейне', sent: 'отправлено', rejected: 'отклонено, TON вернулись' };
+  const WHY = { unmatched: 'без платежа, кошелёк ни к кому не привязан', failed: 'ошибка при зачислении' };
+  const why = (item) => (/^below minimum/.test(item.note || '') ? 'меньше минимума пополнения' : WHY[item.status] || item.note || '—');
   const NOTES = { 'winning grain has no owner': 'у выигравшей песчинки нет хозяина', 'winning grain not found': 'выигравшая песчинка не найдена' };
   // 019: an owner 017 only guessed is not paid automatically; the guessed profile is in the note.
   function noteText(note) {
@@ -269,18 +287,30 @@ const ADMIN_JS = `'use strict';
         link.href = item.transfer_url;
         actions.append(link);
       }
-      const hash = el('input');
-      hash.placeholder = 'хэш транзакции (необязательно)';
-      hash.size = 30;
-      const sent = el('button', '', 'Отправлено');
-      sent.type = 'button';
       const reject = el('button', 'danger', 'Отклонить');
       reject.type = 'button';
-      sent.addEventListener('click', () => decide('sent', { id: item.id, tx_hash: hash.value.trim() || null }, [sent, reject]));
       reject.addEventListener('click', () => {
-        if (confirm('Отклонить заявку на ' + ton(item.amount_nanoton) + '? Деньги вернутся игроку на баланс.')) decide('reject', { id: item.id }, [sent, reject]);
+        if (confirm('Отклонить заявку на ' + ton(item.amount_nanoton) + '? Деньги вернутся игроку на баланс. Если вы уже отправили TON — не отклоняйте.')) decide({ id: item.id }, [reject]);
       });
-      actions.append(hash, sent, reject);
+      actions.append(reject);
+      card.append(actions);
+    }
+    return card;
+  }
+
+  function unidentifiedCard(item) {
+    const card = el('div', 'card');
+    const top = el('div', 'row');
+    top.append(el('span', 'amount', ton(item.value_nanoton)));
+    top.append(el('span', 'muted', new Date(item.seen_at).toLocaleString('ru-RU') + ' · ' + why(item)));
+    card.append(top);
+    card.append(el('div', 'wallet', 'От: ' + (item.sender_friendly || 'отправитель не записан (перевод до 025)')));
+    if (item.comment) card.append(el('div', 'muted', 'Комментарий: ' + item.comment));
+    if (item.refund_url) {
+      const link = el('a', 'btn primary', 'Вернуть отправителю');
+      link.href = item.refund_url;
+      const actions = el('div', 'row');
+      actions.append(link);
       card.append(actions);
     }
     return card;
@@ -294,11 +324,11 @@ const ADMIN_JS = `'use strict';
     return card;
   }
 
-  async function decide(action, body, buttons) {
+  async function decide(body, buttons) {
     buttons.forEach((button) => { button.disabled = true; });
     try {
-      await call(action, body);
-      $('msg').textContent = action === 'sent' ? 'Отмечено: отправлено.' : 'Заявка отклонена, TON вернулись игроку.';
+      await call('reject', body);
+      $('msg').textContent = 'Заявка отклонена, TON вернулись игроку.';
       await load();
     } catch (error) {
       if (error.message !== 'token') $('msg').textContent = error.message;
@@ -314,7 +344,15 @@ const ADMIN_JS = `'use strict';
     list.replaceChildren(...(data.withdrawals.length ? data.withdrawals.map(withdrawalCard) : [el('p', '', 'Заявок нет.')]));
     const reviews = $('reviews');
     reviews.replaceChildren(...(data.reviews.length ? data.reviews.map(reviewCard) : [el('p', '', 'Нечего разбирать.')]));
+    const strangers = $('unidentified');
+    const dust = data.dust > 0 ? [el('p', 'muted', 'И ещё мелких (меньше 0,01 TON): ' + data.dust + ' — возврат стоит дороже, их не трогаем.')] : [];
+    strangers.replaceChildren(...(data.unidentified.length ? data.unidentified.map(unidentifiedCard) : [el('p', '', 'Таких нет.')]), ...dust);
   }
+
+  // While the page is open, it re-reads every 30 s: «отправлено» appears by itself.
+  setInterval(() => {
+    if (token && !document.hidden && !$('panel').hidden) load().catch(() => {});
+  }, 30000);
 
   $('login').addEventListener('submit', (event) => {
     event.preventDefault();

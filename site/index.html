@@ -155,16 +155,13 @@
           <button class="method" id="methodTon" type="button" aria-pressed="true">TON-кошелёк</button>
           <button class="method" id="methodStars" type="button" aria-pressed="false">Звёзды Telegram</button>
         </div>
+        <!-- TON: only the amount; the wallet (TON Connect) gets the address and the comment itself (025). -->
+        <div class="topup-amount" id="topupAmountRow" hidden>
+          <label class="p-nick"><span>Сумма, TON</span><input id="topupAmount" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" placeholder="0,5" /></label>
+        </div>
         <div class="packs amounts" id="topupAmounts"></div>
         <p class="rate-note" id="rateNote"></p>
         <button class="modal-primary" id="topupButton" type="button" disabled>ВЫБЕРИТЕ СУММУ</button>
-        <div class="manual-transfer" id="manualTransfer" hidden>
-          <p>Переведите <b id="manualAmount"></b> TON на адрес</p>
-          <p class="wallet-address" id="manualAddress"></p>
-          <p>с комментарием (без него платёж не найдётся)</p>
-          <p class="wallet-address" id="manualComment"></p>
-          <a class="ghost manual-link" id="manualLink" href="#">Открыть кошелёк</a>
-        </div>
         <a class="ghost manual-link" id="starsInvoice" href="#" target="_blank" rel="noopener noreferrer" hidden>Оплатить звёздами в Telegram</a>
         <p class="shop-status" id="topupStatus" role="status"></p>
         <h3>Способы входа</h3>

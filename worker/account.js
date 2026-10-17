@@ -49,7 +49,9 @@ export function accountConfig(request, env) {
     grain_price_nanoton: price ? price.toString() : null,
     packs: PACKS,
     topup: {
-      ton: tonOn ? { min_nanoton: min.toString(), amounts_nanoton: topupOptions(min).map(String) } : null,
+      ton: tonOn ? {
+        min_nanoton: min.toString(), max_nanoton: TOPUP_MAX_NANOTON.toString(), amounts_nanoton: topupOptions(min).map(String),
+      } : null,
       stars: starsOptions(env),
     },
     login: {
@@ -154,8 +156,10 @@ export async function buyGrains(request, env) {
   return upstreamUnavailable('Покупка не подтверждена. Повторите — второй раз не спишется.');
 }
 
-// Top-up by a TON transfer. The transfer comment carries the payment id;
-// the wallet scan credits what actually arrives.
+// Top-up by a TON transfer from the player's connected wallet (TON Connect).
+// The player gives only the amount; the address and the comment (the payment
+// id, as a ready message body) go straight into the wallet's confirmation, so
+// nothing is copied or typed by hand. The wallet scan credits what arrives.
 export async function topupTon(request, env) {
   const input = await readAccountRequest(request, env, 'topup');
   if (input instanceof Response) return input;
@@ -183,15 +187,14 @@ export async function topupTon(request, env) {
   }, { failure: 'Пополнение не создано. Повторите попытку.' });
   if (!created.ok) return created;
 
-  // `payload` is the comment as a message body for TON Connect, so the player never types it.
+  // For TON Connect only: `payload` is the comment as a message body. No ton://
+  // link and no comment to copy — there is no manual transfer (025).
   return json({
     payment_id: paymentId,
     provider: 'ton',
     address,
     amount_nanoton: amount.toString(),
     amount_ton: formatTon(amount),
-    comment: paymentId,
     payload: beginCell().storeUint(0, 32).storeStringTail(paymentId).endCell().toBoc().toString('base64'),
-    pay_url: `ton://transfer/${address}?amount=${amount}&text=${paymentId}`,
   }, 201);
 }
