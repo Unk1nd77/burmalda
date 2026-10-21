@@ -5,9 +5,12 @@
 // agree within 2 %. Every scan run (and a TON top-up quote) passes such a rate
 // to the database; when none can be had, the last known one stays in force.
 //
-// Sources (checked 21.10.2026, read-only, no keys): Kraken TONUSDT, Coinbase
-// TON-USD, CoinGecko. Binance is NOT used: its TONUSDT ticker answers a frozen
-// price (1.60 while the market was at 1.36) — exactly what the agreement rule is for.
+// Sources (read-only, no keys). TON was renamed Gram (GRAM) in June 2026 and the
+// big exchanges moved their markets to GRAM pairs (checked 22.10.2026); the old
+// TON pairs are delisted or frozen (Binance TONUSDT stood at 1.60 with the market
+// at 1.35). So: GRAM-USDT on OKX, Bybit, KuCoin, Gate, Bitget and Binance, plus
+// Kraken TONUSDT, Coinbase TON-USD and CoinGecko. CoinGecko and Coinbase often
+// refuse Cloudflare's shared IPs (403/429); with eight sources two always agree.
 const AGREE = 1.02;
 const TIMEOUT_MS = 6000;
 
@@ -31,6 +34,30 @@ export const SOURCES = {
   },
   async coinbase() {
     const data = await getJson('https://api.coinbase.com/api/v3/brokerage/market/products/TON-USD');
+    return finite(data?.price);
+  },
+  async okx() {
+    const data = await getJson('https://www.okx.com/api/v5/market/ticker?instId=GRAM-USDT');
+    return finite(data?.data?.[0]?.last);
+  },
+  async bybit() {
+    const data = await getJson('https://api.bybit.com/v5/market/tickers?category=spot&symbol=GRAMUSDT');
+    return finite(data?.result?.list?.[0]?.lastPrice);
+  },
+  async kucoin() {
+    const data = await getJson('https://api.kucoin.com/api/v1/market/orderbook/level1?symbol=GRAM-USDT');
+    return finite(data?.data?.price);
+  },
+  async gate() {
+    const data = await getJson('https://api.gateio.ws/api/v4/spot/tickers?currency_pair=GRAM_USDT');
+    return finite(data?.[0]?.last);
+  },
+  async bitget() {
+    const data = await getJson('https://api.bitget.com/api/v2/spot/market/tickers?symbol=GRAMUSDT');
+    return finite(data?.data?.[0]?.lastPr);
+  },
+  async binance() {
+    const data = await getJson('https://api.binance.com/api/v3/ticker/price?symbol=GRAMUSDT');
     return finite(data?.price);
   },
   async coingecko() {
