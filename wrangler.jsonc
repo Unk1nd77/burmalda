@@ -73,7 +73,7 @@
     "directory": "./site",
     "binding": "ASSETS",
     "not_found_handling": "none",
-    "run_worker_first": ["/", "/index.html", "/index", "/api/*", "/tonconnect-manifest.json", "/admin", "/admin/*", "/sb/*"]
+    "run_worker_first": ["/", "/index.html", "/index", "/api/*", "/tonconnect-manifest.json", "/admin", "/admin/*", "/sb/*", "/gasless-test.html", "/gasless-test", "/gasless-test.js"]
   },
 
   "previews": {

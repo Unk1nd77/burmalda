@@ -12,6 +12,7 @@ import { handleAdmin } from './admin.js';
 import { testCoins, testLogin } from './test-coins.js';
 import { runBots } from './bots.js';
 import { isSupabaseProxyPath, supabaseProxy } from './supabase-proxy.js';
+import { gaslessEstimate, gaslessSend, gaslessTestOn } from './gasless.js';
 
 // Public custom domain stays closed until launch; the real application is
 // served only on workers.dev. To launch: drop this hostname check (and its test).
@@ -23,6 +24,7 @@ import { isSupabaseProxyPath, supabaseProxy } from './supabase-proxy.js';
 // existing files (scripts, styles, memes, vendor libraries) are served without
 // it, on both hostnames; they are public on workers.dev anyway.
 const CLOSED_HOSTNAME = 'burmalda.fans';
+const GASLESS_TEST_PAGES = new Set(['/gasless-test.html', '/gasless-test', '/gasless-test.js']);
 
 const MAINTENANCE_HTML = `<!doctype html>
 <html lang="ru">
@@ -152,10 +154,17 @@ export default {
     if (url.pathname === '/api/account/withdraw') return withdrawRequest(request, env);
     if (url.pathname === '/api/test-coins') return testCoins(request, env);
     if (url.pathname === '/api/payments/postback') return paymentPostback(request, env);
+    // TEST ONLY (site/gasless-test.html): gasless USDT through TonAPI's relayer, *.workers.dev only.
+    if (url.pathname === '/api/gasless/estimate') return gaslessEstimate(request, env);
+    if (url.pathname === '/api/gasless/send') return gaslessSend(request, env);
     if (url.pathname.startsWith('/api/')) {
       return json({ code: 'NOT_FOUND', message: 'API route not found' }, 404);
     }
     if (url.pathname === '/tonconnect-manifest.json') return tonConnectManifest(request);
+    // The gasless test page exists on *.workers.dev only (wrangler.jsonc sends it through here).
+    if (GASLESS_TEST_PAGES.has(url.pathname) && !gaslessTestOn(request)) {
+      return new Response('Not found', { status: 404, headers: { 'cache-control': 'no-store' } });
+    }
     // The owner's withdrawal desk: 404 unless the ADMIN_TOKEN secret is set (worker/admin.js).
     if (url.pathname === '/admin' || url.pathname.startsWith('/admin/')) return handleAdmin(request, env);
     return serveAsset(request, env);

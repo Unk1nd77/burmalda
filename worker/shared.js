@@ -70,7 +70,7 @@ export async function readBody(request, limit = 4096) {
 // Shared ingress checks for state-changing calls made by a signed-in browser:
 // edge rate limit, Bearer token, same origin, JSON body. Returns a Response on
 // rejection, otherwise the caller's authorization header and parsed body.
-export async function readUserJson(request, env, { scope, retryHint }) {
+export async function readUserJson(request, env, { scope, retryHint, limit = 4096 }) {
   if (request.method !== 'POST') {
     return json({ code: 'METHOD_NOT_ALLOWED', message: 'POST required' }, 405);
   }
@@ -109,7 +109,7 @@ export async function readUserJson(request, env, { scope, retryHint }) {
   }
 
   try {
-    return { authorization, body: await readBody(request) };
+    return { authorization, body: await readBody(request, limit) };
   } catch (error) {
     return error instanceof RangeError
       ? json({ code: 'BODY_TOO_LARGE', message: 'Body too large' }, 413)

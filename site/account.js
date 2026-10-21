@@ -116,6 +116,15 @@ export function createTonConnect({ api, showToast, onSignedIn }) {
     // The connected wallet's address (raw 0:<hex>), for a USDT top-up's jetton transfer.
     address: () => ui?.wallet?.account?.address ?? null,
     send: (transaction) => ui.sendTransaction(transaction),
+    // The connected wallet as TON Connect sees it (name, app, features, account) — the gasless test page.
+    wallet: () => ui?.wallet ?? null,
+    // Loads TON Connect and restores a wallet connected earlier in this browser, without opening any window.
+    async restore() {
+      try { await load(); } catch { return null; }
+      return ui.wallet ?? null;
+    },
+    // Signs without broadcasting (TON Connect signMessage; the wallet must declare SignMessage).
+    signMessage: (request) => ui.signMessage(request),
     async disconnect() {
       if (ready) await load().then((loaded) => loaded.wallet && loaded.disconnect()).catch(() => {});
     },
