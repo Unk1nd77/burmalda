@@ -1,7 +1,7 @@
 // TON wallet through TON Connect, loaded only when a wallet is actually needed:
 // signing in with it, linking it to the profile, or paying a top-up from it
-// (the only way to top up with TON: the wallet gets the address, the amount
-// and the comment ready, the player only confirms).
+// (the only way to top up, in USDT or TON: the wallet gets the message ready,
+// the player only confirms).
 // The wallet signs a ton_proof over a server challenge; the Worker verifies it
 // and signs this session in to the wallet's profile (or links the wallet).
 // Vendored (scripts/vendor.mjs, exact version in package.json); relative to this module.
@@ -113,6 +113,8 @@ export function createTonConnect({ api, showToast, onSignedIn }) {
         openWalletWindow().catch(() => finish(false));
       });
     },
+    // The connected wallet's address (raw 0:<hex>), for a USDT top-up's jetton transfer.
+    address: () => ui?.wallet?.account?.address ?? null,
     send: (transaction) => ui.sendTransaction(transaction),
     async disconnect() {
       if (ready) await load().then((loaded) => loaded.wallet && loaded.disconnect()).catch(() => {});

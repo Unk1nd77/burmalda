@@ -6,19 +6,21 @@ import { timingMark } from './timing.js';
 import { createShop, throwsLeftText } from './shop.js';
 import { createProfile, shownNickname } from './profile.js';
 import { createApi } from './api.js';
-import { formatTon, loadConfig, nano } from './ton.js';
+import { formatMoney, loadConfig, nano } from './ton.js';
 
 const $ = (id) => document.getElementById(id);
-// The pot in TON: every grain in the jar was bought at the grain price.
-let grainPriceNano = 8000000n;
-// The round's own price (migration 013) when the snapshot carries it, else the configured one.
-const potNano = (round) => BigInt(round.grain_count) * (nano(String(round.grain_price_nanoton ?? '')) ?? grainPriceNano);
-const potText = (round) => `${formatTon(potNano(round), { min: 2 })} TON`;
+// The pot: every grain in the jar counts at the round's grain price, in the
+// round's currency (USDT since migration 026; rounds before it were TON).
+let grainPriceMicro = 10000n;
+const currencyOf = (round) => (round?.currency === 'TON' ? 'TON' : 'USDT');
+// The round's own price (migrations 013, 026) when the snapshot carries it, else the configured one.
+const potUnits = (round) => BigInt(round.grain_count) * (nano(String(round.grain_price ?? '')) ?? grainPriceMicro);
+const potText = (round) => formatMoney(potUnits(round), currencyOf(round));
 // The winner gets the pot minus the round's commission (migration 019; 10 % when unknown),
 // rounded the way the database rounds it.
 const commissionOf = (round) => (Number.isInteger(round?.commission_percent) && round.commission_percent >= 0 &&
   round.commission_percent <= 50 ? round.commission_percent : 10);
-const prizeNano = (round) => potNano(round) - potNano(round) * BigInt(commissionOf(round)) / 100n;
+const prizeUnits = (round) => potUnits(round) - potUnits(round) * BigInt(commissionOf(round)) / 100n;
 let store, snapshot, bridge = null, sandScene = null, busy = false, connected = false, sceneReady = false;
 // 'loading' → '3d' (WebGL scene + physics) or 'static' (a flat jar picture; the game works the same).
 let sceneMode = 'loading';
@@ -166,10 +168,11 @@ function throwRow(grain) {
   if (!Number.isNaN(at.getTime())) li.title = at.toLocaleString('ru-RU');
   return li;
 }
-// «В прошлом раунде vovan228 забрал 3,60 TON»: what the winner actually got (021), else the pot.
+// «В прошлом раунде vovan228 забрал 4,5 USDT»: what the winner actually got (021), else the pot.
+const prizeText = (previous) => formatMoney(nano(previous.prize) ?? potUnits(previous), currencyOf(previous));
 function plateRow(previous) {
   const li = element('li', 'sys', '');
-  const prize = `${formatTon(nano(previous.prize_nanoton) ?? potNano(previous), { min: 2 })} TON`;
+  const prize = prizeText(previous);
   if (previous.winner_is_mine === true) li.textContent = `В прошлом раунде вы забрали ${prize}`;
   else if (typeof previous.winner_nickname === 'string') {
     const name = element('span', 'plate-nick', shownNickname(previous.winner_nickname));
@@ -177,7 +180,7 @@ function plateRow(previous) {
   } else li.textContent = `В прошлом раунде победила песчинка №${previous.winner_grain} — ${prize}`;
   return li;
 }
-const plateKey = (previous) => `p:${previous.id}:${previous.winner_nickname}:${previous.winner_is_mine}:${previous.prize_nanoton}:${previous.grain_count}`;
+const plateKey = (previous) => `p:${previous.id}:${previous.winner_nickname}:${previous.winner_is_mine}:${previous.prize}:${previous.grain_count}`;
 // What the game says to the player is a line of this chat, as in the prototype (there
 // are no pop-ups): «Вы вошли через Telegram как … (тест)», «Вы купили …», errors — on the
 // yellow plate. They live on this page only and stand where they were said: after the
@@ -249,7 +252,7 @@ function renderTicker({ round, previous }) {
   if (previous?.winner_grain) {
     const who = previous.winner_is_mine === true ? 'вы' : typeof previous.winner_nickname === 'string'
       ? shownNickname(previous.winner_nickname) : `песчинка №${previous.winner_grain}`;
-    parts.push(`Занос прошлого раунда — ${who} +${formatTon(nano(previous.prize_nanoton) ?? potNano(previous), { min: 2 })} TON`);
+    parts.push(`Занос прошлого раунда — ${who} +${prizeText(previous)}`);
   }
   const text = parts.join('\n');
   if (text === tickerText) return;
@@ -353,7 +356,7 @@ function showWinner() {
   $('winnerCopy').textContent = mineWon
     ? `Раунд #${round.id} · вам — ${share} на баланс. Вывести можно в профиле.`
     : `Раунд #${round.id} · хозяин песчинки #${round.winner_grain} получает ${share} на баланс. Результат из базы данных.`;
-  $('winnerPot').textContent = `+${formatTon(prizeNano(round), { min: 2 })} TON`;
+  $('winnerPot').textContent = `+${formatMoney(prizeUnits(round), currencyOf(round))}`;
   if (mineWon) void profile?.refreshBalances();
   $('winnerOverlay').classList.add('show');
   if (endSignalled !== round.id) { endSignalled = round.id; signal('round-end', { win: mineWon }); }
@@ -495,9 +498,9 @@ function initialize() {
       if (saved && /^\d+$/.test(saved)) store.watchId = Number(saved);
       await store.start();
       const config = await configLoad;
-      grainPriceNano = nano(config.grain_price_nanoton) ?? grainPriceNano;
+      grainPriceMicro = nano(config.grain_price_micro) ?? grainPriceMicro;
       if (snapshot) render(snapshot);
-      // The profile decides whose grains and TON this session spends.
+      // The profile decides whose grains and money this session spends.
       if (!profile) {
         const api = createApi(client);
         profile = createProfile({ client, api, config, say, signal, onChange: updateButton });
@@ -531,7 +534,7 @@ if (document.modelContext?.registerTool) {
       execute(input) {
         validate(input);
         if (!snapshot) throw new Error('Состояние БД ещё не загружено.');
-        return { round: snapshot.round.id, potTon: formatTon(potNano(snapshot.round), { max: 9 }), grains: snapshot.round.grain_count,
+        return { round: snapshot.round.id, pot: potText(snapshot.round), grains: snapshot.round.grain_count,
           status: snapshot.round.status, winnerGrain: snapshot.round.winner_grain, connected,
           myGrains: [...(snapshot.mine ?? [])] };
       } },

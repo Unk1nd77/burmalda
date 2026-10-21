@@ -1,20 +1,20 @@
 import {
-  PACKS, UUID_RE, callRpc, formatTon, gatewayConfigured, grainPrice, grainsWord, json, logDependencyFailure, readBodyText,
+  PACKS, UUID_RE, callRpc, formatUsdt, gatewayConfigured, grainPrice, grainsWord, json, logDependencyFailure, readBodyText,
   readUserJson, rpcRefusal, upstreamUnavailable,
 } from './shared.js';
 import { telegramConfigured, timingSafeEqual } from './telegram.js';
 
-// Top-ups paid with Telegram Stars (migration 015). The player pays stars in
-// Telegram; the balance gets TON at STAR_PRICE_NANOTON per star (the owner's
-// rate; 15.10: a star = a grain = 0.008 TON). One balance: stars never buy
-// grains directly, they top up the TON balance at the rate. Off — 503
+// Top-ups paid with Telegram Stars (migrations 015, 026). The player pays stars
+// in Telegram; the balance gets USDT at STAR_PRICE_MICRO per star (the owner's
+// rate; 21.10: a star = a grain = 0.01 USDT). One balance: stars never buy
+// grains directly, they top up the USDT balance at the rate. Off — 503
 // STARS_NOT_CONFIGURED — unless TELEGRAM_BOT_TOKEN, TELEGRAM_WEBHOOK_SECRET,
-// STAR_PRICE_NANOTON and GRAIN_PRICE_NANOTON are all set.
+// STAR_PRICE_MICRO and GRAIN_PRICE_MICRO are all set.
 const TELEGRAM_API = 'https://api.telegram.org';
 const MAX_STARS = 100000;
-// A star costs Telegram buyers ~0.013–0.02 USD; 0.1 TON per star is already far above that.
-// A larger STAR_PRICE_NANOTON is a typo (audit2 L4) and leaves Stars off.
-const MAX_STAR_PRICE_NANOTON = 100000000n;
+// A star costs Telegram buyers ~0.013–0.02 USD; 0.1 USDT per star is already far above that.
+// A larger STAR_PRICE_MICRO is a typo (audit2 L4) and leaves Stars off (the database refuses it too).
+const MAX_STAR_PRICE_MICRO = 100000n;
 
 const starsNotConfigured = () => json({ code: 'STARS_NOT_CONFIGURED', message: 'Оплата звёздами пока не подключена.' }, 503);
 
@@ -24,14 +24,14 @@ const webhookConfigured = (env) => telegramConfigured(env) && gatewayConfigured(
   typeof env.TELEGRAM_WEBHOOK_SECRET === 'string' && /^[A-Za-z0-9_-]{16,256}$/.test(env.TELEGRAM_WEBHOOK_SECRET);
 
 // { rate, price, amounts, minStars } or null (new Stars top-ups off).
-// The packs are the shop's grain packs (10 / 50 / 100): the stars whose TON
+// The packs are the shop's grain packs (10 / 50 / 100): the stars whose USDT
 // buys that many grains — at a star = a grain, exactly 10 / 50 / 100 stars.
-// The smallest pack is the minimum (the TON minimum top-up is for TON transfers).
+// The smallest pack is the minimum (the 1 USDT minimum is for wallet transfers).
 export function starsConfig(env) {
   if (!webhookConfigured(env)) return null;
-  if (!/^[1-9]\d{0,11}$/.test(String(env.STAR_PRICE_NANOTON ?? ''))) return null;
-  const rate = BigInt(env.STAR_PRICE_NANOTON);
-  if (rate > MAX_STAR_PRICE_NANOTON) return null;
+  if (!/^[1-9]\d{0,11}$/.test(String(env.STAR_PRICE_MICRO ?? ''))) return null;
+  const rate = BigInt(env.STAR_PRICE_MICRO);
+  if (rate > MAX_STAR_PRICE_MICRO) return null;
   const price = grainPrice(env);
   if (!price) return null;
   const amounts = [...new Set(PACKS.map((grains) => (BigInt(grains) * price + rate - 1n) / rate))]
@@ -45,15 +45,15 @@ export function starsConfig(env) {
 export function starsOptions(env) {
   const config = starsConfig(env);
   if (!config) return null;
-  return { star_price_nanoton: config.rate.toString(), min_stars: config.minStars, amounts: config.amounts };
+  return { star_price_micro: config.rate.toString(), min_stars: config.minStars, amounts: config.amounts };
 }
 
-// «0,08 TON на баланс (10 песчинок)» when the TON buys whole grains, else just the TON.
+// «0.1 USDT на баланс (10 песчинок)» when the USDT buys whole grains, else just the USDT.
 function creditText(credit, price) {
-  const ton = `${formatTon(credit)} TON`;
-  if (credit % price !== 0n) return ton;
+  const usdt = `${formatUsdt(credit)} USDT`;
+  if (credit % price !== 0n) return usdt;
   const grains = Number(credit / price);
-  return `${ton} (${grains} ${grainsWord(grains)})`;
+  return `${usdt} (${grains} ${grainsWord(grains)})`;
 }
 
 async function telegramApi(env, method, body) {
@@ -90,7 +90,7 @@ export async function starsInvoice(request, env) {
       p_payment_id: paymentId,
       p_provider: 'stars',
       p_amount: stars,
-      p_credit_nanoton: credit.toString(),
+      p_credit_micro: credit.toString(),
     }, authorization);
   } catch (error) {
     logDependencyFailure('supabase.create_topup', error, sensitive);
@@ -111,7 +111,7 @@ export async function starsInvoice(request, env) {
       description: `${creditText(credit, config.price)} на баланс профиля в Бурмалде`,
       payload: paymentId,
       currency: 'XTR',
-      prices: [{ label: `${formatTon(credit)} TON`, amount: stars }],
+      prices: [{ label: `${formatUsdt(credit)} USDT`, amount: stars }],
     });
   } catch (error) {
     logDependencyFailure('telegram.createInvoiceLink', error, sensitive);
@@ -122,7 +122,7 @@ export async function starsInvoice(request, env) {
     return upstreamUnavailable('Telegram не выдал счёт. Повторите попытку.');
   }
 
-  return json({ payment_id: paymentId, provider: 'stars', stars, credit_nanoton: credit.toString(), invoice_url: invoiceUrl }, 201);
+  return json({ payment_id: paymentId, provider: 'stars', stars, credit_micro: credit.toString(), invoice_url: invoiceUrl }, 201);
 }
 
 // Telegram → Worker. Only requests carrying the secret given to setWebhook are read.

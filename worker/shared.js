@@ -127,11 +127,19 @@ export const formatTon = (nano) => {
   return `${text.slice(0, -9)}.${text.slice(-9)}`.replace(/\.?0+$/, '');
 };
 
+// micro-USDT (bigint) -> "4.5" (migration 026: the game's money is USDT, 6 decimals).
+export const formatUsdt = (micro) => {
+  const text = micro.toString().padStart(7, '0');
+  return `${text.slice(0, -6)}.${text.slice(-6)}`.replace(/\.?0+$/, '');
+};
+
 const positiveBigInt = (value, max = 10n ** 13n) => {
   if (!/^[1-9]\d{0,17}$/.test(String(value ?? ''))) return null;
   const number = BigInt(value);
   return number <= max ? number : null;
 };
+
+const setting = (value, fallback, max) => (value === undefined || value === '' ? fallback : positiveBigInt(value, max));
 
 // The grain packs the shop sells, and the Stars packs the top-up offers (in grains).
 export const PACKS = [10, 50, 100];
@@ -142,18 +150,25 @@ export const grainsWord = (count) => {
   return n10 === 1 && n100 !== 11 ? 'песчинка' : n10 >= 2 && n10 <= 4 && (n100 < 10 || n100 >= 20) ? 'песчинки' : 'песчинок';
 };
 
-// Price of one grain in nanoTON, or null when unset or broken.
-export const grainPrice = (env) => positiveBigInt(env.GRAIN_PRICE_NANOTON, 10n ** 10n);
+// Price of one grain in micro-USDT (GRAIN_PRICE_MICRO, what the page shows; the
+// database charges its own, sand_private.settings.grain_price_micro), or null.
+export const grainPrice = (env) => positiveBigInt(env.GRAIN_PRICE_MICRO, 10n ** 7n);
 
-// Smallest TON top-up, 0.5 TON unless TOPUP_MIN_NANOTON says otherwise.
-export const topupMinimum = (env) => (env.TOPUP_MIN_NANOTON === undefined || env.TOPUP_MIN_NANOTON === ''
-  ? 500000000n : positiveBigInt(env.TOPUP_MIN_NANOTON));
+// Smallest top-up, in micro-USDT of value: 1 USDT unless TOPUP_MIN_MICRO says otherwise.
+export const topupMinimum = (env) => setting(env.TOPUP_MIN_MICRO, 1000000n);
 
-// Smallest withdrawal, 0.1 TON unless WITHDRAW_MIN_NANOTON says otherwise; null when broken.
-export const withdrawMinimum = (env) => (env.WITHDRAW_MIN_NANOTON === undefined || env.WITHDRAW_MIN_NANOTON === ''
-  ? 100000000n : positiveBigInt(env.WITHDRAW_MIN_NANOTON));
+// Largest top-up, micro-USDT: 15 000 USDT (≈ the old 10 000 TON) unless TOPUP_MAX_MICRO says otherwise.
+export const topupMaximum = (env) => setting(env.TOPUP_MAX_MICRO, 15000000000n);
 
-// The game wallet that receives TON transfers, or null when payments are off.
+// A TON top-up: at least TOPUP_MIN_NANOTON (0.1 TON) and at most 10 000 TON;
+// what counts is its USDT value at the rate (≥ the minimum above).
+export const tonTopupFloor = (env) => setting(env.TOPUP_MIN_NANOTON, 100000000n);
+export const TON_TOPUP_MAX_NANOTON = 10n ** 13n;
+
+// Smallest withdrawal: 1 USDT unless WITHDRAW_MIN_MICRO says otherwise; null when broken.
+export const withdrawMinimum = (env) => setting(env.WITHDRAW_MIN_MICRO, 1000000n);
+
+// The game wallet that receives TON and USDT, or null when payments are off.
 export function tonWallet(env) {
   if (!gatewayConfigured(env)) return null;
   if (typeof env.TON_WALLET_ADDRESS !== 'string' || !/^[A-Za-z0-9_-]{48}$/.test(env.TON_WALLET_ADDRESS)) return null;
@@ -184,7 +199,7 @@ export async function callRpc(env, name, args, authorization = null) {
 const REFUSALS = {
   AUTH_REQUIRED: 'Сессия не готова. Обновите страницу.',
   SIGN_IN_REQUIRED: 'Войдите в профиль.',
-  INSUFFICIENT_TON: 'Не хватает TON на балансе.',
+  INSUFFICIENT_BALANCE: 'Не хватает денег на балансе.',
   IDENTITY_TAKEN: 'Этот способ входа уже привязан к другому профилю.',
   PROVIDER_ALREADY_LINKED: 'К профилю уже привязан другой вход этого типа.',
   TOO_MANY_PAYMENTS: 'Слишком много неоплаченных пополнений. Попробуйте через час.',
@@ -197,7 +212,7 @@ const REFUSALS = {
   NOT_LINKED: 'Этот способ входа не привязан.',
   TELEGRAM_LOGIN_REUSED: 'Эти данные Telegram уже использованы. Войдите через Telegram ещё раз.',
   INVALID_TELEGRAM_LOGIN: 'Telegram не подтвердил вход. Войдите ещё раз.',
-  WALLET_REQUIRED: 'Сначала привяжите TON-кошелёк — выводим только на него.',
+  WALLET_REQUIRED: 'Сначала привяжите TON-кошелёк — USDT выводим только на него.',
   NOT_WITHDRAWABLE: 'Вывести можно только выигрыш.',
   AMOUNT_TOO_SMALL: 'Сумма меньше минимума для вывода.',
   WITHDRAWAL_DECIDED: 'Эта заявка уже обработана.',

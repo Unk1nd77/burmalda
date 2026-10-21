@@ -1,13 +1,13 @@
 import { Address } from '@ton/core';
 import {
-  UUID_RE, callRpc, formatTon, gatewayConfigured, gatewayNotConfigured, json, logDependencyFailure,
+  UUID_RE, callRpc, formatUsdt, gatewayConfigured, gatewayNotConfigured, json, logDependencyFailure,
   readUserJson, rpcRefusal, upstreamUnavailable, withdrawMinimum,
 } from './shared.js';
 
-// Withdrawal requests (migration 019): only winnings, only to the profile's
-// linked TON wallet, and only as a request — the owner sends TON by hand
-// (worker/admin.js). Nothing here sends money.
-const WITHDRAW_MAX_NANOTON = 10n ** 13n;
+// Withdrawal requests (migrations 019, 026): only winnings, in USDT (micro-USDT),
+// only to the profile's linked TON wallet (USDT on the TON network), and only
+// as a request — the owner sends USDT by hand (worker/admin.js). Nothing here sends money.
+const WITHDRAW_MAX_MICRO = 10n ** 13n;
 
 // Raw "0:<hex>" -> the user-friendly non-bounceable form wallets show (UQ…).
 export function friendlyAddress(raw) {
@@ -47,14 +47,14 @@ export async function withdrawalsGet(request, env) {
     logDependencyFailure('supabase.get_withdrawals', error, [input.authorization, env.SAND_WORKER_SECRET]);
     return upstreamUnavailable();
   }
-  if (result.ok) return json({ ...withFriendlyWallets(result.body), min_nanoton: min.toString() });
+  if (result.ok) return json({ ...withFriendlyWallets(result.body), min_micro: min.toString() });
   const refusal = rpcRefusal(result);
   if (refusal) return refusal;
   logDependencyFailure('supabase.get_withdrawals', new Error(`HTTP ${result.status}`), [input.authorization, env.SAND_WORKER_SECRET]);
   return upstreamUnavailable();
 }
 
-// «Вывести»: { request_id, amount_nanoton }. The amount leaves the balance at
+// «Вывести»: { request_id, amount_micro }. The amount leaves the balance at
 // once; a repeated request_id is the same request (never taken twice).
 export async function withdrawRequest(request, env) {
   const input = await readUserJson(request, env, { scope: 'withdraw', retryHint: 'Повторите попытку.' });
@@ -67,13 +67,13 @@ export async function withdrawRequest(request, env) {
   }
   const min = withdrawMinimum(env);
   if (!min) return notConfigured();
-  const raw = body?.amount_nanoton;
+  const raw = body?.amount_micro;
   const amount = typeof raw === 'string' && /^[1-9]\d{0,17}$/.test(raw) ? BigInt(raw) : null;
-  if (amount === null || amount > WITHDRAW_MAX_NANOTON) {
-    return json({ code: 'INVALID_AMOUNT', message: 'Укажите сумму в TON.' }, 400);
+  if (amount === null || amount > WITHDRAW_MAX_MICRO) {
+    return json({ code: 'INVALID_AMOUNT', message: 'Укажите сумму в USDT.' }, 400);
   }
   if (amount < min) {
-    return json({ code: 'AMOUNT_TOO_SMALL', message: `Минимум для вывода — ${formatTon(min)} TON.`, min_nanoton: min.toString() }, 400);
+    return json({ code: 'AMOUNT_TOO_SMALL', message: `Минимум для вывода — ${formatUsdt(min)} USDT.`, min_micro: min.toString() }, 400);
   }
   if (!gatewayConfigured(env)) return gatewayNotConfigured();
 
@@ -82,27 +82,27 @@ export async function withdrawRequest(request, env) {
   try {
     result = await callRpc(env, 'request_withdrawal', {
       p_request_id: requestId.toLowerCase(),
-      p_amount_nanoton: amount.toString(),
-      p_min_nanoton: min.toString(),
+      p_amount_micro: amount.toString(),
+      p_min_micro: min.toString(),
     }, authorization);
   } catch (error) {
     logDependencyFailure('supabase.request_withdrawal', error, [authorization, env.SAND_WORKER_SECRET]);
     return upstreamUnavailable(failure);
   }
-  if (result.ok) return json({ ...withFriendlyWallets(result.body), min_nanoton: min.toString() }, result.body?.replayed ? 200 : 201);
+  if (result.ok) return json({ ...withFriendlyWallets(result.body), min_micro: min.toString() }, result.body?.replayed ? 200 : 201);
 
   if (result.body?.hint === 'NOT_WITHDRAWABLE') {
     let numbers = {};
     try { numbers = JSON.parse(result.body.details ?? '{}'); } catch { /* the number stays unknown */ }
-    const left = /^\d{1,20}$/.test(numbers.withdrawable_nanoton ?? '') ? numbers.withdrawable_nanoton : null;
+    const left = /^\d{1,20}$/.test(numbers.withdrawable_micro ?? '') ? numbers.withdrawable_micro : null;
     return json({
       code: 'NOT_WITHDRAWABLE',
-      message: left === null ? 'Вывести можно только выигрыш.' : `Вывести можно только выигрыш: сейчас ${formatTon(BigInt(left))} TON.`,
-      withdrawable_nanoton: left,
+      message: left === null ? 'Вывести можно только выигрыш.' : `Вывести можно только выигрыш: сейчас ${formatUsdt(BigInt(left))} USDT.`,
+      withdrawable_micro: left,
     }, 402);
   }
   if (result.body?.hint === 'AMOUNT_TOO_SMALL') {
-    return json({ code: 'AMOUNT_TOO_SMALL', message: `Минимум для вывода — ${formatTon(min)} TON.`, min_nanoton: min.toString() }, 400);
+    return json({ code: 'AMOUNT_TOO_SMALL', message: `Минимум для вывода — ${formatUsdt(min)} USDT.`, min_micro: min.toString() }, 400);
   }
   const refusal = rpcRefusal(result);
   if (refusal) return refusal;

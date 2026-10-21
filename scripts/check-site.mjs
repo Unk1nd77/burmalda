@@ -101,12 +101,13 @@ assert.ok(!/private[_-]?key|mnemonic/i.test(readFileSync('worker/admin.js', 'utf
 // A grain guessed by 017 (backfill_017) is never paid automatically: such a round waits for a person.
 assert.match(payouts, /backfill_017/, '019 must send rounds won by a guessed grain owner to review');
 // 020: the price the page shows, the star rate and the database price are one number (1 star = 1 grain).
-const price020 = readFileSync('supabase/migrations/020_grain_price_0_008.sql', 'utf8').match(/SET grain_price_nanoton = (\d+)/)?.[1];
+// Since 026 the money is USDT: the grain price is sand_private.settings.grain_price_micro.
+const price026 = readFileSync('supabase/migrations/026_usdt_money.sql', 'utf8').match(/grain_price_micro bigint NOT NULL DEFAULT (\d+)/)?.[1];
 const wranglerText = readFileSync('wrangler.jsonc', 'utf8');
 const wranglerVar = (name) => wranglerText.match(new RegExp(`^\\s*"${name}":\\s*"(\\d+)"`, 'm'))?.[1];
-assert.ok(price020, '020 must set the grain price');
-assert.equal(wranglerVar('GRAIN_PRICE_NANOTON'), price020, 'GRAIN_PRICE_NANOTON must equal the database price (020)');
-assert.equal(wranglerVar('STAR_PRICE_NANOTON'), price020, 'STAR_PRICE_NANOTON must equal the grain price (1 star = 1 grain)');
+assert.ok(price026, '026 must set the grain price');
+assert.equal(wranglerVar('GRAIN_PRICE_MICRO'), price026, 'GRAIN_PRICE_MICRO must equal the database price (026)');
+assert.equal(wranglerVar('STAR_PRICE_MICRO'), price026, 'STAR_PRICE_MICRO must equal the grain price (1 star = 1 grain)');
 // 022: test coins only through the Worker (gateway secret, player JWT); never anon, never Realtime.
 const testCoins021 = readFileSync('supabase/migrations/022_test_coins.sql', 'utf8');
 assert.match(testCoins021, /PERFORM sand_private\.assert_worker_gateway\(p_gateway_secret\)/);

@@ -3,6 +3,7 @@ import {
 } from './shared.js';
 import { withSecurityHeaders } from './security-headers.js';
 import { friendlyAddress } from './withdrawals.js';
+import { USDT_MASTER } from './jetton.js';
 
 // The owner's page (migrations 019, 025): withdrawal requests to send from the
 // owner's wallet, unidentified incoming transfers to send back, and rounds
@@ -42,32 +43,45 @@ async function rateLimited(request, env) {
   return json({ code: 'RATE_LIMITED', message: 'Слишком много запросов. Подождите минуту.', retry_after_seconds: 60 }, 429, { 'retry-after': '60' });
 }
 
-// ton://transfer with the amount and the comment that tells the wallet scan
-// what this transfer settles ('w:<withdrawal id>' or 'r:<transfer id>', 025).
-const transferUrl = (to, amount, comment) => (to && /^\d{1,20}$/.test(amount ?? '')
-  ? `ton://transfer/${to}?amount=${amount}&text=${encodeURIComponent(comment)}` : null);
+// A Tonkeeper transfer link with the amount and the comment that tells the
+// wallet scan what this transfer settles ('w:<withdrawal id>' or 'r:<transfer id>', 025).
+// USDT (026): Tonkeeper's jetton transfer, ton://transfer/<to>?jetton=<master>&amount=<micro-USDT>&text=…
+// (amount in the jetton's units; Tonkeeper puts the text into the forward
+// payload, which the scan reads). TON: the plain ton://transfer of 025.
+// https://app.tonkeeper.com/transfer/… is the same link for a browser without the ton: handler.
+function transferUrl(to, amount, comment, currency, base = 'ton://transfer/') {
+  if (!to || !/^\d{1,20}$/.test(amount ?? '')) return null;
+  const jetton = currency === 'USDT' ? `jetton=${USDT_MASTER}&` : '';
+  return `${base}${to}?${jetton}amount=${amount}&text=${encodeURIComponent(comment)}`;
+}
+const WEB = 'https://app.tonkeeper.com/transfer/';
 
 // A withdrawal row for the owner: the wallet as Tonkeeper shows it, a
-// ton://transfer link with the amount and 'w:<id>', and how old the wallet link was.
+// transfer link with the amount and 'w:<id>', and how old the wallet link was.
 function forOwner(item) {
   const destination = friendlyAddress(item.destination);
   const walletAgeMs = Date.parse(item.created_at) - Date.parse(item.wallet_linked_at);
+  const open = item.status === 'requested';
   return {
     ...item,
     destination_friendly: destination,
-    transfer_url: item.status === 'requested' ? transferUrl(destination, item.amount_nanoton, `w:${item.id}`) : null,
+    // What is sent: the request minus the game's network fee (026); TON requests before 026 have no fee.
+    transfer_url: open ? transferUrl(destination, item.amount_to_send ?? item.amount, `w:${item.id}`, item.currency) : null,
+    transfer_web_url: open ? transferUrl(destination, item.amount_to_send ?? item.amount, `w:${item.id}`, item.currency, WEB) : null,
     wallet_age_ms: Number.isFinite(walletAgeMs) ? walletAgeMs : null,
     fresh_wallet: !Number.isFinite(walletAgeMs) || walletAgeMs < FRESH_WALLET_MS,
   };
 }
 
-// An unidentified incoming transfer: one way out, back to the sender with 'r:<id>'.
+// An unidentified incoming transfer: one way out, back to the sender with 'r:<id>', in its own currency.
 function unidentifiedForOwner(item) {
   const sender = typeof item.sender === 'string' ? friendlyAddress(item.sender) : null;
+  const ok = /^\d{1,18}$/.test(item.id ?? '');
   return {
     ...item,
     sender_friendly: sender,
-    refund_url: /^\d{1,18}$/.test(item.id ?? '') ? transferUrl(sender, item.value_nanoton, `r:${item.id}`) : null,
+    refund_url: ok ? transferUrl(sender, item.value, `r:${item.id}`, item.currency) : null,
+    refund_web_url: ok ? transferUrl(sender, item.value, `r:${item.id}`, item.currency, WEB) : null,
   };
 }
 
@@ -114,6 +128,7 @@ async function adminApi(request, env, action) {
       reviews: Array.isArray(data?.reviews) ? data.reviews : [],
       unidentified: Array.isArray(data?.unidentified) ? data.unidentified.map(unidentifiedForOwner) : [],
       dust: Number.isInteger(data?.dust) ? data.dust : 0,
+      ton_usd_rate: data?.ton_usd_rate && typeof data.ton_usd_rate === 'object' ? data.ton_usd_rate : null,
     }));
   }
 
@@ -182,7 +197,7 @@ const ADMIN_HTML = `<!doctype html>
 <body>
   <main>
     <h1>КАССА БУРМАЛДЫ</h1>
-    <p>TON отправляете вы сами из кошелька игры — по кнопке, с готовой суммой и комментарием. Отмечать ничего не нужно: касса сама видит перевод в блокчейне.</p>
+    <p>USDT отправляете вы сами из кошелька игры — по кнопке, с готовой суммой и комментарием. Отмечать ничего не нужно: касса сама видит перевод в блокчейне. На кошельке игры держите немного TON на комиссию сети (≈0,05 TON за перевод USDT).</p>
     <form id="login" class="row" hidden>
       <input id="token" type="password" autocomplete="current-password" placeholder="ADMIN_TOKEN" size="40" required>
       <button class="primary" type="submit">Войти</button>
@@ -191,11 +206,14 @@ const ADMIN_HTML = `<!doctype html>
       <div class="row"><button id="reload" type="button">Обновить</button><button id="logout" type="button">Выйти</button></div>
       <p id="msg" role="status"></p>
       <h2>Заявки на вывод</h2>
-      <p class="muted">«Открыть в Tonkeeper» — адрес, сумма и комментарий <code>w:…</code> уже вписаны. Не меняйте их: по комментарию касса узнаёт перевод и сама ставит «отправлено» (1–2 минуты).</p>
+      <p class="muted">«Открыть в Tonkeeper» — USDT, адрес, сумма к отправке (заявка минус комиссия сети, её платит игрок) и комментарий <code>w:…</code> уже вписаны. Проверьте в Tonkeeper, что это USDT и сумма та же; ничего не меняйте: по комментарию касса узнаёт перевод и сама ставит «отправлено» (1–2 минуты). Не открылось — «Через браузер». Заявки в TON (до перехода на USDT) отправляются в TON.</p>
       <div id="withdrawals"></div>
       <h2>Неопознанные переводы</h2>
-      <p class="muted">Пришли без платежа и не с кошелька игрока, или меньше минимума. Никому не зачисляются — только назад отправителю, с комментарием <code>r:…</code>. Деньги с биржи лучше сначала уточнить: возврат на адрес биржи может потеряться.</p>
+      <p class="muted">Пришли без платежа и не с кошелька игрока, или меньше минимума (1 USDT). Никому не зачисляются — только назад отправителю, в той же валюте (USDT — в USDT, TON — в TON), с комментарием <code>r:…</code>. Деньги с биржи лучше сначала уточнить: возврат на адрес биржи может потеряться.</p>
       <div id="unidentified"></div>
+      <h2>Курс TON</h2>
+      <p class="muted">Пополнения в TON зачисляются в USDT сразу, по последнему надёжному курсу TON/USD (два источника сошлись в пределах 2 %; касса обновляет его каждую минуту). Курс записывается у каждого перевода.</p>
+      <p id="tonRate"></p>
       <h2>Раунды на ручной разбор</h2>
       <p class="muted">У выигравшей песчинки нет хозяина — выплата не сделана. Выплатить вручную: в SQL-редакторе Supabase
         <code>SELECT sand_private.pay_round_manually(&lt;раунд&gt;, '&lt;id профиля&gt;');</code> (см. docs/account-setup.md).</p>
@@ -215,11 +233,13 @@ const ADMIN_JS = `'use strict';
   let token = '';
   try { token = sessionStorage.getItem(KEY) || ''; } catch (e) { token = ''; }
 
-  const ton = (nano) => {
-    const value = BigInt(nano || '0');
-    const whole = value / 1000000000n;
-    const fraction = (value % 1000000000n).toString().padStart(9, '0').replace(/0+$/, '');
-    return whole.toLocaleString('ru-RU') + (fraction ? ',' + fraction : '') + ' TON';
+  // Amounts come in the currency's own unit: micro-USDT (6 decimals) or nanoTON (9).
+  const money = (units, currency) => {
+    const digits = currency === 'TON' ? 9 : 6;
+    const one = 10n ** BigInt(digits);
+    const value = BigInt(units || '0');
+    const fraction = (value % one).toString().padStart(digits, '0').replace(/0+$/, '');
+    return (value / one).toLocaleString('ru-RU') + (fraction ? ',' + fraction : '') + ' ' + (currency === 'TON' ? 'TON' : 'USDT');
   };
   const ago = (ms) => {
     if (!Number.isFinite(ms) || ms < 0) return '—';
@@ -235,7 +255,7 @@ const ADMIN_JS = `'use strict';
     if (text != null) node.textContent = text;
     return node;
   };
-  const STATUS = { requested: 'ждём перевод в блокчейне', sent: 'отправлено', rejected: 'отклонено, TON вернулись' };
+  const STATUS = { requested: 'ждём перевод в блокчейне', sent: 'отправлено', rejected: 'отклонено, деньги вернулись' };
   const WHY = { unmatched: 'без платежа, кошелёк ни к кому не привязан', failed: 'ошибка при зачислении' };
   const why = (item) => (/^below minimum/.test(item.note || '') ? 'меньше минимума пополнения' : WHY[item.status] || item.note || '—');
   const NOTES = { 'winning grain has no owner': 'у выигравшей песчинки нет хозяина', 'winning grain not found': 'выигравшая песчинка не найдена' };
@@ -270,7 +290,8 @@ const ADMIN_JS = `'use strict';
   function withdrawalCard(item) {
     const card = el('div', 'card' + (item.status === 'requested' ? '' : ' done'));
     const top = el('div', 'row');
-    top.append(el('span', 'amount', ton(item.amount_nanoton)), el('span', 'status ' + item.status, STATUS[item.status] || item.status));
+    top.append(el('span', 'amount', money(item.amount_to_send || item.amount, item.currency)), el('span', 'status ' + item.status, STATUS[item.status] || item.status));
+    if (item.fee && item.fee !== '0') top.append(el('span', 'muted', 'к отправке; с баланса ' + money(item.amount, item.currency) + ', комиссия сети ' + money(item.fee, item.currency) + ' остаётся игре'));
     top.append(el('span', 'muted', 'заявка ' + ago(Date.now() - Date.parse(item.created_at)) + ' назад · ' + new Date(item.created_at).toLocaleString('ru-RU')));
     card.append(top);
     card.append(el('div', '', 'Ник: ' + item.nickname + ' · профиль ' + String(item.account_id).slice(0, 8)));
@@ -287,10 +308,17 @@ const ADMIN_JS = `'use strict';
         link.href = item.transfer_url;
         actions.append(link);
       }
+      if (item.transfer_web_url) {
+        const web = el('a', 'btn', 'Через браузер');
+        web.href = item.transfer_web_url;
+        web.target = '_blank';
+        web.rel = 'noopener noreferrer';
+        actions.append(web);
+      }
       const reject = el('button', 'danger', 'Отклонить');
       reject.type = 'button';
       reject.addEventListener('click', () => {
-        if (confirm('Отклонить заявку на ' + ton(item.amount_nanoton) + '? Деньги вернутся игроку на баланс. Если вы уже отправили TON — не отклоняйте.')) decide({ id: item.id }, [reject]);
+        if (confirm('Отклонить заявку на ' + money(item.amount, item.currency) + '? Вся сумма вернётся игроку на баланс (в USDT). Если вы уже отправили перевод — не отклоняйте.')) decide({ id: item.id }, [reject]);
       });
       actions.append(reject);
       card.append(actions);
@@ -301,7 +329,7 @@ const ADMIN_JS = `'use strict';
   function unidentifiedCard(item) {
     const card = el('div', 'card');
     const top = el('div', 'row');
-    top.append(el('span', 'amount', ton(item.value_nanoton)));
+    top.append(el('span', 'amount', money(item.value, item.currency)));
     top.append(el('span', 'muted', new Date(item.seen_at).toLocaleString('ru-RU') + ' · ' + why(item)));
     card.append(top);
     card.append(el('div', 'wallet', 'От: ' + (item.sender_friendly || 'отправитель не записан (перевод до 025)')));
@@ -311,6 +339,13 @@ const ADMIN_JS = `'use strict';
       link.href = item.refund_url;
       const actions = el('div', 'row');
       actions.append(link);
+      if (item.refund_web_url) {
+        const web = el('a', 'btn', 'Через браузер');
+        web.href = item.refund_web_url;
+        web.target = '_blank';
+        web.rel = 'noopener noreferrer';
+        actions.append(web);
+      }
       card.append(actions);
     }
     return card;
@@ -318,8 +353,8 @@ const ADMIN_JS = `'use strict';
 
   function reviewCard(item) {
     const card = el('div', 'card');
-    card.append(el('div', 'amount', 'Раунд #' + item.round_id + ' · приз ' + ton(item.winnings_nanoton)));
-    card.append(el('div', '', 'Песчинка #' + item.winner_grain + (item.nickname ? ' · ' + item.nickname : '') + ' · банк ' + ton(item.pot_nanoton) + ' · комиссия ' + ton(item.commission_nanoton)));
+    card.append(el('div', 'amount', 'Раунд #' + item.round_id + ' · приз ' + money(item.winnings, item.currency)));
+    card.append(el('div', '', 'Песчинка #' + item.winner_grain + (item.nickname ? ' · ' + item.nickname : '') + ' · банк ' + money(item.pot, item.currency) + ' · комиссия ' + money(item.commission, item.currency)));
     card.append(el('div', 'muted', 'Причина: ' + noteText(item.note)));
     return card;
   }
@@ -328,7 +363,7 @@ const ADMIN_JS = `'use strict';
     buttons.forEach((button) => { button.disabled = true; });
     try {
       await call('reject', body);
-      $('msg').textContent = 'Заявка отклонена, TON вернулись игроку.';
+      $('msg').textContent = 'Заявка отклонена, деньги вернулись игроку.';
       await load();
     } catch (error) {
       if (error.message !== 'token') $('msg').textContent = error.message;
@@ -345,8 +380,11 @@ const ADMIN_JS = `'use strict';
     const reviews = $('reviews');
     reviews.replaceChildren(...(data.reviews.length ? data.reviews.map(reviewCard) : [el('p', '', 'Нечего разбирать.')]));
     const strangers = $('unidentified');
-    const dust = data.dust > 0 ? [el('p', 'muted', 'И ещё мелких (меньше 0,01 TON): ' + data.dust + ' — возврат стоит дороже, их не трогаем.')] : [];
+    const dust = data.dust > 0 ? [el('p', 'muted', 'И ещё мелких (меньше 0,01 TON или 0,01 USDT): ' + data.dust + ' — возврат стоит дороже, их не трогаем.')] : [];
     strangers.replaceChildren(...(data.unidentified.length ? data.unidentified.map(unidentifiedCard) : [el('p', '', 'Таких нет.')]), ...dust);
+    const rate = data.ton_usd_rate;
+    $('tonRate').textContent = rate ? '1 TON = ' + String(rate.rate).replace('.', ',') + ' USDT · обновлён ' + new Date(rate.at).toLocaleString('ru-RU')
+      + (Array.isArray(rate.sources) ? ' · ' + rate.sources.join(', ') : '') : '—';
   }
 
   // While the page is open, it re-reads every 30 s: «отправлено» appears by itself.

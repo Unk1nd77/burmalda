@@ -186,7 +186,7 @@ footer .text-button { font-size: 12px; }
 .links.withdrawals li em { color: var(--muted); white-space: normal; }
 .links.withdrawals li em[data-status="sent"] { color: var(--green); }
 .links.withdrawals li em[data-status="rejected"] { color: var(--live); }
-.methods { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 10px; }
+.methods { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 8px; margin-bottom: 10px; }
 .method { min-height: 46px; background: var(--panel-2); color: var(--fg); border: 3px solid var(--line); font-weight: 700; cursor: pointer; }
 .method[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
 .rate-note { font-size: 12px; color: var(--muted); margin: 8px 0 0; }
