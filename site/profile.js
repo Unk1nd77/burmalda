@@ -14,7 +14,7 @@ const PENDING_MAX_MS = 15 * 60 * 1000;
 const TRANSFER_VALID_SECONDS = 600;
 const OAUTH_KEY = 'sand-jar:oauth';
 const TELEGRAM_WIDGET = 'https://telegram.org/js/telegram-widget.js?22';
-const VIA = { telegram: 'Telegram', ton: 'TON-кошелёк', google: 'Google' };
+const VIA = { telegram: 'Telegram', ton: 'Кошелёк', google: 'Google' };
 const REAUTH_TEXT = 'Чтобы привязать новый способ входа, войдите заново: выйдите из профиля и войдите снова — после входа на привязку есть 10 минут.';
 const LINK_ERRORS = {
   REAUTH_REQUIRED: REAUTH_TEXT,
@@ -724,7 +724,7 @@ export function createProfile({ client, api, config, say, signal, onChange }) {
     const can = withdrawableNow(), min = withdrawMin();
     if (!withdrawals.wallet) {
       $('withdrawBox').hidden = true;
-      $('withdrawStatus').textContent = 'USDT выводим только на TON-кошелёк профиля (сеть TON). Привяжите его ниже, в «Способах входа».';
+      $('withdrawStatus').textContent = 'Выигрыш выводим только на кошелёк профиля. Привяжите его ниже, в «Способах входа».';
       return;
     }
     if (can < min) {
