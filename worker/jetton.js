@@ -1,7 +1,8 @@
 import { Address, Cell, beginCell } from '@ton/core';
 
-// USDT on the TON network (migration 026): the jetton's master contract, its
-// messages, and the jetton wallets of the game and of players.
+// USDT on the TON network (migrations 026, 027): the jetton's master contract,
+// its messages, and the jetton wallets of the game and of players. Players may
+// top up in USDT (credited as TON); the game swaps it to TON (worker/stonfi.js).
 // USDT has 6 decimals: amounts are micro-USDT (1 USDT = 1 000 000).
 export const USDT_MASTER = 'EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs';
 export const USDT_MASTER_RAW = '0:b113a994b5024a16719f69139328eb759596c38a25f59028b146fecdc3621dfe';
@@ -52,16 +53,16 @@ function eitherPayload(slice) {
 
 // The body of a transfer_notification (TEP-74):
 //   transfer_notification#7362d09c query_id:uint64 amount:Coins sender:MsgAddress forward_payload:(Either Cell ^Cell)
-// -> { amount (bigint), sender (raw), comment } or null.
+// -> { queryId (bigint), amount (bigint), sender (raw), comment } or null.
 export function parseTransferNotification(bodyBase64) {
   try {
     const slice = Cell.fromBase64(bodyBase64).beginParse();
     if (slice.loadUint(32) !== OP_TRANSFER_NOTIFICATION) return null;
-    slice.loadUintBig(64);
+    const queryId = slice.loadUintBig(64);
     const amount = slice.loadCoins();
     const sender = slice.loadMaybeAddress();
     const comment = commentOf(eitherPayload(slice));
-    return { amount, sender: sender ? sender.toRawString() : null, comment };
+    return { queryId, amount, sender: sender ? sender.toRawString() : null, comment };
   } catch {
     return null;
   }
@@ -112,12 +113,45 @@ export function payloadComment(bocBase64) {
   }
 }
 
+// The first 32 bits (the op) of a forward payload cell (toncenter v3 gives it as a BOC), or null.
+export function payloadOp(bocBase64) {
+  if (typeof bocBase64 !== 'string' || !bocBase64) return null;
+  try {
+    const slice = Cell.fromBase64(bocBase64).beginParse();
+    return slice.remainingBits >= 32 ? slice.loadUint(32) : null;
+  } catch {
+    return null;
+  }
+}
+
+// A plain TON transfer's body: a text comment (op 0), as a BOC for TON Connect.
+export const commentBody = (comment) => beginCell().storeUint(0, 32).storeStringTail(comment).endCell().toBoc().toString('base64');
+
+// The game wallet's TON balance (nanoTON), from toncenter. Throws when it does not answer.
+export async function tonBalanceOf(env, address) {
+  const query = new URLSearchParams({ address });
+  const response = await fetch(`${TONCENTER_V2}/getAddressBalance?${query}`, { headers: toncenterHeaders(env), signal: AbortSignal.timeout(8000) });
+  const data = await response.json().catch(() => null);
+  if (!response.ok || data?.ok !== true || !/^\d{1,30}$/.test(String(data.result))) {
+    throw new Error(`toncenter getAddressBalance failed with HTTP ${response.status}`);
+  }
+  return BigInt(data.result);
+}
+
 // The jetton transfer the player's wallet sends to its own USDT jetton wallet:
 // `amount` micro-USDT to the game wallet, the excess TON back to the player,
 // the comment (the payment id) in the forward payload, which the game wallet
 // receives with the notification. Returned as a BOC for TON Connect.
+// Also the game's own USDT refunds (/admin): the same message from the game wallet.
 export function jettonTransferBody({ amount, destination, responseTo, comment, queryId = 0n }) {
   const payload = beginCell().storeUint(0, 32).storeStringTail(comment).endCell();
+  return jettonTransferCell({ amount, destination, responseTo, queryId, forwardTon: FORWARD_NANOTON, forwardPayload: payload })
+    .toBoc()
+    .toString('base64');
+}
+
+// TEP-74 transfer with any forward payload (a cell, kept in a reference).
+export function jettonTransferCell({ amount, destination, responseTo, queryId = 0n, forwardTon, forwardPayload }) {
   return beginCell()
     .storeUint(OP_TRANSFER, 32)
     .storeUint(queryId, 64)
@@ -125,12 +159,10 @@ export function jettonTransferBody({ amount, destination, responseTo, comment, q
     .storeAddress(Address.parse(destination))
     .storeAddress(Address.parse(responseTo))
     .storeBit(false) // no custom payload
-    .storeCoins(FORWARD_NANOTON)
+    .storeCoins(forwardTon)
     .storeBit(true) // the forward payload in a reference
-    .storeRef(payload)
-    .endCell()
-    .toBoc()
-    .toString('base64');
+    .storeRef(forwardPayload)
+    .endCell();
 }
 
 // The USDT jetton wallet of `owner`, asked of the USDT master itself

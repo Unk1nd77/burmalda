@@ -10,11 +10,11 @@ import { formatMoney, loadConfig, nano } from './ton.js';
 
 const $ = (id) => document.getElementById(id);
 // The pot: every grain in the jar counts at the round's grain price, in the
-// round's currency (USDT since migration 026; rounds before it were TON).
-let grainPriceMicro = 10000n;
-const currencyOf = (round) => (round?.currency === 'TON' ? 'TON' : 'USDT');
+// round's currency (TON; rounds of 026's time were USDT).
+let grainPriceNano = 8000000n;
+const currencyOf = (round) => (round?.currency === 'USDT' ? 'USDT' : 'TON');
 // The round's own price (migrations 013, 026) when the snapshot carries it, else the configured one.
-const potUnits = (round) => BigInt(round.grain_count) * (nano(String(round.grain_price ?? '')) ?? grainPriceMicro);
+const potUnits = (round) => BigInt(round.grain_count) * (nano(String(round.grain_price ?? '')) ?? grainPriceNano);
 const potText = (round) => formatMoney(potUnits(round), currencyOf(round));
 // The winner gets the pot minus the round's commission (migration 019; 10 % when unknown),
 // rounded the way the database rounds it.
@@ -168,7 +168,7 @@ function throwRow(grain) {
   if (!Number.isNaN(at.getTime())) li.title = at.toLocaleString('ru-RU');
   return li;
 }
-// «В прошлом раунде vovan228 забрал 4,5 USDT»: what the winner actually got (021), else the pot.
+// «В прошлом раунде vovan228 забрал 3,6 TON»: what the winner actually got (021), else the pot.
 const prizeText = (previous) => formatMoney(nano(previous.prize) ?? potUnits(previous), currencyOf(previous));
 function plateRow(previous) {
   const li = element('li', 'sys', '');
@@ -498,7 +498,7 @@ function initialize() {
       if (saved && /^\d+$/.test(saved)) store.watchId = Number(saved);
       await store.start();
       const config = await configLoad;
-      grainPriceMicro = nano(config.grain_price_micro) ?? grainPriceMicro;
+      grainPriceNano = nano(config.grain_price_nanoton) ?? grainPriceNano;
       if (snapshot) render(snapshot);
       // The profile decides whose grains and money this session spends.
       if (!profile) {

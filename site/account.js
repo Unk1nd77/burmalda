@@ -1,6 +1,6 @@
 // TON wallet through TON Connect, loaded only when a wallet is actually needed:
 // signing in with it, linking it to the profile, or paying a top-up from it
-// (the only way to top up, in USDT or TON: the wallet gets the message ready,
+// (the only way to top up, in TON or USDT: the wallet gets the message ready,
 // the player only confirms).
 // The wallet signs a ton_proof over a server challenge; the Worker verifies it
 // and signs this session in to the wallet's profile (or links the wallet).
@@ -116,15 +116,6 @@ export function createTonConnect({ api, showToast, onSignedIn }) {
     // The connected wallet's address (raw 0:<hex>), for a USDT top-up's jetton transfer.
     address: () => ui?.wallet?.account?.address ?? null,
     send: (transaction) => ui.sendTransaction(transaction),
-    // The connected wallet as TON Connect sees it (name, app, features, account) — the gasless test page.
-    wallet: () => ui?.wallet ?? null,
-    // Loads TON Connect and restores a wallet connected earlier in this browser, without opening any window.
-    async restore() {
-      try { await load(); } catch { return null; }
-      return ui.wallet ?? null;
-    },
-    // Signs without broadcasting (TON Connect signMessage; the wallet must declare SignMessage).
-    signMessage: (request) => ui.signMessage(request),
     async disconnect() {
       if (ready) await load().then((loaded) => loaded.wallet && loaded.disconnect()).catch(() => {});
     },

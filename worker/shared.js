@@ -127,7 +127,7 @@ export const formatTon = (nano) => {
   return `${text.slice(0, -9)}.${text.slice(-9)}`.replace(/\.?0+$/, '');
 };
 
-// micro-USDT (bigint) -> "4.5" (migration 026: the game's money is USDT, 6 decimals).
+// micro-USDT (bigint) -> "4.5" (USDT top-ups and the game wallet's USDT, 6 decimals).
 export const formatUsdt = (micro) => {
   const text = micro.toString().padStart(7, '0');
   return `${text.slice(0, -6)}.${text.slice(-6)}`.replace(/\.?0+$/, '');
@@ -150,23 +150,36 @@ export const grainsWord = (count) => {
   return n10 === 1 && n100 !== 11 ? 'песчинка' : n10 >= 2 && n10 <= 4 && (n100 < 10 || n100 >= 20) ? 'песчинки' : 'песчинок';
 };
 
-// Price of one grain in micro-USDT (GRAIN_PRICE_MICRO, what the page shows; the
-// database charges its own, sand_private.settings.grain_price_micro), or null.
-export const grainPrice = (env) => positiveBigInt(env.GRAIN_PRICE_MICRO, 10n ** 7n);
+// Price of one grain in nanoTON (GRAIN_PRICE_NANOTON, what the page shows; the
+// database charges its own, sand_private.settings.grain_price_nanoton, migration 027), or null.
+export const grainPrice = (env) => positiveBigInt(env.GRAIN_PRICE_NANOTON, 10n ** 10n);
 
-// Smallest top-up, in micro-USDT of value: 1 USDT unless TOPUP_MIN_MICRO says otherwise.
-export const topupMinimum = (env) => setting(env.TOPUP_MIN_MICRO, 1000000n);
+// Smallest top-up, nanoTON: 0.5 TON unless TOPUP_MIN_NANOTON says otherwise. A USDT
+// top-up must be worth it at the rate. The database checks its own (027).
+export const topupMinimum = (env) => setting(env.TOPUP_MIN_NANOTON, 500000000n);
 
-// Largest top-up, micro-USDT: 15 000 USDT (≈ the old 10 000 TON) unless TOPUP_MAX_MICRO says otherwise.
-export const topupMaximum = (env) => setting(env.TOPUP_MAX_MICRO, 15000000000n);
-
-// A TON top-up: at least TOPUP_MIN_NANOTON (0.1 TON) and at most 10 000 TON;
-// what counts is its USDT value at the rate (≥ the minimum above).
-export const tonTopupFloor = (env) => setting(env.TOPUP_MIN_NANOTON, 100000000n);
+// Largest TON top-up: 10 000 TON; largest USDT top-up: 100 000 USDT.
 export const TON_TOPUP_MAX_NANOTON = 10n ** 13n;
+export const USDT_TOPUP_MAX_MICRO = 10n ** 11n;
 
-// Smallest withdrawal: 1 USDT unless WITHDRAW_MIN_MICRO says otherwise; null when broken.
-export const withdrawMinimum = (env) => setting(env.WITHDRAW_MIN_MICRO, 1000000n);
+// Smallest withdrawal: 0.1 TON unless WITHDRAW_MIN_NANOTON says otherwise; null when broken.
+export const withdrawMinimum = (env) => setting(env.WITHDRAW_MIN_NANOTON, 100000000n);
+
+// A TON/USD rate ("1.34", USD per TON, up to 12 decimals) -> millionths (bigint), or null.
+export const rateMillionths = (rate) => (/^\d{1,3}(\.\d{1,12})?$/.test(String(rate ?? ''))
+  ? BigInt(Math.round(Number(rate) * 1e6)) || null : null);
+
+// micro-USDT -> nanoTON at a rate (USD per TON), rounded down — as the database credits it.
+export const usdtToNano = (micro, rate) => {
+  const r = rateMillionths(rate);
+  return r ? (micro * 1000000000n) / r : null;
+};
+
+// nanoTON -> the micro-USDT worth at least that much at a rate (rounded up).
+export const nanoToUsdtCeil = (nano, rate) => {
+  const r = rateMillionths(rate);
+  return r ? (nano * r + 999999999n) / 1000000000n : null;
+};
 
 // The game wallet that receives TON and USDT, or null when payments are off.
 export function tonWallet(env) {
@@ -212,7 +225,9 @@ const REFUSALS = {
   NOT_LINKED: 'Этот способ входа не привязан.',
   TELEGRAM_LOGIN_REUSED: 'Эти данные Telegram уже использованы. Войдите через Telegram ещё раз.',
   INVALID_TELEGRAM_LOGIN: 'Telegram не подтвердил вход. Войдите ещё раз.',
-  WALLET_REQUIRED: 'Сначала привяжите TON-кошелёк — USDT выводим только на него.',
+  WALLET_REQUIRED: 'Сначала привяжите TON-кошелёк — выводим только на него.',
+  NOTHING_TO_SWAP: 'Для этой выплаты обменивать нечего.',
+  SWAP_PENDING: 'Обмен уже отправлен — ждём блокчейн (до 15 минут).',
   NOT_WITHDRAWABLE: 'Вывести можно только выигрыш.',
   AMOUNT_TOO_SMALL: 'Сумма меньше минимума для вывода.',
   WITHDRAWAL_DECIDED: 'Эта заявка уже обработана.',

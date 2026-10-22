@@ -1,9 +1,9 @@
 // Player profile: sign-in (Telegram, TON wallet, Google), nickname, the one
-// balance (USDT on the TON network since migration 026) and its top-ups. The balance lives in the database; this module
+// balance (TON, again since migration 027) and its top-ups (TON, USDT credited as TON, Stars). The balance lives in the database; this module
 // shows it and asks the Worker to change it. Nothing here is rendered as HTML.
 import { SUPABASE_BROWSER_URL, SUPABASE_PUBLISHABLE_KEY } from './supabase-config.js';
 import { createTonConnect } from './account.js';
-import { MICRO, formatMoney, formatTon, formatUsdt, micro, nano, parseTon, parseUsdt } from './ton.js';
+import { NANO, formatMoney, formatTon, formatUsdt, micro, nano, parseTon, parseUsdt } from './ton.js';
 import { grainsWord } from './shop.js';
 
 const $ = (id) => document.getElementById(id);
@@ -22,10 +22,12 @@ const LINK_ERRORS = {
 };
 const CONFIRM_MS = 4000;
 const WITHDRAW_STATUS = { requested: 'ждёт отправки', sent: 'отправлено', rejected: 'отклонено, деньги вернулись на баланс' };
-const WITHDRAW_MIN_FALLBACK = 1000000n;
-const TOPUP_MAX_FALLBACK = 15000000000n;
-// Test coins (migrations 022, 026): at most 10 USDT at a time.
-const TEST_TOPUP_MAX = 10n * MICRO;
+const PAYOUT_STATUS = { requested: 'ждёт отправки на ваш кошелёк', sent: 'выплачено', rejected: 'отменено, приз на балансе' };
+const WITHDRAW_MIN_FALLBACK = 100000000n;
+const WITHDRAW_FEE_FALLBACK = 10000000n;
+// Test coins (migrations 022, 027): at most 10 TON at a time.
+const TEST_TOPUP_MAX = 10n * NANO;
+const TEST_AMOUNTS = ['500000000', '1000000000', '5000000000'];
 const GAS_TEXT = 'Нужно немного TON на комиссию сети — до 0,05 TON, лишнее вернётся.';
 
 // What a player types ("0,5", "2", "1.25") -> nanoTON / micro-USDT, or null (site/ton.js).
@@ -60,25 +62,31 @@ const letter = (nick) => (Array.from(String(nick ?? '').replace(/^@/, ''))[0] ||
 // `say` writes a line into the bank chat (app.js), where the game talks to the player.
 export function createProfile({ client, api, config, say, signal, onChange }) {
   let profile = null; // null while unknown, { signed_in: false } for a guest
-  let method = 'usdt', amount = null, waiting = null, pollTimer = null, busy = false;
+  let method = 'ton', amount = null, waiting = null, pollTimer = null, busy = false;
   // «Вывод» (migration 019): what the server said last, and a request that got
   // no clear answer (sent again with the same id, so it is never taken twice).
   let withdrawals = null, withdrawPending = null, withdrawBusy = false, withdrawalsLoading = null;
 
   const signedIn = () => profile?.signed_in === true;
-  // micro-USDT
-  const balance = () => (signedIn() ? micro(profile.usdt_balance) ?? 0n : 0n);
+  // nanoTON
+  const balance = () => (signedIn() ? nano(profile.ton_balance) ?? 0n : 0n);
   const grainBalance = () => (profile == null ? null : signedIn() ? profile.grain_balance ?? 0 : 0);
   const starsConfig = () => config.topup?.stars ?? null;
-  const tonTopup = () => (testMode() ? null : config.topup?.ton ?? null);
-  const usdtTopup = () => config.topup?.usdt ?? null;
+  const tonTopup = () => config.topup?.ton ?? null;
+  // USDT only for real money: no USDT in test mode.
+  const usdtTopup = () => (testMode() ? null : config.topup?.usdt ?? null);
+  // micro-USDT -> nanoTON at the rate the Worker gave (USD per TON), as the database credits it (rounded down).
+  const usdtWorth = (value) => {
+    const rate = Math.round(Number(usdtTopup()?.rate) * 1e6);
+    return rate > 0 ? (value * 1000000000n) / BigInt(rate) : null;
+  };
 
   const ton = createTonConnect({ api, showToast: say, onSignedIn: (next, linked) => signedInWith(next, linked ? 'link' : 'signin', 'ton') });
 
   function renderHeader() {
     const nick = signedIn() ? profile.nickname : null;
     $('balanceChip').hidden = !signedIn();
-    $('usdtBalance').textContent = formatUsdt(balance());
+    $('tonBalance').textContent = formatTon(balance());
     $('profileNick').textContent = nick ?? 'Войти';
     $('profileAvatar').textContent = letter(nick);
   }
@@ -141,24 +149,27 @@ export function createProfile({ client, api, config, say, signal, onChange }) {
     $('topupButton').textContent = `ПОПОЛНИТЬ НА ${label}`.toUpperCase();
   }
 
-  // Grains a USDT amount buys, when it buys whole grains at the price (else null).
+  // Grains a TON amount buys, when it buys whole grains at the price (else null).
   function wholeGrains(gets) {
-    const price = micro(config.grain_price_micro);
+    const price = nano(config.grain_price_nanoton);
     return price && gets > 0n && gets % price === 0n ? Number(gets / price) : null;
   }
 
-  // USDT or TON top-up: the player gives only the amount (owner, 17.10). The
-  // limits the Worker serves; test coins are at most 10 USDT.
+  // TON or USDT top-up: the player gives only the amount (owner, 17.10). The
+  // limits the Worker serves; test coins are at most 10 TON.
   function limits() {
-    if (method === 'ton') {
-      return { min: nano(tonTopup()?.min_nanoton) ?? 1n, max: nano(tonTopup()?.max_nanoton) ?? 10n ** 13n };
+    if (method === 'usdt') {
+      return { min: micro(usdtTopup()?.min_micro) ?? 1n, max: micro(usdtTopup()?.max_micro) ?? 10n ** 11n };
     }
-    const min = micro(usdtTopup()?.min_micro) ?? (testMode() ? 10000n : MICRO);
-    const max = micro(usdtTopup()?.max_micro) ?? TOPUP_MAX_FALLBACK;
-    return { min, max: testMode() && max > TEST_TOPUP_MAX ? TEST_TOPUP_MAX : max };
+    if (testMode()) return { min: nano(config.grain_price_nanoton) ?? 1n, max: TEST_TOPUP_MAX };
+    return { min: nano(tonTopup()?.min_nanoton) ?? 500000000n, max: nano(tonTopup()?.max_nanoton) ?? 10n ** 13n };
   }
-  const typed = (text) => (method === 'ton' ? parseTon(text) : parseUsdt(text));
-  const shown = (value) => (method === 'ton' ? `${formatTon(value, { max: 9 })} TON` : `${formatUsdt(value, { max: 6 })} USDT`);
+  const typed = (text) => (method === 'usdt' ? parseUsdt(text) : parseTon(text));
+  const approx = (value) => {
+    const worth = usdtWorth(value);
+    return worth == null ? '' : ` ≈ ${formatTon(worth)} TON`;
+  };
+  const shown = (value) => (method === 'usdt' ? `${formatUsdt(value, { max: 6 })} USDT` : `${formatTon(value, { max: 9 })} TON`);
 
   function topupLabel(text) {
     $('topupButton').disabled = true;
@@ -180,8 +191,9 @@ export function createProfile({ client, api, config, say, signal, onChange }) {
       amount = value.toString();
       testGets = value;
       $('topupButton').disabled = false;
-      $('topupButton').textContent = `ПОПОЛНИТЬ НА ${shown(value)}${testMode() ? ' (ТЕСТ)' : ''}`;
+      $('topupButton').textContent = `ПОПОЛНИТЬ НА ${shown(value)}${method === 'usdt' ? ` (${approx(value).trim()})` : ''}${testMode() ? ' (ТЕСТ)' : ''}`;
     }
+    if (method === 'usdt') usdtNote(value != null && value > 0n ? value : null);
   }
 
   function renderAmounts() {
@@ -189,35 +201,35 @@ export function createProfile({ client, api, config, say, signal, onChange }) {
     box.replaceChildren();
     amount = null;
     const test = testMode();
-    if (method === 'ton' && !tonTopup()) method = 'usdt';
+    if (method === 'usdt' && !usdtTopup()) method = 'ton';
     const typedMethod = method !== 'stars';
     topupLabel(typedMethod ? 'ВВЕДИТЕ СУММУ' : 'ВЫБЕРИТЕ СУММУ');
-    for (const [id, name] of [['methodUsdt', 'usdt'], ['methodTon', 'ton'], ['methodStars', 'stars']]) {
+    for (const [id, name] of [['methodTon', 'ton'], ['methodUsdt', 'usdt'], ['methodStars', 'stars']]) {
       $(id).setAttribute('aria-pressed', String(method === name));
     }
-    // TON top-ups are real transfers only: no TON method in test mode.
-    $('methodTon').hidden = !tonTopup();
-    $('topupAmountRow').hidden = !(typedMethod && (method === 'ton' ? tonTopup() : usdtTopup() || test));
-    $('topupAmountLabel').textContent = method === 'ton' ? 'Сумма, TON' : 'Сумма, USDT';
-    $('topupAmount').placeholder = method === 'ton' ? '1' : '5';
+    // USDT is real money only: no USDT method in test mode (test coins are TON).
+    $('methodUsdt').hidden = !usdtTopup();
+    $('topupAmountRow').hidden = !(typedMethod && (method === 'usdt' ? usdtTopup() : tonTopup() || test));
+    $('topupAmountLabel').textContent = method === 'usdt' ? 'Сумма, USDT' : 'Сумма, TON';
+    $('topupAmount').placeholder = method === 'usdt' ? '5' : '1';
     $('topupAmount').value = '';
     $('topupAmount').disabled = Boolean(waiting);
 
     // Test mode (dev site until launch): like the prototype, the packs are there even
     // without the bot, and a star is a grain at the grain price.
-    const stars = starsConfig() ?? (test ? { amounts: config.packs ?? [10, 50, 100], star_price_micro: config.grain_price_micro } : null);
-    const quick = method === 'ton'
-      ? (tonTopup()?.amounts_nanoton ?? []).map((value) => ({ value, big: formatTon(value), unit: 'TON', note: 'в USDT по курсу' }))
-      : (usdtTopup()?.amounts_micro ?? (test ? ['1000000', '5000000', '10000000'] : []))
-        .map((value) => ({ value, big: formatUsdt(value), unit: 'USDT', note: test ? 'тест' : 'с кошелька' }));
+    const stars = starsConfig() ?? (test ? { amounts: config.packs ?? [10, 50, 100], star_price_nanoton: config.grain_price_nanoton } : null);
+    const quick = method === 'usdt'
+      ? (usdtTopup()?.amounts_micro ?? []).map((value) => ({ value, big: formatUsdt(value), unit: 'USDT', note: approx(BigInt(value)).trim() || 'в TON по курсу' }))
+      : (tonTopup()?.amounts_nanoton ?? (test ? TEST_AMOUNTS : []))
+        .map((value) => ({ value, big: formatTon(value), unit: 'TON', note: test ? 'тест' : 'с кошелька' }));
     const options = method !== 'stars' ? quick
       : (stars?.amounts ?? []).map((stars_) => {
-        const gets = BigInt(stars_) * (micro(stars.star_price_micro) ?? 0n);
-        // Stars top up the USDT balance; when that is whole grains, the pack says so (1 ⭐ = 1 песчинка).
+        const gets = BigInt(stars_) * (nano(stars.star_price_nanoton) ?? 0n);
+        // Stars top up the TON balance; when that is whole grains, the pack says so (1 ⭐ = 1 песчинка).
         const grains = wholeGrains(gets);
         return grains
           ? { value: stars_, gets, label: `${grains} ${grainsWord(grains)}`, big: String(grains), unit: grainsWord(grains), note: `${stars_} ⭐` }
-          : { value: stars_, gets, label: `${formatUsdt(gets)} USDT`, big: String(stars_), unit: 'звёзд', note: `≈ ${formatUsdt(gets)} USDT` };
+          : { value: stars_, gets, label: `${formatTon(gets)} TON`, big: String(stars_), unit: 'звёзд', note: `≈ ${formatTon(gets)} TON` };
       });
     for (const option of options) {
       const button = document.createElement('button');
@@ -233,7 +245,7 @@ export function createProfile({ client, api, config, say, signal, onChange }) {
         // A quick button only fills the field: one amount, one place.
         button.dataset.units = String(option.value);
         button.addEventListener('click', () => {
-          $('topupAmount').value = (method === 'ton' ? formatTon(option.value, { max: 9 }) : formatUsdt(option.value, { max: 6 }))
+          $('topupAmount').value = (method === 'usdt' ? formatUsdt(option.value, { max: 6 }) : formatTon(option.value, { max: 9 }))
             .replace(/[\s\u00A0\u202F]/g, '');
           amountChanged();
         });
@@ -250,19 +262,28 @@ export function createProfile({ client, api, config, say, signal, onChange }) {
     if (test) {
       $('rateNote').textContent = 'Тест: деньги ненастоящие, баланс пополнится сразу. Перед запуском всё тестовое сотрём.';
     } else if (method === 'usdt') {
-      $('rateNote').textContent = usdtTopup()
-        ? `USDT в сети TON, от ${formatUsdt(usdtTopup().min_micro)} USDT. Кошелёк откроется с готовой суммой — останется только подтвердить. ${GAS_TEXT}`
-        : 'Пополнение с кошелька пока не настроено.';
+      usdtNote(null);
     } else if (method === 'ton') {
-      $('rateNote').textContent = `Баланс в USDT: TON зачислим сразу по текущему курсу TON/USD, минимум — на ${formatUsdt(tonTopup().min_micro)} USDT. Кошелёк откроется с готовой суммой.`;
+      $('rateNote').textContent = tonTopup()
+        ? `TON с подключённого кошелька, от ${formatTon(tonTopup().min_nanoton)} TON. Кошелёк откроется с готовой суммой — останется только подтвердить.`
+        : 'Пополнение с кошелька пока не настроено.';
     } else {
-      const rate = micro(starsConfig()?.star_price_micro);
+      const rate = nano(starsConfig()?.star_price_nanoton);
       $('rateNote').textContent = !starsConfig()
         ? 'Оплата звёздами Telegram пока не подключена.'
         : wholeGrains(rate) === 1
-          ? `1 ⭐ = 1 песчинка (${formatUsdt(rate, { max: 6 })} USDT). Звёзды списываются в Telegram, баланс пополняется в USDT.`
-          : `Курс: 1 звезда = ${formatUsdt(rate, { max: 6 })} USDT. Звёзды списываются в Telegram, баланс пополняется в USDT.`;
+          ? `1 ⭐ = 1 песчинка (${formatTon(rate, { max: 9 })} TON). Звёзды списываются в Telegram, баланс пополняется в TON.`
+          : `Курс: 1 звезда = ${formatTon(rate, { max: 9 })} TON. Звёзды списываются в Telegram, баланс пополняется в TON.`;
     }
+  }
+
+  // «USDT → зачислим в TON по курсу ≈ X TON»: for the typed amount, else for 1 USDT.
+  function usdtNote(value) {
+    const top = usdtTopup();
+    if (!top) { $('rateNote').textContent = 'Пополнение в USDT пока не настроено.'; return; }
+    const worth = usdtWorth(value ?? 1000000n);
+    $('rateNote').textContent = `USDT (сеть TON) → зачислим в TON по курсу ≈ ${worth == null ? '?' : formatTon(worth)} TON`
+      + `${value == null ? ' за 1 USDT' : ''} (по курсу в момент поступления). От ${formatUsdt(top.min_micro)} USDT. ${GAS_TEXT}`;
   }
 
   function renderDialog() {
@@ -297,11 +318,11 @@ export function createProfile({ client, api, config, say, signal, onChange }) {
 
   // Balances changed elsewhere (a purchase, a throw, a poll). A balance that
   // grew while a top-up is awaited means the payment arrived.
-  function setBalances({ usdt_balance: value, grain_balance: grains }) {
+  function setBalances({ ton_balance: value, grain_balance: grains }) {
     if (!signedIn()) return;
     const before = balance();
     const next = { ...profile };
-    if (micro(value) != null) next.usdt_balance = value;
+    if (nano(value) != null) next.ton_balance = value;
     if (Number.isInteger(grains) && grains >= 0) next.grain_balance = grains;
     apply(next);
     const grew = balance() - before;
@@ -311,8 +332,8 @@ export function createProfile({ client, api, config, say, signal, onChange }) {
       waiting = null;
       stopPolling();
       $('topupAmount').disabled = false;
-      $('topupStatus').textContent = `Готово: +${formatUsdt(grew)} USDT`;
-      say(`Баланс пополнен на ${formatUsdt(grew)} USDT`);
+      $('topupStatus').textContent = `Готово: +${formatTon(grew, { max: 9 })} TON`;
+      say(`Баланс пополнен на ${formatTon(grew, { max: 9 })} TON`);
       signal('topup');
       setTimeout(() => { if ($('profileModal').open) $('profileModal').close(); }, 700);
     }
@@ -578,9 +599,10 @@ export function createProfile({ client, api, config, say, signal, onChange }) {
   // Only through a connected wallet (TON Connect): connect first if needed, then
   // the wallet opens with everything filled in — the player only confirms.
   // Nothing is shown to copy, nothing is typed by hand.
-  // USDT: one message to the player's own USDT jetton wallet (the Worker builds
-  // it: amount, the game wallet, the payment id as the comment; ~0.05 TON for
-  // the network, the unused part comes back). TON: a plain transfer with the comment.
+  // TON: a plain transfer with the comment. USDT: one message to the player's
+  // own USDT jetton wallet (the Worker builds it: amount, the game wallet, the
+  // payment id as the comment; ~0.05 TON for the network, the unused part comes
+  // back); credited as TON at the rate when it arrives.
   async function topupFromWallet() {
     $('topupButton').textContent = 'ПОДКЛЮЧИТЕ КОШЕЛЁК…';
     if (!await ton.ensureWallet()) throw new Error('Кошелёк не подключён. Жмите «Пополнить» ещё раз.');
@@ -601,8 +623,8 @@ export function createProfile({ client, api, config, say, signal, onChange }) {
     }
     $('topupButton').textContent = 'ЖДЁМ ПЕРЕВОД…';
     awaitPayment(method === 'usdt'
-      ? 'Перевод ушёл. Ждём зачисления — обычно пара минут, окно закроется само.'
-      : `Перевод ушёл (≈ ${formatUsdt(payment.worth_micro)} USDT по курсу сейчас). Ждём зачисления — обычно пара минут.`);
+      ? `Перевод ушёл (≈ ${formatTon(payment.worth_nanoton)} TON по курсу сейчас). Ждём зачисления — обычно пара минут.`
+      : 'Перевод ушёл. Ждём зачисления — обычно пара минут, окно закроется само.');
   }
 
   async function topupWithStars() {
@@ -620,12 +642,12 @@ export function createProfile({ client, api, config, say, signal, onChange }) {
     $('topupButton').disabled = true;
     $('topupButton').textContent = method !== 'stars' ? 'ЖДЁМ ПЕРЕВОД…' : 'ОПЛАТА ЗВЁЗДАМИ…';
     try {
-      const result = await api('/api/test-coins', { request_id: testPending, amount_micro: String(testGets) });
+      const result = await api('/api/test-coins', { request_id: testPending, amount_nanoton: String(testGets) });
       testPending = null;
-      setBalances({ usdt_balance: result.usdt_balance });
-      // As in the prototype: «Готово: +5 USDT», the chat line, and the dialog closes.
-      $('topupStatus').textContent = `Готово: +${formatUsdt(result.credited_micro)} USDT`;
-      say(`Баланс пополнен на ${formatUsdt(result.credited_micro)} USDT (тест)`);
+      setBalances({ ton_balance: result.ton_balance });
+      // As in the prototype: «Готово: +5 TON», the chat line, and the dialog closes.
+      $('topupStatus').textContent = `Готово: +${formatTon(result.credited_nanoton, { max: 9 })} TON`;
+      say(`Баланс пополнен на ${formatTon(result.credited_nanoton, { max: 9 })} TON (тест)`);
       renderDialog();
       signal('topup');
       setTimeout(() => { if ($('profileModal').open) $('profileModal').close(); }, 700);
@@ -666,23 +688,24 @@ export function createProfile({ client, api, config, say, signal, onChange }) {
     }
   }
 
-  // ---- withdrawal of winnings (migration 019): a request the owner sends by hand
+  // ---- withdrawal of winnings (migrations 019, 027): a request the owner confirms in /admin
 
-  function withdrawMin() { return micro(withdrawals?.min_micro) ?? WITHDRAW_MIN_FALLBACK; }
-  function withdrawableNow() { return micro(withdrawals?.withdrawable_micro) ?? 0n; }
-  // The network fee taken from every withdrawal (026): the database's, else /api/config's.
-  function withdrawFee() { return micro(withdrawals?.fee_micro) ?? micro(config.withdraw?.fee_micro) ?? 100000n; }
-  // «К получению: X USDT (комиссия сети 0,1 USDT)» under the amount, as it is typed.
+  function withdrawMin() { return nano(withdrawals?.min_nanoton) ?? nano(config.withdraw?.min_nanoton) ?? WITHDRAW_MIN_FALLBACK; }
+  function withdrawableNow() { return nano(withdrawals?.withdrawable_nanoton) ?? 0n; }
+  // The network fee taken from every withdrawal (027): the database's, else /api/config's.
+  function withdrawFee() { return nano(withdrawals?.fee_nanoton) ?? nano(config.withdraw?.fee_nanoton) ?? WITHDRAW_FEE_FALLBACK; }
+  const tonShown = (value) => formatTon(value, { max: 9 });
+  // «К получению: X TON (комиссия сети 0,01 TON)» under the amount, as it is typed.
   function withdrawGetsChanged() {
-    const value = parseUsdt($('withdrawAmount').value), fee = withdrawFee();
+    const value = parseTon($('withdrawAmount').value), fee = withdrawFee();
     $('withdrawGets').textContent = value != null && value > fee
-      ? `К получению: ${formatUsdt(value - fee, { max: 6 })} USDT (комиссия сети ${formatUsdt(fee, { max: 6 })} USDT)`
-      : `Комиссия сети ${formatUsdt(fee, { max: 6 })} USDT вычитается из суммы.`;
+      ? `К получению: ${tonShown(value - fee)} TON (комиссия сети ${tonShown(fee)} TON)`
+      : `Комиссия сети ${tonShown(fee)} TON вычитается из суммы.`;
   }
   function shortWallet(wallet) { return wallet.length > 12 ? `${wallet.slice(0, 6)}…${wallet.slice(-4)}` : wallet; }
 
   function renderWithdrawals() {
-    $('withdrawable').textContent = formatUsdt(withdrawableNow(), { max: 6 });
+    $('withdrawable').textContent = tonShown(withdrawableNow());
     const items = Array.isArray(withdrawals?.items) ? withdrawals.items : [];
     const list = $('withdrawList');
     list.hidden = items.length === 0;
@@ -690,10 +713,17 @@ export function createProfile({ client, api, config, say, signal, onChange }) {
       const row = document.createElement('li');
       const what = document.createElement('span');
       const when = new Date(item.created_at);
-      what.textContent = `${formatMoney(item.amount, item.currency, { max: 9 })}${item.fee && item.fee !== '0' ? ` (к получению ${formatMoney(item.amount_to_send, item.currency, { max: 9 })})` : ''}${Number.isNaN(when.getTime()) ? '' : ` · ${when.toLocaleDateString('ru-RU')}`}`;
+      const date = Number.isNaN(when.getTime()) ? '' : ` · ${when.toLocaleDateString('ru-RU')}`;
+      const gets = item.fee && item.fee !== '0' ? ` (к получению ${formatMoney(item.amount_to_send, item.currency, { max: 9 })})` : '';
+      // A round prize sent to the wallet by the game; a USDT request of 026's time in its real terms.
+      if (item.kind === 'payout') what.textContent = `Выигрыш раунда ${item.round_id} — выплата ${formatMoney(item.amount_to_send, item.currency, { max: 9 })}${date}`;
+      else if (item.currency === 'USDT' && nano(item.paid_ton)) what.textContent = `${formatMoney(item.amount, 'USDT', { max: 6 })} — выплачено ${formatTon(item.paid_ton, { max: 9 })} TON${date}`;
+      else if (item.currency === 'USDT') what.textContent = `${formatMoney(item.amount, 'USDT', { max: 6 })} (до перехода на TON)${date}`;
+      else what.textContent = `${formatMoney(item.amount, item.currency, { max: 9 })}${gets}${date}`;
       const status = document.createElement('em');
       status.dataset.status = item.status;
-      status.textContent = WITHDRAW_STATUS[item.status] ?? item.status;
+      status.textContent = (item.kind === 'payout' ? PAYOUT_STATUS : WITHDRAW_STATUS)[item.status] ?? item.status;
+      if (item.currency === 'USDT' && item.status === 'rejected') status.textContent = 'отклонено, деньги вернулись на баланс (в TON)';
       row.append(what, status);
       return row;
     }));
@@ -705,7 +735,7 @@ export function createProfile({ client, api, config, say, signal, onChange }) {
     withdrawalsLoading ??= (async () => {
       try {
         const next = await api('/api/account/withdrawals');
-        if (signedIn() && next && typeof next === 'object' && micro(next.withdrawable_micro) != null) withdrawals = next;
+        if (signedIn() && next && typeof next === 'object' && nano(next.withdrawable_nanoton) != null) withdrawals = next;
       } catch { /* the row keeps what it showed; the server decides anyway */ }
       finally { withdrawalsLoading = null; }
       renderWithdrawals();
@@ -729,11 +759,11 @@ export function createProfile({ client, api, config, say, signal, onChange }) {
     }
     if (can < min) {
       $('withdrawBox').hidden = true;
-      $('withdrawStatus').textContent = `Вывести можно только выигрыш, от ${formatUsdt(min, { max: 6 })} USDT. Сейчас доступно ${formatUsdt(can, { max: 6 })} USDT.`;
+      $('withdrawStatus').textContent = `Вывести можно только выигрыш, от ${tonShown(min)} TON. Сейчас доступно ${tonShown(can)} TON.`;
       return;
     }
-    $('withdrawNote').textContent = `USDT в сети TON на кошелёк ${shortWallet(withdrawals.wallet)}, от ${formatUsdt(min, { max: 6 })} до ${formatUsdt(can, { max: 6 })} USDT. Сумма сразу уходит с баланса; из неё вычитается комиссия сети ${formatUsdt(withdrawFee(), { max: 6 })} USDT.`;
-    $('withdrawAmount').value = formatUsdt(can, { max: 6 }).replace(/[\s\u00A0\u202F]/g, '');
+    $('withdrawNote').textContent = `TON на кошелёк ${shortWallet(withdrawals.wallet)}, от ${tonShown(min)} до ${tonShown(can)} TON. Сумма сразу уходит с баланса; из неё вычитается комиссия сети ${tonShown(withdrawFee())} TON.`;
+    $('withdrawAmount').value = tonShown(can).replace(/[\s\u00A0\u202F]/g, '');
     withdrawGetsChanged();
     $('withdrawBox').hidden = false;
     $('withdrawAmount').focus();
@@ -741,18 +771,18 @@ export function createProfile({ client, api, config, say, signal, onChange }) {
 
   async function submitWithdraw() {
     if (withdrawBusy) return;
-    const value = parseUsdt($('withdrawAmount').value);
+    const value = parseTon($('withdrawAmount').value);
     const can = withdrawableNow(), min = withdrawMin();
     if (value == null || value <= 0n) {
-      $('withdrawStatus').textContent = 'Введите сумму в USDT, например 4,5.';
+      $('withdrawStatus').textContent = 'Введите сумму в TON, например 3,6.';
       return;
     }
     if (value < min) {
-      $('withdrawStatus').textContent = `Минимум для вывода — ${formatUsdt(min, { max: 6 })} USDT.`;
+      $('withdrawStatus').textContent = `Минимум для вывода — ${tonShown(min)} TON.`;
       return;
     }
     if (value > can) {
-      $('withdrawStatus').textContent = `Можно вывести не больше ${formatUsdt(can, { max: 6 })} USDT.`;
+      $('withdrawStatus').textContent = `Можно вывести не больше ${tonShown(can)} TON.`;
       return;
     }
     // The same request again after an unclear answer; a new amount is a new request.
@@ -761,18 +791,18 @@ export function createProfile({ client, api, config, say, signal, onChange }) {
     $('withdrawButton').disabled = true;
     $('withdrawStatus').textContent = 'Отправляем заявку…';
     try {
-      const result = await api('/api/account/withdraw', { request_id: withdrawPending.id, amount_micro: value.toString() });
+      const result = await api('/api/account/withdraw', { request_id: withdrawPending.id, amount_nanoton: value.toString() });
       withdrawPending = null;
       withdrawals = result;
       $('withdrawBox').hidden = true;
-      setBalances({ usdt_balance: result.usdt_balance });
+      setBalances({ ton_balance: result.ton_balance });
       renderWithdrawals();
-      const fee = micro(result.withdrawal?.fee) ?? withdrawFee();
-      $('withdrawStatus').textContent = `Заявка принята: ${formatUsdt(value, { max: 6 })} USDT, к получению ${formatUsdt(value - fee, { max: 6 })} USDT (комиссия сети ${formatUsdt(fee, { max: 6 })} USDT). Отправим на ваш кошелёк.`;
+      const fee = nano(result.withdrawal?.fee) ?? withdrawFee();
+      $('withdrawStatus').textContent = `Заявка принята: ${tonShown(value)} TON, к получению ${tonShown(value - fee)} TON (комиссия сети ${tonShown(fee)} TON). Отправим на ваш кошелёк.`;
     } catch (error) {
       if (!error.ambiguous) withdrawPending = null;
-      if (withdrawals && micro(error.payload?.withdrawable_micro) != null) {
-        withdrawals = { ...withdrawals, withdrawable_micro: error.payload.withdrawable_micro };
+      if (withdrawals && nano(error.payload?.withdrawable_nanoton) != null) {
+        withdrawals = { ...withdrawals, withdrawable_nanoton: error.payload.withdrawable_nanoton };
         renderWithdrawals();
       }
       if (error.code === 'WALLET_REQUIRED') $('withdrawBox').hidden = true;

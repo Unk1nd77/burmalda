@@ -1,6 +1,6 @@
-// Buying grains: straight from the profile's balance (USDT since migration 026).
+// Buying grains: straight from the profile's balance (TON, migration 027).
 // Not enough money closes the shop, plays the "out of grains" meme and offers a top-up.
-import { formatUsdt, micro } from './ton.js';
+import { formatTon, nano } from './ton.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -17,7 +17,7 @@ export function throwsLeftText(left) {
 }
 
 export function createShop({ api, profile, config, say, signal }) {
-  const price = micro(config.grain_price_micro) ?? 10000n;
+  const price = nano(config.grain_price_nanoton) ?? 8000000n;
   // A purchase whose answer was lost keeps its request id, so pressing the
   // same pack again repeats it instead of paying twice.
   const pending = new Map();
@@ -31,7 +31,7 @@ export function createShop({ api, profile, config, say, signal }) {
       profile.open();
       return;
     }
-    $('shopBalance').textContent = formatUsdt(profile.balance());
+    $('shopBalance').textContent = formatTon(profile.balance());
     $('shopStatus').textContent = '';
     if (!$('shopModal').open) $('shopModal').showModal();
   }
@@ -40,8 +40,8 @@ export function createShop({ api, profile, config, say, signal }) {
     close();
     signal('empty');
     const missing = cost > balance ? cost - balance : 0n;
-    $('lowText').textContent = `${grains} ${grainsWord(grains)} стоят ${formatUsdt(cost)} USDT, а на балансе ${formatUsdt(balance)} USDT. ` +
-      `Не хватает ${formatUsdt(missing, { max: 6 })} USDT.`;
+    $('lowText').textContent = `${grains} ${grainsWord(grains)} стоят ${formatTon(cost)} TON, а на балансе ${formatTon(balance)} TON. ` +
+      `Не хватает ${formatTon(missing, { max: 9 })} TON.`;
     if (!$('lowModal').open) $('lowModal').showModal();
   }
 
@@ -65,18 +65,18 @@ export function createShop({ api, profile, config, say, signal }) {
       const result = await api('/api/account/buy', { request_id: requestId, grains });
       pending.delete(grains);
       profile.setBalances(result);
-      $('shopBalance').textContent = formatUsdt(profile.balance());
-      $('shopStatus').textContent = `Готово: +${result.grains} ${grainsWord(result.grains)}, списано ${formatUsdt(result.cost)} USDT`;
-      // the chat line of the prototype: «Вы купили 10 песчинок за 0,1 USDT (тест)»
-      say(`Вы купили ${result.grains} ${grainsWord(result.grains)} за ${formatUsdt(result.cost)} USDT${config.test_coins === true ? ' (тест)' : ''}`);
+      $('shopBalance').textContent = formatTon(profile.balance());
+      $('shopStatus').textContent = `Готово: +${result.grains} ${grainsWord(result.grains)}, списано ${formatTon(result.cost)} TON`;
+      // the chat line of the prototype: «Вы купили 10 песчинок за 0,08 TON (тест)»
+      say(`Вы купили ${result.grains} ${grainsWord(result.grains)} за ${formatTon(result.cost)} TON${config.test_coins === true ? ' (тест)' : ''}`);
       signal('topup');
       setTimeout(close, 700);
     } catch (error) {
       if (!error.ambiguous) pending.delete(grains);
       if (error.code === 'INSUFFICIENT_BALANCE') {
-        const balance = micro(error.payload?.usdt_balance) ?? profile.balance();
-        profile.setBalances({ usdt_balance: balance.toString() });
-        notEnough(grains, micro(error.payload?.cost_micro) ?? cost, balance);
+        const balance = nano(error.payload?.ton_balance) ?? profile.balance();
+        profile.setBalances({ ton_balance: balance.toString() });
+        notEnough(grains, nano(error.payload?.cost_nanoton) ?? cost, balance);
       } else if (error.code === 'SIGN_IN_REQUIRED') {
         close();
         void profile.refresh().then(() => profile.open());
@@ -96,12 +96,12 @@ export function createShop({ api, profile, config, say, signal }) {
     const big = document.createElement('b'), unit = document.createElement('span'), cost = document.createElement('em');
     big.textContent = String(grains);
     unit.textContent = grainsWord(grains);
-    cost.textContent = `${formatUsdt(price * BigInt(grains))} USDT`;
+    cost.textContent = `${formatTon(price * BigInt(grains))} TON`;
     button.append(big, unit, cost);
     button.addEventListener('click', () => { void buy(grains); });
     $('shopPacks').append(button);
   }
-  $('shopPrice').textContent = `Песчинка стоит ${formatUsdt(price, { max: 6 })} USDT и сразу списывается с баланса.`;
+  $('shopPrice').textContent = `Песчинка стоит ${formatTon(price, { max: 9 })} TON и сразу списывается с баланса.`;
   // #buyButton is wired in app.js, from the first second (audit2 L3).
   $('closeShop').addEventListener('click', close);
   $('closeLow').addEventListener('click', () => $('lowModal').close());

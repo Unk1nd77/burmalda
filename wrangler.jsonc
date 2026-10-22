@@ -25,25 +25,23 @@
     // Payments stay off (503) until TON_WALLET_ADDRESS is set.
     "PAYMENT_PROVIDER": "ton",
     "TON_WALLET_ADDRESS": "UQBa_1fOykt0_waF-ltqo1dGIMfEaVoXx9EQl4m2uIvDlGHc",
-    // Money is USDT on the TON network (migration 026); amounts in micro-USDT (1 USDT = 1000000).
-    // The grain price the page SHOWS. The price charged is the database's
-    // (sand_private.settings.grain_price_micro, migration 026): keep the two equal.
-    "GRAIN_PRICE_MICRO": "10000",
-    // Smallest top-up, in USDT of value (1 USDT): a USDT transfer, or TON worth that at the rate.
-    "TOPUP_MIN_MICRO": "1000000",
-    // Largest top-up (15 000 USDT, about the old 10 000 TON).
-    "TOPUP_MAX_MICRO": "15000000000",
-    // A TON top-up is at least 0.1 TON (what counts is its USDT value at the rate of its minute).
-    "TOPUP_MIN_NANOTON": "100000000",
-    // Smallest withdrawal of winnings (1 USDT). Withdrawals are requests the owner sends by hand at /admin.
-    "WITHDRAW_MIN_MICRO": "1000000",
-    // The owner's rate (21.10): 1 Telegram Star = 1 grain = 0.01 USDT on the balance.
+    // Money is TON (migration 027); amounts in nanoTON (1 TON = 1000000000). Players may top up in
+    // TON or in USDT (TON network): USDT is credited as TON at the last known TON/USD rate.
+    // These are what the page SHOWS; the database's own (sand_private.settings, 027) are what
+    // count — keep them equal (npm run check:site checks it).
+    // The grain price: 0.008 TON (a jar of 500 = 4 TON, the winner 3.6 TON).
+    "GRAIN_PRICE_NANOTON": "8000000",
+    // Smallest top-up: 0.5 TON (a USDT top-up must be worth that at the rate).
+    "TOPUP_MIN_NANOTON": "500000000",
+    // Smallest withdrawal of winnings: 0.1 TON (the network fee 0.01 TON is taken from it).
+    // Withdrawals and round payouts are requests the owner confirms at /admin with the game wallet.
+    "WITHDRAW_MIN_NANOTON": "100000000",
+    // The owner's rate: 1 Telegram Star = 1 grain = 0.008 TON on the balance.
     // Telegram Stars top-ups still stay OFF until TELEGRAM_BOT_TOKEN and
-    // TELEGRAM_WEBHOOK_SECRET (secrets) are set. Keep it equal to GRAIN_PRICE_MICRO.
-    // More than 100000 (0.1 USDT per star) is taken for a typo and keeps Stars off.
-    "STAR_PRICE_MICRO": "10000",
+    // TELEGRAM_WEBHOOK_SECRET (secrets) are set. More than 100000000 (0.1 TON per star) keeps Stars off.
+    "STAR_PRICE_NANOTON": "8000000",
     // TEST COINS — REMOVE AT LAUNCH (with supabase/maintenance/wipe_test_money.sql).
-    // "on": the profile top-up credits test USDT at once, like the prototype (POST /api/test-coins, migration 022),
+    // "on": the profile top-up credits test TON at once, like the prototype (POST /api/test-coins, migration 022),
     // and only on *.workers.dev — never on burmalda.fans.
     "TEST_COINS": "off",
     // TEST BOTS — REMOVE AT LAUNCH (together with TEST_COINS). While TEST_COINS is "on", the every-minute
@@ -73,7 +71,7 @@
     "directory": "./site",
     "binding": "ASSETS",
     "not_found_handling": "none",
-    "run_worker_first": ["/", "/index.html", "/index", "/api/*", "/tonconnect-manifest.json", "/admin", "/admin/*", "/sb/*", "/gasless-test.html", "/gasless-test", "/gasless-test.js"]
+    "run_worker_first": ["/", "/index.html", "/index", "/api/*", "/tonconnect-manifest.json", "/admin", "/admin/*", "/sb/*"]
   },
 
   "previews": {

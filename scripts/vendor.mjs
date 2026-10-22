@@ -3,7 +3,7 @@
 //
 //   site/vendor/three.js         — only the parts of three.js that site/sand-scene.js uses, + OrbitControls
 //   site/vendor/supabase.js      — createClient from @supabase/supabase-js
-//   site/vendor/tonconnect-ui.js — TonConnectUI (loaded only when a wallet is needed)
+//   site/vendor/tonconnect-ui.js — TonConnectUI (+ TonConnect, for /admin's own storage; loaded only when a wallet is needed)
 //
 // Versions are the exact ones in package.json (devDependencies). The output is
 // generated: run `npm run vendor` before deploying (npm run deploy:* does it).
@@ -30,7 +30,7 @@ const bundles = [
       "export { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';\n",
   },
   { file: 'supabase.js', package: '@supabase/supabase-js', contents: "export { createClient } from '@supabase/supabase-js';\n" },
-  { file: 'tonconnect-ui.js', package: '@tonconnect/ui', contents: "export { TonConnectUI } from '@tonconnect/ui';\n" },
+  { file: 'tonconnect-ui.js', package: '@tonconnect/ui', contents: "export { TonConnectUI, TonConnect } from '@tonconnect/ui';\n" },
 ];
 
 mkdirSync(out, { recursive: true });

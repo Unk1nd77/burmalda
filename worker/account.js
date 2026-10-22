@@ -1,8 +1,8 @@
 import { Address, beginCell } from '@ton/core';
 import {
-  PACKS, TON_TOPUP_MAX_NANOTON, UUID_RE, callRpc, formatTon, formatUsdt, gatewayConfigured, gatewayNotConfigured, grainPrice, json,
-  logDependencyFailure, paymentsNotConfigured, readUserJson, rpcRefusal, tonTopupFloor, tonWallet, topupMaximum, topupMinimum,
-  upstreamUnavailable, cleanNickname, withdrawMinimum,
+  PACKS, TON_TOPUP_MAX_NANOTON, USDT_TOPUP_MAX_MICRO, UUID_RE, callRpc, formatTon, formatUsdt, gatewayConfigured, gatewayNotConfigured,
+  grainPrice, json, logDependencyFailure, nanoToUsdtCeil, paymentsNotConfigured, rateMillionths, readUserJson, rpcRefusal, tonWallet,
+  topupMinimum, upstreamUnavailable, usdtToNano, cleanNickname, withdrawMinimum,
 } from './shared.js';
 import { TRANSFER_GAS_NANOTON, USDT_MASTER, jettonTransferBody, rawOf, usdtHolding, usdtWalletOf } from './jetton.js';
 import { currentTonUsdRate } from './rates.js';
@@ -12,12 +12,13 @@ import { testCoinsOn } from './test-coins.js';
 
 export { cleanNickname, PACKS };
 
-// Player profile: one balance per account, in USDT since migration 026
-// (micro-USDT). Grains are bought from the balance; the balance is topped up by
-// USDT (or TON, credited as USDT at the rate) sent to the game wallet from the
-// player's connected wallet, settled by the wallet scan in payments.js.
+// Player profile: one balance per account, in TON (nanoTON; again since
+// migration 027). Grains are bought from the balance; the balance is topped up
+// by TON — or USDT on the TON network, credited as TON at the last known
+// TON/USD rate — sent to the game wallet from the player's connected wallet,
+// settled by the wallet scan in payments.js.
+const TOPUP_TON_OPTIONS = [500000000n, 1000000000n, 5000000000n];
 const TOPUP_USDT_OPTIONS = [1000000n, 5000000n, 10000000n];
-const TOPUP_TON_OPTIONS = [1000000000n, 5000000000n, 10000000000n];
 
 const readAccountRequest = (request, env, scope = 'account') => readUserJson(request, env, { scope, retryHint: 'Повторите попытку.' });
 
@@ -44,40 +45,48 @@ function topupOptions(min, options) {
   return [...set].sort((a, b) => (a < b ? -1 : 1)).slice(0, 3);
 }
 
+// The database's money settings (027): fee, minimums, the last known TON/USD rate.
+async function moneySettings(env) {
+  if (!gatewayConfigured(env)) return null;
+  try {
+    const settings = await callRpc(env, 'get_money_settings', {});
+    return settings.ok && settings.body && typeof settings.body === 'object' ? settings.body : null;
+  } catch (error) {
+    logDependencyFailure('supabase.get_money_settings', error, [env.SAND_WORKER_SECRET]);
+    return null;
+  }
+}
+const units = (value) => (/^\d{1,20}$/.test(String(value ?? '')) ? String(value) : null);
+
 // Public, no session: prices and which sign-in and top-up methods are on.
-// Money is USDT (micro-USDT strings); TON top-ups are credited as USDT at the rate.
+// Money is TON (nanoTON strings); USDT top-ups are credited as TON at the rate.
 export async function accountConfig(request, env) {
   if (request.method !== 'GET') return json({ code: 'METHOD_NOT_ALLOWED', message: 'GET required' }, 405);
   const price = grainPrice(env);
   const min = topupMinimum(env);
-  const max = topupMaximum(env);
-  const tonFloor = tonTopupFloor(env);
-  const on = Boolean(tonWallet(env) && min && max);
-  // The withdrawal fee lives in the database (026); shown, never trusted from here.
-  let withdrawFee = null;
-  if (gatewayConfigured(env)) {
-    try {
-      const settings = await callRpc(env, 'get_money_settings', {});
-      if (settings.ok && /^\d{1,12}$/.test(String(settings.body?.withdraw_fee_micro ?? ''))) withdrawFee = settings.body.withdraw_fee_micro;
-    } catch (error) {
-      logDependencyFailure('supabase.get_money_settings', error, [env.SAND_WORKER_SECRET]);
-    }
-  }
+  const on = Boolean(tonWallet(env) && min);
+  const settings = await moneySettings(env);
+  const rate = rateMillionths(settings?.ton_usd_rate) ? String(settings.ton_usd_rate) : null;
   const withdrawMin = withdrawMinimum(env);
+  const usdtMin = on && rate ? nanoToUsdtCeil(min, rate) : null;
   return json({
-    currency: 'USDT',
-    grain_price_micro: price ? price.toString() : null,
+    currency: 'TON',
+    grain_price_nanoton: price ? price.toString() : null,
     packs: PACKS,
-    // A withdrawal: at least min_micro; the player receives the amount minus fee_micro (the network fee).
-    withdraw: withdrawMin ? { min_micro: withdrawMin.toString(), fee_micro: withdrawFee } : null,
+    // A withdrawal: at least min_nanoton; the player receives the amount minus fee_nanoton (the network fee).
+    withdraw: withdrawMin ? {
+      min_nanoton: units(settings?.withdraw_min_nanoton) ?? withdrawMin.toString(),
+      fee_nanoton: units(settings?.withdraw_fee_nanoton),
+    } : null,
     topup: {
-      usdt: on ? {
-        min_micro: min.toString(), max_micro: max.toString(), amounts_micro: topupOptions(min, TOPUP_USDT_OPTIONS).map(String),
-        gas_nanoton: TRANSFER_GAS_NANOTON.toString(),
+      ton: on ? {
+        min_nanoton: min.toString(), max_nanoton: TON_TOPUP_MAX_NANOTON.toString(),
+        amounts_nanoton: topupOptions(min, TOPUP_TON_OPTIONS).map(String),
       } : null,
-      ton: on && tonFloor ? {
-        min_micro: min.toString(), min_nanoton: tonFloor.toString(), max_nanoton: TON_TOPUP_MAX_NANOTON.toString(),
-        amounts_nanoton: topupOptions(tonFloor, TOPUP_TON_OPTIONS).map(String),
+      // USDT (TON network): credited as TON at the last known rate (USD per TON, shown as «≈»).
+      usdt: usdtMin ? {
+        rate, min_micro: usdtMin.toString(), max_micro: USDT_TOPUP_MAX_MICRO.toString(),
+        amounts_micro: topupOptions(usdtMin, TOPUP_USDT_OPTIONS).map(String), gas_nanoton: TRANSFER_GAS_NANOTON.toString(),
       } : null,
       stars: starsOptions(env),
     },
@@ -85,9 +94,9 @@ export async function accountConfig(request, env) {
       ton: gatewayConfigured(env),
       telegram: telegramBotId(env) && gatewayConfigured(env) ? { bot_id: telegramBotId(env) } : null,
     },
-    // «+1 USDT (тест)» in the profile: TEST_COINS = "on" on a *.workers.dev host only (021).
+    // «+1 TON (тест)» in the profile: TEST_COINS = "on" on a *.workers.dev host only (021).
     test_coins: testCoinsOn(request, env) && gatewayConfigured(env),
-  }, 200, { 'cache-control': 'public, max-age=300' });
+  }, 200, { 'cache-control': 'public, max-age=60' });
 }
 
 // body.google === true: the page is back from Google; only then may a Google
@@ -152,7 +161,7 @@ export async function buyGrains(request, env) {
   const price = grainPrice(env);
   if (!gatewayConfigured(env) || !price) return paymentsNotConfigured();
 
-  // The price is the database's own (migrations 018, 026); GRAIN_PRICE_MICRO is what the page shows.
+  // The price is the database's own (migrations 018, 027); GRAIN_PRICE_NANOTON is what the page shows.
   let result;
   try {
     result = await callRpc(env, 'buy_grains', {
@@ -173,8 +182,8 @@ export async function buyGrains(request, env) {
     return json({
       code: 'INSUFFICIENT_BALANCE',
       message: 'Не хватает денег на балансе.',
-      usdt_balance: /^\d+$/.test(numbers.usdt_balance ?? '') ? numbers.usdt_balance : null,
-      cost_micro: /^\d{1,20}$/.test(numbers.cost_micro ?? '') ? numbers.cost_micro : (price * BigInt(body.grains)).toString(),
+      ton_balance: /^\d+$/.test(numbers.ton_balance ?? '') ? numbers.ton_balance : null,
+      cost_nanoton: /^\d{1,20}$/.test(numbers.cost_nanoton ?? '') ? numbers.cost_nanoton : (price * BigInt(body.grains)).toString(),
     }, 402);
   }
   const refusal = rpcRefusal(result);
@@ -185,17 +194,30 @@ export async function buyGrains(request, env) {
 
 const amountOf = (raw) => (typeof raw === 'string' && /^[1-9]\d{0,17}$/.test(raw) ? BigInt(raw) : null);
 
-// Top-up from the player's connected wallet (TON Connect, 025/026). The player
+// The TON/USD rate in force (the database's last known reliable one), refreshed
+// first when two sources agree now (026's machinery). null when unknown.
+async function rateInForce(env, sensitive) {
+  const fresh = await currentTonUsdRate().catch(() => null);
+  try {
+    const noted = await callRpc(env, 'update_ton_usd_rate', { p_rate: fresh?.rate ?? null, p_sources: fresh?.sources ?? null });
+    if (noted.body?.refused === true) {
+      console.error('[sand-jar rate] fresh TON/USD rate refused: more than 15 % from the last known one (younger than 6 h)', { offered: fresh?.rate, in_force: noted.body.rate });
+    }
+    return noted.ok && rateMillionths(noted.body?.rate) ? String(noted.body.rate) : null;
+  } catch (error) {
+    logDependencyFailure('supabase.update_ton_usd_rate', error, sensitive);
+    return null;
+  }
+}
+
+// Top-up from the player's connected wallet (TON Connect, 025–027). The player
 // gives only the amount; everything else goes straight into the wallet's
-// confirmation, so nothing is copied or typed by hand. The wallet scan credits
-// what arrives.
-//   { currency: 'usdt', amount_micro, from }: a USDT jetton transfer. `from` is
-//     the connected wallet; the message goes to ITS USDT jetton wallet (asked
-//     of the USDT master), sends amount_micro to the game wallet, returns the
-//     unused TON to `from`, and carries the payment id as the forward comment.
-//   { currency: 'ton', amount_nanoton }: TON, credited as USDT at the TON/USD
-//     rate of the transfer's minute; refused here if it is worth less than the
-//     minimum now.
+// confirmation. The wallet scan credits what arrives, to the TON balance.
+//   { currency: 'ton', amount_nanoton }: a plain TON transfer, credited 1:1.
+//   { currency: 'usdt', amount_micro, from }: a USDT jetton transfer from the
+//     connected wallet's USDT jetton wallet to the game wallet, the payment id
+//     as the forward comment; credited as TON at the rate in force when it
+//     arrives; refused here if it is worth less than the minimum now.
 export async function topupTon(request, env) {
   const input = await readAccountRequest(request, env, 'topup');
   if (input instanceof Response) return input;
@@ -203,15 +225,23 @@ export async function topupTon(request, env) {
 
   const address = tonWallet(env);
   const min = topupMinimum(env);
-  const max = topupMaximum(env);
-  const tonFloor = tonTopupFloor(env);
-  if (!address || !min || !max) return paymentsNotConfigured();
+  if (!address || !min) return paymentsNotConfigured();
   const sensitive = [authorization, env.SAND_WORKER_SECRET, env.TONCENTER_API_KEY];
 
   if (body?.currency === 'usdt') {
     const amount = amountOf(body?.amount_micro);
-    if (amount === null || amount < min || amount > max) {
-      return json({ code: 'INVALID_AMOUNT', message: `Пополнение — от ${formatUsdt(min)} до ${formatUsdt(max)} USDT.` }, 400);
+    if (amount === null || amount > USDT_TOPUP_MAX_MICRO) {
+      return json({ code: 'INVALID_AMOUNT', message: `Пополнение USDT — до ${formatUsdt(USDT_TOPUP_MAX_MICRO)} USDT.` }, 400);
+    }
+    const rate = await rateInForce(env, sensitive);
+    if (!rate) return upstreamUnavailable('Курс TON сейчас не получить. Пополните в TON или повторите через минуту.');
+    const worth = usdtToNano(amount, rate);
+    if (worth < min) {
+      return json({
+        code: 'AMOUNT_TOO_SMALL',
+        message: `Это ≈ ${formatTon(worth)} TON, а минимум — ${formatTon(min)} TON. Нужно от ${formatUsdt(nanoToUsdtCeil(min, rate))} USDT.`,
+        rate,
+      }, 400);
     }
     const from = rawOf(body?.from);
     if (!from) return json({ code: 'INVALID_WALLET', message: 'Кошелёк не подключён. Подключите его ещё раз.' }, 400);
@@ -225,7 +255,7 @@ export async function topupTon(request, env) {
           code: 'USDT_NOT_ENOUGH',
           message: holding.balance > 0n
             ? `На подключённом кошельке ${formatUsdt(holding.balance)} USDT, а пополнение — на ${formatUsdt(amount)} USDT.`
-            : 'На подключённом кошельке нет USDT (сеть TON). Пополните его USDT или выберите TON.',
+            : 'На подключённом кошельке нет USDT (сеть TON). Пополните в TON.',
           balance_micro: holding.balance.toString(),
         }, 400);
       }
@@ -243,14 +273,15 @@ export async function topupTon(request, env) {
     }
     const paymentId = crypto.randomUUID();
     const created = await playerRpc(env, authorization, 'create_topup', {
-      p_payment_id: paymentId, p_provider: 'usdt', p_amount: amount.toString(), p_credit_micro: null,
+      p_payment_id: paymentId, p_provider: 'usdt', p_amount: amount.toString(), p_credit_nanoton: null,
     }, { failure: 'Пополнение не создано. Повторите попытку.' });
     if (!created.ok) return created;
     return json({
       payment_id: paymentId,
       currency: 'usdt',
       amount_micro: amount.toString(),
-      amount_usdt: formatUsdt(amount),
+      rate,
+      worth_nanoton: worth.toString(),
       jetton_master: USDT_MASTER,
       // The one message the wallet sends: to the player's own USDT jetton wallet.
       message: {
@@ -262,40 +293,16 @@ export async function topupTon(request, env) {
   }
 
   const amount = amountOf(body?.amount_nanoton);
-  if (!tonFloor || amount === null || amount < tonFloor || amount > TON_TOPUP_MAX_NANOTON) {
+  if (amount === null || amount < min || amount > TON_TOPUP_MAX_NANOTON) {
     return json({
       code: 'INVALID_AMOUNT',
-      message: `Пополнение TON — от ${formatTon(tonFloor ?? 0n)} до ${formatTon(TON_TOPUP_MAX_NANOTON)} TON.`,
-    }, 400);
-  }
-  // Worth at least the minimum now? The rate in force is the database's last
-  // known reliable one (refreshed here when two sources agree now); the
-  // transfer itself is credited at the rate in force when it arrives.
-  const fresh = await currentTonUsdRate().catch(() => null);
-  let rate = null;
-  try {
-    const noted = await callRpc(env, 'update_ton_usd_rate', { p_rate: fresh?.rate ?? null, p_sources: fresh?.sources ?? null });
-    if (noted.body?.refused === true) {
-      console.error('[sand-jar rate] fresh TON/USD rate refused: more than 15 % from the last known one (younger than 6 h)', { offered: fresh?.rate, in_force: noted.body.rate });
-    }
-    rate = noted.ok && /^\d{1,3}(\.\d{1,12})?$/.test(String(noted.body?.rate ?? '')) ? String(noted.body.rate) : null;
-  } catch (error) {
-    logDependencyFailure('supabase.update_ton_usd_rate', error, sensitive);
-  }
-  if (!rate) return upstreamUnavailable('Курс TON сейчас не получить. Пополните в USDT или повторите через минуту.');
-  const worth = (amount * BigInt(Math.round(Number(rate) * 1e6))) / 1000000000n;
-  if (worth < min) {
-    const need = (min * 1000000000n + BigInt(Math.round(Number(rate) * 1e6)) - 1n) / BigInt(Math.round(Number(rate) * 1e6));
-    return json({
-      code: 'AMOUNT_TOO_SMALL',
-      message: `Это ≈ ${formatUsdt(worth)} USDT, а минимум — ${formatUsdt(min)} USDT. Нужно от ${formatTon(need)} TON.`,
-      rate,
+      message: `Пополнение — от ${formatTon(min)} до ${formatTon(TON_TOPUP_MAX_NANOTON)} TON.`,
     }, 400);
   }
 
   const paymentId = crypto.randomUUID();
   const created = await playerRpc(env, authorization, 'create_topup', {
-    p_payment_id: paymentId, p_provider: 'ton', p_amount: amount.toString(), p_credit_micro: null,
+    p_payment_id: paymentId, p_provider: 'ton', p_amount: amount.toString(), p_credit_nanoton: null,
   }, { failure: 'Пополнение не создано. Повторите попытку.' });
   if (!created.ok) return created;
 
@@ -303,8 +310,6 @@ export async function topupTon(request, env) {
   return json({
     payment_id: paymentId,
     currency: 'ton',
-    rate,
-    worth_micro: worth.toString(),
     message: {
       address,
       amount_nanoton: amount.toString(),

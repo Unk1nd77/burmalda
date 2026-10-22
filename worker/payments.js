@@ -1,6 +1,7 @@
 import { Address } from '@ton/core';
-import { UUID_RE, gatewayConfigured, json, logDependencyFailure, readBodyText, tonTopupFloor, tonWallet, topupMinimum } from './shared.js';
-import { USDT_MASTER_RAW, outgoingUsdtTransfers, parseTransferNotification, payloadComment, plainBody, usdtWalletOf } from './jetton.js';
+import { UUID_RE, gatewayConfigured, json, logDependencyFailure, readBodyText, tonWallet, topupMinimum } from './shared.js';
+import { USDT_MASTER_RAW, outgoingUsdtTransfers, parseTransferNotification, payloadComment, payloadOp, plainBody, usdtWalletOf } from './jetton.js';
+import { OP_SWAP } from './stonfi.js';
 import { currentTonUsdRate } from './rates.js';
 
 // Incoming payments (ledger: migrations 009 and 011).
@@ -147,7 +148,7 @@ const textComment = (message) => (message?.msg_data?.['@type'] === 'msg.dataText
 const WITHDRAW_COMMENT_RE = /^w:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 const REFUND_COMMENT_RE = /^r:(\d{1,18})$/;
 
-// Incoming transfers (migration 026): TON as before, and USDT — a
+// Incoming transfers (migrations 026, 027; both credited to the TON balance): TON as before, and USDT — a
 // transfer_notification that the game's OWN USDT jetton wallet sends to the game
 // wallet (usdtWallet, derived from the USDT master). A notification from any
 // other jetton wallet is a fake jetton as far as the game is concerned: it is
@@ -176,6 +177,8 @@ export function incomingTransfers(transactions, { usdtWallet = null } = {}) {
         currency: 'USDT',
         payment_id: UUID_RE.test(note.comment) ? note.comment.toLowerCase() : null,
         value: note.amount.toString(),
+        // a STON.fi refund of one of our swaps carries the swap's query_id (027)
+        query_id: note.queryId.toString(),
         sender: note.sender,
         comment: note.comment ? note.comment.slice(0, 120) : null,
         jetton_wallet: source,
@@ -231,7 +234,9 @@ export function outgoingTransfers(transactions) {
 }
 
 // Outgoing USDT of the game wallet (toncenter v3 jetton/transfers, direction
-// out): a withdrawal 'w:<id>' or a refund 'r:<id>' in the forward payload.
+// out): a refund 'r:<id>' (or a 026 withdrawal 'w:<id>') in the forward
+// payload, or a STON.fi swap (forward payload op 0x6664de2a, 027): kind 's',
+// ref = the jetton transfer's query_id, destination = the router.
 // Only transfers executed by the game's own USDT jetton wallet, sent by the
 // game wallet, not aborted, of the USDT master. destination = the receiving
 // owner (the player's TON wallet); tx_hash = the jetton wallet's transaction.
@@ -242,12 +247,20 @@ export function outgoingUsdt(rows, { gameWallet, usdtWallet }) {
     if (rawAddress(row.source) !== gameWallet || rawAddress(row.source_wallet) !== usdtWallet) continue;
     if (rawAddress(row.jetton_master) !== USDT_MASTER_RAW) continue;
     if (typeof row.transaction_hash !== 'string' || !/^[1-9]\d{0,30}$/.test(String(row.amount))) continue;
+    const destination = rawAddress(row.destination);
+    if (!destination) continue;
+    if (payloadOp(row.forward_payload) === OP_SWAP && /^\d{1,19}$/.test(String(row.query_id ?? ''))) {
+      outgoing.push({
+        currency: 'USDT', kind: 's', ref: String(row.query_id), tx_hash: row.transaction_hash,
+        lt: LT_RE.test(String(row.transaction_lt ?? '')) ? String(row.transaction_lt) : null,
+        destination, value: String(row.amount), jetton_wallet: usdtWallet,
+      });
+      continue;
+    }
     const comment = payloadComment(row.forward_payload);
     const withdrawal = WITHDRAW_COMMENT_RE.exec(comment);
     const refund = REFUND_COMMENT_RE.exec(comment);
     if (!withdrawal && !refund) continue;
-    const destination = rawAddress(row.destination);
-    if (!destination) continue;
     outgoing.push({
       currency: 'USDT',
       kind: withdrawal ? 'w' : 'r',
@@ -381,10 +394,15 @@ export async function scanTonWallet(env, { rateNow = currentTonUsdRate } = {}) {
     logDependencyFailure('toncenter.v3.jetton_transfers', error, sensitive);
   }
   const transfers = incomingTransfers(transactions, { usdtWallet });
-  const floor = tonTopupFloor(env) ?? 100000000n;
-  // TON is credited at once at the last known reliable TON/USD rate; each run
-  // refreshes it when two sources agree (otherwise the last one stays).
+  const floor = topupMinimum(env) ?? 500000000n;
+  // USDT is credited (as TON) at once at the last known reliable TON/USD rate;
+  // each run refreshes it when two sources agree (otherwise the last one stays).
   const rate = await rateNow().catch(() => null);
+  // The owner's rule: credit at the last known rate, never wait — but say so when it is old (review L1).
+  const rateAt = Date.parse(saved?.ton_usd_rate_at);
+  if (!rate && transfers.some((t) => t.currency === 'USDT') && Number.isFinite(rateAt) && Date.now() - rateAt > 2 * 60 * 60 * 1000) {
+    console.warn('[sand-jar ton scan] USDT credited at a TON/USD rate older than 2 h (no two sources agree now)', { rate: saved?.ton_usd_rate, at: saved?.ton_usd_rate_at });
+  }
   const next = { doneLt: newestLt, gaps };
   const unchanged = JSON.stringify(writeScanState(next)) === JSON.stringify(writeScanState(state));
   if (!transfers.length && !outgoing.length && !rate && !usdtWalletChanged && unchanged) {
@@ -392,15 +410,13 @@ export async function scanTonWallet(env, { rateNow = currentTonUsdRate } = {}) {
   }
 
   try {
-    // Below the minimum top-up (in USDT of value): not credited, listed in /admin for a refund (025).
-    const min = topupMinimum(env);
+    // Below the minimum top-up (0.5 TON, or USDT worth less): not credited, listed in /admin for a refund (025).
     const result = await supabaseRpc(env, 'confirm_ton_transfers', {
       p_transfers: transfers,
       p_outgoing: outgoing,
       ...(rate ? { p_ton_rate: rate } : {}),
       p_scan_state: writeScanState(next),
       ...(usdtWalletChanged ? { p_usdt_wallet: usdtWalletChanged } : {}),
-      ...(min ? { p_min_micro: min.toString() } : {}),
       p_min_nanoton: floor.toString(),
     });
     if (result?.failed) console.error('[sand-jar ton scan] transfers failed to settle; see sand_private.ton_transfers', { failed: result.failed });
@@ -416,6 +432,7 @@ export async function scanTonWallet(env, { rateNow = currentTonUsdRate } = {}) {
       applied: result?.applied ?? 0,
       withdrawals_sent: result?.withdrawals_sent ?? 0,
       refunded: result?.refunded ?? 0,
+      swapped: result?.swapped ?? 0,
       gaps: gaps.length,
     };
   } catch (error) {

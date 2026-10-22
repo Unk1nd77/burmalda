@@ -20,7 +20,7 @@
     <header class="topbar">
       <a class="sticker brand" href="#" aria-label="Бурмалда — на главную">БУРМАЛДА</a>
       <div class="top-actions">
-        <button class="bal-chip" id="balanceChip" type="button" hidden aria-label="Баланс профиля, открыть профиль"><b id="usdtBalance">0</b> USDT</button>
+        <button class="bal-chip" id="balanceChip" type="button" hidden aria-label="Баланс профиля, открыть профиль"><b id="tonBalance">0</b> TON</button>
         <button class="ghost profile-button" id="profileButton" type="button"><span class="ava" id="profileAvatar" aria-hidden="true">?</span><span class="profile-nick" id="profileNick">Войти</span></button>
         <button class="ghost" id="muteButton" type="button" aria-pressed="false">Звук: вкл</button>
       </div>
@@ -94,7 +94,7 @@
       <ol class="rule-list">
         <li><strong>Закиньте песчинку.</strong> Каждая получает номер и остаётся в банке до конца раунда.</li>
         <li><strong>Банка держит 500.</strong> На 500-м броске она опрокидывается.</li>
-        <li><strong>Сервер выбирает одну песчинку раунда.</strong> Её хозяин получает <span id="rulesShare">90%</span> банка на баланс, <span id="rulesFee">10%</span> — комиссия игры. Выигрыш в USDT можно вывести на свой кошелёк. Физика песка — только картинка.</li>
+        <li><strong>Сервер выбирает одну песчинку раунда.</strong> Её хозяин получает <span id="rulesShare">90%</span> банка на баланс, <span id="rulesFee">10%</span> — комиссия игры. Выигрыш в TON можно вывести на свой кошелёк. Физика песка — только картинка.</li>
       </ol>
       <button class="modal-primary" id="modalThrow" type="button" disabled>ПОНЯТНО, ЗАКИНУТЬ</button>
       <p class="modal-note">Каждый бросок тратит одну купленную песчинку.</p>
@@ -103,7 +103,7 @@
     <dialog class="modal" id="shopModal" aria-labelledby="shopTitle">
       <button class="modal-close" id="closeShop" type="button" aria-label="Закрыть">×</button>
       <h2 id="shopTitle">КУПИТЬ ПЕСЧИНКИ</h2>
-      <p class="shop-bal">На балансе <b id="shopBalance">0</b> USDT</p>
+      <p class="shop-bal">На балансе <b id="shopBalance">0</b> TON</p>
       <div class="packs" id="shopPacks"></div>
       <p class="modal-note" id="shopPrice"></p>
       <p class="shop-status" id="shopStatus" role="status"></p>
@@ -135,16 +135,16 @@
           <label class="p-nick"><span>Ник</span><input id="nickInput" type="text" maxlength="20" autocomplete="nickname" spellcheck="false" /></label>
           <button class="ghost" id="nickSave" type="button">Сохранить</button>
         </div>
-        <div class="p-bal"><span>Баланс</span><b><span id="profileBalance">0</span> USDT</b></div>
+        <div class="p-bal"><span>Баланс</span><b><span id="profileBalance">0</span> TON</b></div>
         <!-- Until launch, on the dev site only (TEST_COINS, migration 021): not real money. -->
         <div class="p-win">
-          <span>Можно вывести: <b><span id="withdrawable">0</span> USDT</b></span>
+          <span>Можно вывести: <b><span id="withdrawable">0</span> TON</b></span>
           <button class="ghost" id="withdrawOpen" type="button">Вывести</button>
         </div>
         <div class="withdraw-box" id="withdrawBox" hidden>
           <p class="rate-note" id="withdrawNote"></p>
           <div class="withdraw-row">
-            <label class="p-nick"><span>Сумма, USDT</span><input id="withdrawAmount" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" /></label>
+            <label class="p-nick"><span>Сумма, TON</span><input id="withdrawAmount" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" /></label>
             <button class="ghost" id="withdrawButton" type="button">Отправить заявку</button>
           </div>
           <p class="rate-note" id="withdrawGets" role="status"></p>
@@ -153,13 +153,13 @@
         <ul class="links withdrawals" id="withdrawList" aria-label="Мои заявки на вывод" hidden></ul>
         <h3>Пополнить</h3>
         <div class="methods" role="group" aria-label="Чем пополнять">
-          <button class="method" id="methodUsdt" type="button" aria-pressed="true">USDT</button>
-          <button class="method" id="methodTon" type="button" aria-pressed="false">TON</button>
+          <button class="method" id="methodTon" type="button" aria-pressed="true">TON</button>
+          <button class="method" id="methodUsdt" type="button" aria-pressed="false">USDT → TON</button>
           <button class="method" id="methodStars" type="button" aria-pressed="false">Звёзды Telegram</button>
         </div>
-        <!-- USDT or TON: only the amount; the wallet (TON Connect) gets the message ready (025, 026). -->
+        <!-- TON or USDT (credited as TON): only the amount; the wallet (TON Connect) gets the message ready (025–027). -->
         <div class="topup-amount" id="topupAmountRow" hidden>
-          <label class="p-nick"><span id="topupAmountLabel">Сумма, USDT</span><input id="topupAmount" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" placeholder="5" /></label>
+          <label class="p-nick"><span id="topupAmountLabel">Сумма, TON</span><input id="topupAmount" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" placeholder="1" /></label>
         </div>
         <div class="packs amounts" id="topupAmounts"></div>
         <p class="rate-note" id="rateNote"></p>

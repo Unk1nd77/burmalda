@@ -1,6 +1,6 @@
 // Money arrives from the server as integer strings in the currency's smallest
-// unit: micro-USDT (the game's money since migration 026, 6 decimals) or
-// nanoTON (TON top-ups, old rounds, 9 decimals). They stay BigInt here so
+// unit: nanoTON (the game's money, again since migration 027, 9 decimals) or
+// micro-USDT (USDT top-ups, rounds and requests of 026's time, 6 decimals). They stay BigInt here so
 // nothing is rounded on the way. Shown the Russian way: "0,5", "4,5".
 export const NANO = 1000000000n;
 export const MICRO = 1000000n;
@@ -24,9 +24,9 @@ function format(amount, one, digits, { min = 0, max = 3 } = {}) {
 export const formatTon = (value, options) => format(nano(value) ?? 0n, NANO, 9, { max: 3, ...options });
 export const formatUsdt = (value, options) => format(micro(value) ?? 0n, MICRO, 6, { max: 2, ...options });
 
-// An amount in a round's or a withdrawal's own currency: «4,5 USDT», «3,6 TON».
-export const formatMoney = (value, currency, options) => (currency === 'TON'
-  ? `${formatTon(value, options)} TON` : `${formatUsdt(value, options)} USDT`);
+// An amount in a round's or a withdrawal's own currency: «3,6 TON», «4,5 USDT» (026's).
+export const formatMoney = (value, currency, options) => (currency === 'USDT'
+  ? `${formatUsdt(value, options)} USDT` : `${formatTon(value, options)} TON`);
 
 // What a player types ("0,5", "2", "1.25") -> units of `digits` decimals, or null.
 function parseAmount(text, digits, one) {
@@ -41,10 +41,10 @@ export const parseUsdt = (text) => parseAmount(text, 6, MICRO);
 // Config the Worker serves at /api/config; the fallback keeps the page usable
 // (prices shown, top-ups off) when it cannot be read.
 const FALLBACK = {
-  currency: 'USDT',
-  grain_price_micro: '10000',
+  currency: 'TON',
+  grain_price_nanoton: '8000000',
   packs: [10, 50, 100],
-  topup: { usdt: null, ton: null, stars: null },
+  topup: { ton: null, usdt: null, stars: null },
   login: { ton: true, telegram: null, google: true },
 };
 
@@ -52,7 +52,7 @@ export async function loadConfig() {
   try {
     const response = await fetch('/api/config', { signal: AbortSignal.timeout(8000) });
     const config = response.ok ? await response.json() : null;
-    if (!config || !micro(config.grain_price_micro)) return FALLBACK;
+    if (!config || !nano(config.grain_price_nanoton)) return FALLBACK;
     return {
       ...FALLBACK,
       ...config,
