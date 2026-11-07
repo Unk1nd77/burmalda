@@ -249,6 +249,13 @@ test('TON top-up is off without a wallet and refused for a guest', async () => {
   });
 });
 
+test('account routes stay closed on the custom domain', async () => {
+  for (const path of ['/api/config', '/api/account/profile', '/api/account/buy']) {
+    const response = await worker.fetch(new Request(`https://burmalda.fans${path}`, { method: 'POST' }), env);
+    assert.equal(response.status, 503);
+  }
+});
+
 test('nickname: Unicode letters pass; markup, invisible characters and wrong lengths never reach the database', async () => {
   const saved = { signed_in: true, nickname: 'Вася Пупкин', ton_balance: '0', grain_balance: 0, identities: [] };
   await withUpstreams({ '/rpc/set_nickname': () => Response.json(saved) }, async (calls) => {

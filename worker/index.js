@@ -13,6 +13,59 @@ import { testCoins, testLogin } from './test-coins.js';
 import { runBots } from './bots.js';
 import { isSupabaseProxyPath, supabaseProxy } from './supabase-proxy.js';
 
+// Public custom domain stays closed until launch; the real application is
+// served only on workers.dev. To launch: drop this hostname check (and its test).
+//
+// How the closed domain stays closed although static files skip this Worker
+// (wrangler.jsonc, audit M6): the page itself ("/", "/index.html", "/index") is
+// in `run_worker_first`, and `not_found_handling` is "none", so every path that
+// is not a real file — deep links included — also reaches this Worker. Only the
+// existing files (scripts, styles, memes, vendor libraries) are served without
+// it, on both hostnames; they are public on workers.dev anyway.
+const CLOSED_HOSTNAME = 'burmalda.fans';
+
+const MAINTENANCE_HTML = `<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex,nofollow">
+  <title>Burmalda</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; min-height: 100%; }
+    body {
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+      background: #111;
+      color: #f3f3f3;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    main { max-width: 640px; text-align: center; }
+    h1 { margin: 0 0 12px; font-size: clamp(42px, 10vw, 88px); line-height: 1; letter-spacing: -0.04em; }
+    p { margin: 0; font-size: 18px; opacity: 0.65; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Burmalda</h1>
+    <p>Скоро здесь что-то будет.</p>
+  </main>
+</body>
+</html>
+`;
+
+const maintenancePage = () => withSecurityHeaders(new Response(MAINTENANCE_HTML, {
+  status: 200,
+  headers: {
+    'content-type': 'text/html; charset=utf-8',
+    'cache-control': 'no-store',
+    'x-robots-tag': 'noindex, nofollow',
+  },
+}));
+
 const isPageLoad = (request) => request.method === 'GET' &&
   (request.headers.get('sec-fetch-mode') === 'navigate' || /\btext\/html\b/.test(request.headers.get('accept') || ''));
 
@@ -71,6 +124,12 @@ async function throwGrain(request, env) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    if (url.hostname === CLOSED_HOSTNAME) {
+      if (url.pathname.startsWith('/api/') || isSupabaseProxyPath(url.pathname)) {
+        return json({ code: 'SITE_NOT_LIVE', message: 'Site is not publicly available yet' }, 503);
+      }
+      return maintenancePage();
+    }
     // The page reaches Supabase through this site (worker/supabase-proxy.js).
     if (isSupabaseProxyPath(url.pathname)) return supabaseProxy(request, env);
     if (url.pathname === '/api/throw-grain') return throwGrain(request, env);
