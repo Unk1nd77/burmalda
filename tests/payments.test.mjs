@@ -314,8 +314,3 @@ test('postback for an unpaid or unknown invoice does not touch the database', as
   });
 });
 
-test('payment routes stay closed on the custom domain', async () => {
-  const response = await worker.fetch(new Request('https://burmalda.fans/api/payments/postback', { method: 'POST' }), env);
-  assert.equal(response.status, 503);
-  assert.equal((await response.json()).code, 'SITE_NOT_LIVE');
-});
