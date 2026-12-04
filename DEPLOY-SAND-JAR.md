@@ -185,7 +185,7 @@ gap detection, reconnect, visibility/online recovery и 5-секундный saf
 ## Local verification
 
 ```sh
-cd /Users/dmitriy/Downloads/sand-jar
+cd /Users/dmitriy/Downloads/burmalda
 npm ci
 npm run lint
 npm run check:site
