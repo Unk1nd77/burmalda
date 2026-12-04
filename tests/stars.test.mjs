@@ -44,6 +44,24 @@ async function withUpstreams(routes, run) {
   finally { globalThis.fetch = originalFetch; console.error = originalError; }
 }
 
+// /api/config reads the database's money settings (027) as the Worker: the one call it may make.
+const MONEY_SETTINGS = `${env.SUPABASE_URL}/rest/v1/rpc/get_money_settings`;
+const moneySettings = { '/rpc/get_money_settings': () => Response.json({ ton_usd_rate: '2.5' }) };
+const onlyMoneySettings = (calls) => {
+  for (const call of calls) {
+    assert.equal(call.url, MONEY_SETTINGS);
+    assert.equal(call.headers.authorization, undefined);
+  }
+};
+const config = async (environment) => {
+  let body;
+  await withUpstreams(moneySettings, async (calls) => {
+    body = await (await worker.fetch(new Request('https://app.test/api/config'), environment)).json();
+    onlyMoneySettings(calls);
+  });
+  return body;
+};
+
 const paid = (extra = {}) => ({
   update_id: 1,
   message: { message_id: 5, successful_payment: {
@@ -52,7 +70,7 @@ const paid = (extra = {}) => ({
 });
 
 test('Stars are off unless the bot token, the webhook secret and the rate are all set', async () => {
-  await withUpstreams({}, async (calls) => {
+  await withUpstreams(moneySettings, async (calls) => {
     for (const missing of ['TELEGRAM_BOT_TOKEN', 'TELEGRAM_WEBHOOK_SECRET', 'STAR_PRICE_NANOTON']) {
       const environment = { ...env, [missing]: undefined };
       const response = await invoiceRequest({ stars: 125 }, environment);
@@ -62,19 +80,21 @@ test('Stars are off unless the bot token, the webhook secret and the rate are al
         // Without the token or the webhook secret the webhook cannot be trusted at all.
         assert.equal((await webhook(paid(), env.TELEGRAM_WEBHOOK_SECRET, environment)).status, 503, missing);
       }
-      const config = await (await worker.fetch(new Request('https://app.test/api/config'), environment)).json();
-      assert.equal(config.topup.stars, null, missing);
+      const shown = await (await worker.fetch(new Request('https://app.test/api/config'), environment)).json();
+      assert.equal(shown.topup.stars, null, missing);
     }
-    assert.equal(calls.length, 0);
+    // No Telegram call and no other RPC: only /api/config's money settings, once per config request.
+    assert.equal(calls.length, 3);
+    onlyMoneySettings(calls);
   });
 });
 
 test('a star rate above 0.1 TON is a typo: Stars stay off (audit2 L4)', async () => {
   for (const rate of ['100000001', '4000000000', '999999999999']) {
-    const config = await (await worker.fetch(new Request('https://app.test/api/config'), { ...env, STAR_PRICE_NANOTON: rate })).json();
-    assert.equal(config.topup.stars, null, rate);
+    const typo = await config({ ...env, STAR_PRICE_NANOTON: rate });
+    assert.equal(typo.topup.stars, null, rate);
   }
-  const top = await (await worker.fetch(new Request('https://app.test/api/config'), { ...env, STAR_PRICE_NANOTON: '100000000' })).json();
+  const top = await config({ ...env, STAR_PRICE_NANOTON: '100000000' });
   assert.equal(top.topup.stars.star_price_nanoton, '100000000');
 });
 
@@ -98,19 +118,19 @@ test('Stars switched off (rate removed) with invoices still out: paid stars are 
 });
 
 test('config offers the grain packs in stars: at 1 star = 1 grain, 10 / 50 / 100 stars, the smallest pack is the minimum', async () => {
-  const config = await (await worker.fetch(new Request('https://app.test/api/config'), env)).json();
-  assert.deepEqual(config.topup.stars, { star_price_nanoton: '8000000', min_stars: 10, amounts: [10, 50, 100] });
-  assert.equal(config.grain_price_nanoton, '8000000');
+  const offer = await config(env);
+  assert.deepEqual(offer.topup.stars, { star_price_nanoton: '8000000', min_stars: 10, amounts: [10, 50, 100] });
+  assert.equal(offer.grain_price_nanoton, '8000000');
   // The 0.5 TON minimum is for TON transfers: it does not raise the Stars minimum.
-  assert.equal(config.topup.ton.min_nanoton, '500000000');
+  assert.equal(offer.topup.ton.min_nanoton, '500000000');
 
   // Another rate: the stars whose TON buys each pack (rounded up).
-  const half = await (await worker.fetch(new Request('https://app.test/api/config'), { ...env, STAR_PRICE_NANOTON: '4000000' })).json();
+  const half = await config({ ...env, STAR_PRICE_NANOTON: '4000000' });
   assert.deepEqual(half.topup.stars, { star_price_nanoton: '4000000', min_stars: 20, amounts: [20, 100, 200] });
-  const odd = await (await worker.fetch(new Request('https://app.test/api/config'), { ...env, STAR_PRICE_NANOTON: '3000000' })).json();
+  const odd = await config({ ...env, STAR_PRICE_NANOTON: '3000000' });
   assert.deepEqual(odd.topup.stars.amounts, [27, 134, 267]);
   // Without a grain price there are no packs to offer: Stars stay off.
-  const noPrice = await (await worker.fetch(new Request('https://app.test/api/config'), { ...env, GRAIN_PRICE_NANOTON: undefined })).json();
+  const noPrice = await config({ ...env, GRAIN_PRICE_NANOTON: undefined });
   assert.equal(noPrice.topup.stars, null);
 });
 

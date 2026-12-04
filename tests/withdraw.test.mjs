@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { Address, Cell } from '@ton/core';
 import worker from '../worker/index.js';
 import { friendlyAddress } from '../worker/withdrawals.js';
 
@@ -17,7 +18,10 @@ const env = {
   THROW_RATE_LIMITER: { limit: async () => ({ success: true }) },
   ASSETS: { fetch: async () => new Response('asset', { status: 404 }) },
 };
-const adminEnv = { ...env, ADMIN_TOKEN };
+// The game wallet: /admin prepares transfers from it and shows what it holds.
+const GAME = 'UQBTv_M24QMqbiyEhnjNCfYU50L2RfmH9JCUiTw1xpknCQqR';
+const GAME_RAW = Address.parse(GAME).toRawString();
+const adminEnv = { ...env, ADMIN_TOKEN, TON_WALLET_ADDRESS: GAME };
 const ORIGIN = 'https://burmalda.workers.dev';
 
 // Replaces fetch with `reply(url, init)`; returns the recorded upstream calls.
@@ -104,61 +108,167 @@ test('/admin is rate-limited like /api, before the token is even looked at', asy
   assert.deepEqual(keys, ['admin:203.0.113.9', 'admin:unknown']);
 });
 
-test('/admin overview: the Worker asks the database as itself (gateway secret, no player JWT) and adds the Tonkeeper link and the wallet age', async () => {
+// The /admin API's upstreams: the database by RPC name, toncenter for the game
+// wallet's TON (getAddressBalance) and USDT (v3 jetton/wallets: none here).
+const adminUpstream = (rpcs, tonNanoton = '5000000000') => (url) => {
+  if (url.includes('/api/v2/getAddressBalance')) return rpcReply({ ok: true, result: tonNanoton });
+  if (url.includes('/api/v3/jetton/wallets')) return rpcReply({ jetton_wallets: [] });
+  const name = /\/rest\/v1\/rpc\/([a-z_]+)$/.exec(url)?.[1];
+  if (!name || !rpcs[name]) throw new Error(`unexpected upstream call: ${url}`);
+  const answer = rpcs[name];
+  return typeof answer === 'function' ? answer() : rpcReply(answer);
+};
+const rpcNames = (calls) => calls.map((call) => /\/rpc\/([a-z_]+)$/.exec(call.url)?.[1]).filter(Boolean);
+const commentOf = (payload) => {
+  const slice = Cell.fromBase64(payload).beginParse();
+  assert.equal(slice.loadUint(32), 0);
+  return slice.loadStringTail();
+};
+
+test('/admin overview: the Worker asks the database as itself (gateway secret, no player JWT), adds the game wallet\'s holdings, the wallet age and each button\'s plan', async () => {
   const created = '2026-10-15T12:00:00.000Z';
   const rows = {
     withdrawals: [
-      { id: randomUUID(), account_id: randomUUID(), nickname: 'Вася', amount_nanoton: '4500000000', destination: RAW,
-        status: 'requested', tx_hash: null, created_at: created, decided_at: null, wallet_linked_at: '2026-10-15T02:00:00.000Z' },
-      { id: randomUUID(), account_id: randomUUID(), nickname: 'Петя', amount_nanoton: '100000000', destination: RAW,
-        status: 'sent', tx_hash: 'abc', created_at: created, decided_at: created, wallet_linked_at: '2026-10-01T00:00:00.000Z' },
+      { id: randomUUID(), account_id: randomUUID(), nickname: 'Вася', kind: 'withdrawal', currency: 'TON', amount_nanoton: '4500000000', amount_to_send: '4490000000',
+        destination: RAW, status: 'requested', tx_hash: null, created_at: created, decided_at: null, wallet_linked_at: '2026-10-15T02:00:00.000Z' },
+      { id: randomUUID(), account_id: randomUUID(), nickname: 'Петя', kind: 'withdrawal', currency: 'TON', amount_nanoton: '100000000', amount_to_send: '90000000',
+        destination: RAW, status: 'sent', tx_hash: 'abc', created_at: created, decided_at: created, wallet_linked_at: '2026-10-01T00:00:00.000Z' },
     ],
     reviews: [{ round_id: 7, winner_grain: 9, nickname: null, pot_nanoton: '5000000000', winnings_nanoton: '4500000000', commission_nanoton: '500000000', note: 'winning grain has no owner' }],
   };
-  await upstream(() => rpcReply(rows), async (calls) => {
+  await upstream(adminUpstream({ admin_overview: rows }), async (calls) => {
     const response = await worker.fetch(admin('/admin/api/overview'), adminEnv);
     assert.equal(response.status, 200);
     assert.equal(response.headers.get('cache-control'), 'no-store');
     const data = await response.json();
-    assert.equal(calls.length, 1);
-    assert.equal(calls[0].url, 'https://example.supabase.co/rest/v1/rpc/admin_overview');
-    assert.equal(calls[0].init.headers.authorization, undefined);
-    assert.equal(calls[0].body.p_gateway_secret, env.SAND_WORKER_SECRET);
-    assert.doesNotMatch(JSON.stringify(calls[0]), new RegExp(ADMIN_TOKEN));
+    assert.deepEqual(rpcNames(calls), ['admin_overview']);
+    const [overview] = calls;
+    assert.equal(overview.url, 'https://example.supabase.co/rest/v1/rpc/admin_overview');
+    assert.equal(overview.init.headers.authorization, undefined);
+    assert.deepEqual(overview.body, { p_limit: 300, p_gateway_secret: env.SAND_WORKER_SECRET });
+    assert.ok(calls.some((call) => call.url.includes('/api/v2/getAddressBalance')));
+    assert.ok(calls.some((call) => call.url.includes('/api/v3/jetton/wallets')));
+    for (const call of calls) assert.doesNotMatch(JSON.stringify(call), new RegExp(ADMIN_TOKEN));
+
+    assert.deepEqual(data.game, { address: GAME, raw: GAME_RAW, network: '-239', ton_nanoton: '5000000000', usdt_micro: '0' });
     const [fresh, old] = data.withdrawals;
     const friendly = friendlyAddress(RAW);
     assert.match(friendly, /^UQ[A-Za-z0-9_-]{46}$/);
     assert.equal(fresh.destination_friendly, friendly);
-    assert.equal(fresh.transfer_url, `ton://transfer/${friendly}?amount=4500000000`);
+    // No ton:// link any more: the owner confirms a transfer the server prepares (/admin/api/prepare).
+    assert.equal(fresh.transfer_url, undefined);
     assert.equal(fresh.wallet_age_ms, 10 * 3600 * 1000);
     assert.equal(fresh.fresh_wallet, true);   // linked 10 h before the request
     assert.equal(old.fresh_wallet, false);
+    assert.deepEqual(fresh.plan, { state: 'ready', steps: 'pay', label: 'Выплатить 4,49 TON', text: '' });
+    assert.equal(old.plan, null);
     assert.equal(data.reviews[0].round_id, 7);
   });
 });
 
-test('/admin «Отправлено» / «Отклонить»: ids and tx hashes are checked before the database; refusals come back with their code', async () => {
+test('/admin actions: reject / clear check their ids before the database; prepare / refund build the transfer from the database\'s reservation; «Отправлено» is gone', async () => {
+  // Nothing reaches the database with a bad id or action. The old «Отправлено» (sent + tx hash) was
+  // removed in 48dcfec: a withdrawal closes only when the wallet scan sees its transfer on chain.
   await upstream(null, async () => {
-    assert.equal((await worker.fetch(admin('/admin/api/sent', { id: 'nope' }), adminEnv)).status, 400);
-    assert.equal((await worker.fetch(admin('/admin/api/reject', {}), adminEnv)).status, 400);
-    const badHash = await worker.fetch(admin('/admin/api/sent', { id: randomUUID(), tx_hash: 'has spaces <b>' }), adminEnv);
-    assert.equal(badHash.status, 400);
-    assert.equal((await badHash.json()).code, 'INVALID_TX_HASH');
+    for (const body of [{ id: randomUUID(), tx_hash: 'abc' }, { id: 'nope' }, {}]) {
+      assert.equal((await worker.fetch(admin('/admin/api/sent', body), adminEnv)).status, 404);
+    }
+    for (const body of [{}, { id: 'nope' }, { id: 42 }, { id: `${randomUUID()}x` }]) {
+      const response = await worker.fetch(admin('/admin/api/reject', body), adminEnv);
+      assert.equal(response.status, 400, JSON.stringify(body));
+      assert.equal((await response.json()).code, 'INVALID_ID');
+    }
+    for (const [body, code] of [
+      [{ what: 'sent', id: randomUUID() }, 'INVALID_ACTION'],
+      [{ id: randomUUID() }, 'INVALID_ACTION'],
+      [{ what: 'pay', id: '42' }, 'INVALID_ID'],
+      [{ what: 'swap', id: 'nope' }, 'INVALID_ID'],
+      [{ what: 'refund', id: randomUUID() }, 'INVALID_ID'],
+      [{ what: 'refund', id: '1'.repeat(19) }, 'INVALID_ID'],
+      [{ what: 'refund', id: '4 2' }, 'INVALID_ID'],
+    ]) {
+      const response = await worker.fetch(admin('/admin/api/clear', body), adminEnv);
+      assert.equal(response.status, 400, JSON.stringify(body));
+      assert.equal((await response.json()).code, code, JSON.stringify(body));
+    }
+    // Without the game wallet the server cannot prepare a transfer.
+    for (const path of ['/admin/api/prepare', '/admin/api/refund', '/admin/api/overview']) {
+      const response = await worker.fetch(admin(path, { id: randomUUID() }), { ...adminEnv, TON_WALLET_ADDRESS: undefined });
+      assert.equal(response.status, 503, path);
+      assert.equal((await response.json()).code, 'PAYMENTS_NOT_CONFIGURED');
+    }
   });
+
   const id = randomUUID();
-  await upstream((url) => (url.endsWith('admin_reject_withdrawal')
-    ? rpcReply({ code: 'PT409', message: 'decided', hint: 'WITHDRAWAL_DECIDED' }, 409)
-    : rpcReply({ id, status: 'sent', changed: true })), async (calls) => {
-    const sent = await worker.fetch(admin('/admin/api/sent', { id, tx_hash: '  Ab12+/=_-cd  ' }), adminEnv);
-    assert.equal(sent.status, 200);
-    assert.deepEqual(calls[0].body, { p_withdrawal_id: id, p_tx_hash: 'Ab12+/=_-cd', p_gateway_secret: env.SAND_WORKER_SECRET });
-    const noHash = await worker.fetch(admin('/admin/api/sent', { id, tx_hash: '' }), adminEnv);
-    assert.equal(noHash.status, 200);
-    assert.equal(calls[1].body.p_tx_hash, null);
-    const refused = await worker.fetch(admin('/admin/api/reject', { id }), adminEnv);
+  await upstream(adminUpstream({
+    admin_reject_withdrawal: () => rpcReply({ code: 'PT409', message: 'decided', hint: 'WITHDRAWAL_DECIDED' }, 409),
+    admin_clear_reservation: { cleared: true },
+  }), async (calls) => {
+    const refused = await worker.fetch(admin('/admin/api/reject', { id: id.toUpperCase() }), adminEnv);
     assert.equal(refused.status, 409);
     assert.equal((await refused.json()).code, 'WITHDRAWAL_DECIDED');
-    assert.equal(calls[2].url, 'https://example.supabase.co/rest/v1/rpc/admin_reject_withdrawal');
+    assert.equal(calls[0].url, 'https://example.supabase.co/rest/v1/rpc/admin_reject_withdrawal');
+    assert.equal(calls[0].init.headers.authorization, undefined);
+    assert.deepEqual(calls[0].body, { p_withdrawal_id: id, p_gateway_secret: env.SAND_WORKER_SECRET });
+
+    assert.equal((await worker.fetch(admin('/admin/api/clear', { what: 'pay', id: id.toUpperCase() }), adminEnv)).status, 200);
+    assert.equal((await worker.fetch(admin('/admin/api/clear', { what: 'refund', id: '42' }), adminEnv)).status, 200);
+    assert.deepEqual(calls.slice(1).map((call) => call.body), [
+      { p_what: 'pay', p_withdrawal_id: id, p_transfer_id: null, p_gateway_secret: env.SAND_WORKER_SECRET },
+      { p_what: 'refund', p_withdrawal_id: null, p_transfer_id: '42', p_gateway_secret: env.SAND_WORKER_SECRET },
+    ]);
+  });
+
+  // prepare / refund: the request must be one the overview lists and ready; the amount and the
+  // wallet then come from the database's reservation (admin_prepare_*), not from the page.
+  const waiting = randomUUID();
+  const overview = {
+    withdrawals: [
+      { id, kind: 'withdrawal', currency: 'TON', status: 'requested', amount_to_send: '4490000000', destination: RAW },
+      { id: waiting, kind: 'withdrawal', currency: 'TON', status: 'requested', amount_to_send: '4490000000', destination: RAW, pay_sent_at: new Date().toISOString() },
+    ],
+    unidentified: [{ id: '42', currency: 'TON', value: '700000000', sender: RAW }],
+  };
+  await upstream(adminUpstream({
+    admin_overview: overview,
+    admin_prepare_pay: { amount_to_send: '4480000000', destination: RAW },
+    admin_prepare_refund: { currency: 'TON', value: '700000000', sender: RAW },
+  }), async (calls) => {
+    for (const [path, body, status] of [
+      ['/admin/api/prepare', { id: randomUUID() }, 404],
+      ['/admin/api/prepare', { id: 'nope' }, 404],
+      ['/admin/api/prepare', { id: waiting }, 409],   // passed to the wallet a minute ago: not offered twice
+      ['/admin/api/refund', { id: '43' }, 404],
+    ]) {
+      const response = await worker.fetch(admin(path, body), adminEnv);
+      assert.equal(response.status, status, JSON.stringify(body));
+      assert.equal((await response.json()).code, 'NOT_READY');
+    }
+    assert.deepEqual(rpcNames(calls), ['admin_overview', 'admin_overview', 'admin_overview', 'admin_overview']);
+
+    calls.length = 0;
+    const pay = await worker.fetch(admin('/admin/api/prepare', { id: id.toUpperCase() }), adminEnv);
+    assert.equal(pay.status, 200);
+    const prepared = await pay.json();
+    assert.deepEqual(rpcNames(calls), ['admin_overview', 'admin_prepare_pay']);
+    assert.deepEqual(calls.at(-1).body, { p_withdrawal_id: id, p_gateway_secret: env.SAND_WORKER_SECRET });
+    assert.equal(prepared.steps, 'pay');
+    assert.equal(prepared.messages.length, 1);
+    const [message] = prepared.messages;
+    assert.equal(message.address, friendlyAddress(RAW));
+    assert.equal(message.amount, '4480000000'); // the database's amount
+    assert.equal(commentOf(message.payload), `w:${id}`);
+
+    calls.length = 0;
+    const refund = await worker.fetch(admin('/admin/api/refund', { id: '42' }), adminEnv);
+    assert.equal(refund.status, 200);
+    const back = await refund.json();
+    assert.deepEqual(rpcNames(calls), ['admin_overview', 'admin_prepare_refund']);
+    assert.deepEqual(calls.at(-1).body, { p_transfer_id: '42', p_gateway_secret: env.SAND_WORKER_SECRET });
+    assert.equal(back.messages.length, 1);
+    assert.equal(back.messages[0].address, friendlyAddress(RAW));
+    assert.equal(back.messages[0].amount, '700000000');
+    assert.equal(commentOf(back.messages[0].payload), 'r:42');
   });
 });
 
@@ -213,7 +323,7 @@ test('«Вывести»: the request id and the amount are checked before the d
   });
 });
 
-test('«Вывести»: a valid request goes to request_withdrawal as the player, with the minimum; wallets come back as UQ…', async () => {
+test('«Вывести»: a valid request goes to request_withdrawal as the player (the database keeps its own minimum); wallets come back as UQ…', async () => {
   const requestId = randomUUID();
   const state = {
     withdrawable_nanoton: '0', ton_balance: '0', wallet: RAW, replayed: false,
@@ -227,7 +337,7 @@ test('«Вывести»: a valid request goes to request_withdrawal as the play
     assert.equal(calls[0].url, 'https://example.supabase.co/rest/v1/rpc/request_withdrawal');
     assert.equal(calls[0].init.headers.authorization, 'Bearer player.jwt');
     assert.deepEqual(calls[0].body, {
-      p_request_id: requestId, p_amount_nanoton: '4500000000', p_min_nanoton: '100000000', p_gateway_secret: env.SAND_WORKER_SECRET,
+      p_request_id: requestId, p_amount_nanoton: '4500000000', p_gateway_secret: env.SAND_WORKER_SECRET,
     });
     assert.equal(data.wallet, friendlyAddress(RAW));
     assert.equal(data.items[0].destination, friendlyAddress(RAW));
@@ -243,6 +353,9 @@ test('«Вывести»: the database\'s refusals reach the page with a Russian
     [rpcReply({ code: 'PT409', message: 'Link a TON wallet first', hint: 'WALLET_REQUIRED' }, 409),
       409, 'WALLET_REQUIRED', 'Сначала привяжите TON-кошелёк — выводим только на него.'],
     [rpcReply({ code: 'PT403', message: 'Sign-in required', hint: 'SIGN_IN_REQUIRED' }, 403), 403, 'SIGN_IN_REQUIRED', 'Войдите в профиль.'],
+    // The database's own minimum (027) may be above the Worker's pre-check: its number is shown.
+    [rpcReply({ code: 'PT400', message: 'Too small', hint: 'AMOUNT_TOO_SMALL', details: '{"min_nanoton": "2500000000"}' }, 400),
+      400, 'AMOUNT_TOO_SMALL', 'Минимум для вывода — 2.5 TON.'],
   ];
   for (const [reply, status, code, message] of replies) {
     await upstream(() => reply.clone(), async () => {
@@ -252,6 +365,7 @@ test('«Вывести»: the database\'s refusals reach the page with a Russian
       assert.equal(data.code, code);
       assert.equal(data.message, message);
       if (code === 'NOT_WITHDRAWABLE') assert.equal(data.withdrawable_nanoton, '1500000000');
+      if (code === 'AMOUNT_TOO_SMALL') assert.equal(data.min_nanoton, '2500000000');
     });
   }
   // The database did not answer: the same request id is safe to repeat.

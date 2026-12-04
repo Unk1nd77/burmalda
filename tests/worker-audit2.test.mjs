@@ -30,6 +30,9 @@ const signLogin = (fields, token = BOT_TOKEN) => {
   return { ...fields, hash: createHmac('sha256', secret).update(checkString).digest('hex') };
 };
 const now = () => Math.floor(Date.now() / 1000);
+// /api/config reads the database's money settings (027) as the Worker — the one call it makes
+// (refused here like any other: the config is still served, without the database's numbers).
+const MONEY_SETTINGS = `${env.SUPABASE_URL}/rest/v1/rpc/get_money_settings`;
 
 async function noNetwork(run) {
   const originalFetch = globalThis.fetch;
@@ -92,7 +95,7 @@ test('HOLDS: without TELEGRAM_BOT_TOKEN Telegram login, Stars and the webhook ar
     const config = await (await worker.fetch(new Request('https://app.test/api/config'), off)).json();
     assert.equal(config.login.telegram, null);
     assert.equal(config.topup.stars, null);
-    assert.deepEqual(calls, []);
+    assert.deepEqual(calls, [MONEY_SETTINGS]);
   });
 });
 
@@ -109,7 +112,8 @@ test('HOLDS: the webhook ignores everything without the exact secret header; /ap
     const text = await (await worker.fetch(new Request('https://app.test/api/config'), env)).text();
     assert.equal(text.includes('AAFakeToken'), false);
     assert.equal(text.includes(env.TELEGRAM_WEBHOOK_SECRET), false);
-    assert.deepEqual(calls, []);
+    assert.match(text, /"bot_id":123456789/);
+    assert.deepEqual(calls, [MONEY_SETTINGS]);
   });
 });
 

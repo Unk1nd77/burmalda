@@ -81,16 +81,23 @@ test('forged, tampered, stale or malformed Login Widget payloads are rejected', 
 });
 
 test('Telegram sign-in is off without the bot token, and never touches the database then', async () => {
+  const MONEY_SETTINGS = `${env.SUPABASE_URL}/rest/v1/rpc/get_money_settings`;
   await withSupabase(() => Response.json({}), async (calls) => {
     const response = await post('/api/account/telegram', { auth: signLogin(user()) }, { ...env, TELEGRAM_BOT_TOKEN: undefined });
     assert.equal(response.status, 503);
     assert.equal((await response.json()).code, 'TELEGRAM_NOT_CONFIGURED');
+    assert.equal(calls.length, 0);
+    // /api/config reads only the money settings (027), as the Worker: no sign-in RPC, no Telegram.
     const config = await (await worker.fetch(new Request('https://app.test/api/config'), { ...env, TELEGRAM_BOT_TOKEN: undefined })).json();
     assert.equal(config.login.telegram, null);
-    assert.equal(calls.length, 0);
+    assert.deepEqual(calls.map((call) => call.url), [MONEY_SETTINGS]);
+    assert.equal(calls[0].headers.authorization, undefined);
   });
-  const config = await (await worker.fetch(new Request('https://app.test/api/config'), env)).json();
-  assert.deepEqual(config.login.telegram, { bot_id: 123456789 });
+  await withSupabase(() => Response.json({}), async (calls) => {
+    const config = await (await worker.fetch(new Request('https://app.test/api/config'), env)).json();
+    assert.deepEqual(config.login.telegram, { bot_id: 123456789 });
+    assert.deepEqual(calls.map((call) => call.url), [MONEY_SETTINGS]);
+  });
 });
 
 test('a forged sign-in is refused before the database; a real one signs the session in', async () => {

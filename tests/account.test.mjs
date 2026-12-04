@@ -40,24 +40,51 @@ async function withUpstreams(routes, run) {
 
 const refusal = (status, hint, extra = {}) => () => Response.json({ code: `PT${status}`, message: hint, hint, ...extra }, { status });
 
-test('config tells the page the grain price, packs and top-up amounts, and is cacheable', async () => {
-  const response = await worker.fetch(new Request('https://app.test/api/config'), env);
-  assert.equal(response.status, 200);
-  assert.match(response.headers.get('cache-control'), /max-age=300/);
-  assert.deepEqual(await response.json(), {
-    grain_price_nanoton: '8000000',
-    packs: [10, 50, 100],
-    topup: { ton: { min_nanoton: '500000000', amounts_nanoton: ['500000000', '1000000000', '5000000000'] }, stars: null },
-    login: { ton: true, telegram: null },
-    test_coins: false, // only TEST_COINS = "on" on *.workers.dev (tests/test-coins.test.mjs)
+test('config tells the page the grain price, packs, top-up and withdrawal amounts, and is cacheable', async () => {
+  // The money settings are the database's (027), asked by the Worker as itself — never with a player's session.
+  const settings = { ton_usd_rate: '2.5', withdraw_min_nanoton: '100000000', withdraw_fee_nanoton: '10000000' };
+  await withUpstreams({ '/rpc/get_money_settings': () => Response.json(settings) }, async (calls) => {
+    const response = await worker.fetch(new Request('https://app.test/api/config'), env);
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('cache-control'), /^public, max-age=60$/);
+    assert.deepEqual(await response.json(), {
+      currency: 'TON',
+      grain_price_nanoton: '8000000',
+      packs: [10, 50, 100],
+      withdraw: { min_nanoton: '100000000', fee_nanoton: '10000000' },
+      topup: {
+        ton: { min_nanoton: '500000000', max_nanoton: '10000000000000', amounts_nanoton: ['500000000', '1000000000', '5000000000'] },
+        // 0.5 TON at 2.5 USD/TON = 1.25 USDT minimum; credited as TON at the rate.
+        usdt: { rate: '2.5', min_micro: '1250000', max_micro: '100000000000', amounts_micro: ['5000000', '10000000'], gas_nanoton: '50000000' },
+        stars: null,
+      },
+      login: { ton: true, telegram: null },
+      test_coins: false, // only TEST_COINS = "on" on *.workers.dev (tests/test-coins.test.mjs)
+    });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, 'https://example.supabase.co/rest/v1/rpc/get_money_settings');
+    assert.equal(calls[0].headers.authorization, undefined);
+    assert.deepEqual(calls[0].body, { p_gateway_secret: env.SAND_WORKER_SECRET });
+
+    const custom = await (await worker.fetch(new Request('https://app.test/api/config'), { ...env, TOPUP_MIN_NANOTON: '2000000000' })).json();
+    // The quick buttons at or above the minimum (3200bb3); only when none is left, the minimum itself.
+    assert.deepEqual(custom.topup.ton.amounts_nanoton, ['5000000000']);
+    assert.equal(custom.topup.ton.min_nanoton, '2000000000');
+    const high = await (await worker.fetch(new Request('https://app.test/api/config'), { ...env, TOPUP_MIN_NANOTON: '20000000000' })).json();
+    assert.deepEqual(high.topup.ton.amounts_nanoton, ['20000000000']);
+
+    const off = await (await worker.fetch(new Request('https://app.test/api/config'), { ...env, TON_WALLET_ADDRESS: '' })).json();
+    assert.equal(off.topup.ton, null);
+    assert.equal(off.topup.usdt, null);
+    assert.equal((await worker.fetch(new Request('https://app.test/api/config', { method: 'POST' }), env)).status, 405);
   });
-
-  const custom = await (await worker.fetch(new Request('https://app.test/api/config'), { ...env, TOPUP_MIN_NANOTON: '2000000000' })).json();
-  assert.deepEqual(custom.topup.ton.amounts_nanoton, ['2000000000', '5000000000']);
-
-  const off = await (await worker.fetch(new Request('https://app.test/api/config'), { ...env, TON_WALLET_ADDRESS: '' })).json();
-  assert.equal(off.topup.ton, null);
-  assert.equal((await worker.fetch(new Request('https://app.test/api/config', { method: 'POST' }), env)).status, 405);
+  // The database does not answer: no rate, so no USDT top-up; the Worker's own minimum for withdrawals.
+  await withUpstreams({ '/rpc/get_money_settings': () => new Response('{}', { status: 503 }) }, async () => {
+    const config = await (await worker.fetch(new Request('https://app.test/api/config'), env)).json();
+    assert.equal(config.topup.usdt, null);
+    assert.equal(config.topup.ton.min_nanoton, '500000000');
+    assert.deepEqual(config.withdraw, { min_nanoton: '100000000', fee_nanoton: null });
+  });
 });
 
 test('profile, logout, buy and top-up need a session, same origin and JSON before any upstream call', async () => {
@@ -173,12 +200,12 @@ test('buy sends no price at all — the database charges its own (audit2 M2), ne
 
 test('not enough TON comes back as 402 with the balance and the cost (the database\'s cost)', async () => {
   await withUpstreams({
-    '/rpc/buy_grains': refusal(402, 'INSUFFICIENT_TON', { details: JSON.stringify({ ton_balance: '30000000', cost_nanoton: '200000000' }) }),
+    '/rpc/buy_grains': refusal(402, 'INSUFFICIENT_BALANCE', { details: JSON.stringify({ ton_balance: '30000000', cost_nanoton: '200000000' }) }),
   }, async () => {
     const response = await post('/api/account/buy', { request_id: REQUEST_ID, grains: 10 });
     assert.equal(response.status, 402);
     assert.deepEqual(await response.json(), {
-      code: 'INSUFFICIENT_TON', message: 'Не хватает TON на балансе.', ton_balance: '30000000', cost_nanoton: '200000000',
+      code: 'INSUFFICIENT_BALANCE', message: 'Не хватает денег на балансе.', ton_balance: '30000000', cost_nanoton: '200000000',
     });
   });
 });
@@ -215,15 +242,16 @@ test('TON top-up validates the amount, records the payment and returns the trans
     const response = await post('/api/account/topup', { amount_nanoton: '1000000000' });
     assert.equal(response.status, 201);
     const result = await response.json();
+    // For TON Connect: one message to the game wallet, the payment id as its comment.
+    assert.match(result.payment_id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
     assert.deepEqual(result, {
       payment_id: result.payment_id,
-      provider: 'ton',
-      address: WALLET,
-      amount_nanoton: '1000000000',
-      amount_ton: '1',
-      comment: result.payment_id,
-      payload: beginCell().storeUint(0, 32).storeStringTail(result.payment_id).endCell().toBoc().toString('base64'),
-      pay_url: `ton://transfer/${WALLET}?amount=1000000000&text=${result.payment_id}`,
+      currency: 'ton',
+      message: {
+        address: WALLET,
+        amount_nanoton: '1000000000',
+        payload: beginCell().storeUint(0, 32).storeStringTail(result.payment_id).endCell().toBoc().toString('base64'),
+      },
     });
     assert.equal(calls[0].headers.authorization, 'Bearer user-jwt');
     assert.deepEqual(calls[0].body, {
