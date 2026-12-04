@@ -5,23 +5,27 @@
   "type": "module",
   "scripts": {
     "dev": "npm run dev:site",
-    "build": "npm run check:site",
+    "build": "npm run vendor && npm run check:site",
     "dev:site": "wrangler dev --local --port 8787 --local-upstream localhost:8787",
     "lint": "eslint .",
     "check:site": "node scripts/check-site.mjs",
-    "test:site": "node --test tests/game-store.test.mjs tests/worker.test.mjs tests/payments.test.mjs tests/wallet.test.mjs",
+    "test:site": "node --test tests/game-store.test.mjs tests/worker.test.mjs tests/payments.test.mjs tests/wallet.test.mjs tests/account.test.mjs tests/telegram.test.mjs tests/stars.test.mjs tests/worker-audit2.test.mjs tests/withdraw.test.mjs tests/healthcheck.test.mjs tests/test-coins.test.mjs",
     "test:browser": "playwright test",
-    "test": "npm run test:site && npm run test:browser",
-    "deploy:check": "node scripts/check-site.mjs --require-config && wrangler deploy --dry-run",
-    "deploy:site": "node scripts/check-site.mjs --require-config && wrangler deploy"
+    "test": "npm run test:site && npm run test:db && npm run test:browser",
+    "deploy:check": "npm run vendor && node scripts/check-site.mjs --require-config && wrangler deploy --dry-run",
+    "deploy:site": "npm run vendor && node scripts/check-site.mjs --require-config && wrangler deploy",
+    "test:db": "node --test tests/db/accounts.test.mjs tests/db/snapshot.test.mjs tests/db/audit2.test.mjs tests/db/payout.test.mjs tests/db/test-coins.test.mjs",
+    "vendor": "node scripts/vendor.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@playwright/test": "1.63.0",
     "@supabase/supabase-js": "2.117.1",
+    "@tonconnect/ui": "3.0.2",
     "esbuild": "0.28.1",
     "eslint": "^10.10.0",
     "globals": "^17.12.0",
+    "three": "0.186.0",
     "wrangler": "^4.139.0"
   },
   "dependencies": {

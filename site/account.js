@@ -1,122 +1,123 @@
-// Player account = TON wallet, connected through TON Connect. The wallet signs
-// a ton_proof over a server challenge; the Worker verifies it and links the
-// wallet to this session. Purchased grains belong to the wallet.
-const $ = (id) => document.getElementById(id);
-const TON_CONNECT_URL = 'https://esm.sh/@tonconnect/ui@3.0.2';
+// TON wallet through TON Connect, loaded only when a wallet is actually needed:
+// signing in with it, linking it to the profile, or paying a top-up from it
+// (the only way to top up, in TON or USDT: the wallet gets the message ready,
+// the player only confirms).
+// The wallet signs a ton_proof over a server challenge; the Worker verifies it
+// and signs this session in to the wallet's profile (or links the wallet).
+// Vendored (scripts/vendor.mjs, exact version in package.json); relative to this module.
+const TON_CONNECT_URL = './vendor/tonconnect-ui.js';
 
-export async function createAccount({ client, showToast, onChange }) {
-  const { TonConnectUI, toUserFriendlyAddress } = await import(TON_CONNECT_URL);
-  const ui = new TonConnectUI({ manifestUrl: `${location.origin}/tonconnect-manifest.json` });
-  // A wallet restored from a previous visit was linked back then; a freshly
-  // connected one counts only after the Worker accepted its proof.
-  let linked = false, afterLink = null;
-
-  const shortAddress = () => {
-    const address = toUserFriendlyAddress(ui.wallet.account.address);
-    return `${address.slice(0, 4)}…${address.slice(-4)}`;
-  };
-
-  function render() {
-    $('accountButton').textContent = linked ? shortAddress() : 'Подключить кошелёк';
-    if (linked) $('accountCurrent').textContent = toUserFriendlyAddress(ui.wallet.account.address);
-  }
-
-  async function api(path, body = {}) {
-    const { data } = await client.auth.getSession();
-    const accessToken = data?.session?.access_token;
-    if (!accessToken) throw new Error('Сессия не готова. Обновите страницу.');
-    const response = await fetch(path, {
-      method: 'POST',
-      headers: { authorization: `Bearer ${accessToken}`, 'content-type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(15000),
-    });
-    const payload = await response.json().catch(() => null);
-    if (!response.ok) throw new Error(payload?.message || 'Не удалось связаться с сервером.');
-    return payload;
-  }
-
-  // The wallet signs this challenge while connecting.
-  async function prepareProof() {
-    ui.setConnectRequestParameters({ state: 'loading' });
-    try {
-      const { payload } = await api('/api/wallet/challenge');
-      ui.setConnectRequestParameters({ state: 'ready', value: { tonProof: payload } });
-    } catch (error) {
-      ui.setConnectRequestParameters(null);
-      throw error;
-    }
-  }
+export function createTonConnect({ api, showToast, onSignedIn }) {
+  let ready = null, ui = null, mode = null;
 
   async function link(wallet, proof) {
+    const linkMode = mode === 'link';
+    mode = null;
     try {
-      const result = await api('/api/wallet/link', {
+      const profile = await api('/api/wallet/link', {
         address: wallet.account.address,
         network: wallet.account.chain,
         public_key: wallet.account.publicKey,
         state_init: wallet.account.walletStateInit,
         proof,
+        link: linkMode,
       });
-      linked = true;
-      render();
-      onChange(result.grain_balance);
-      const then = afterLink;
-      afterLink = null;
-      then?.();
+      onSignedIn(profile, linkMode);
     } catch (error) {
-      afterLink = null;
       showToast(error.message || 'Кошелёк не подтверждён.');
       await ui.disconnect().catch(() => {});
     }
   }
 
-  ui.onStatusChange((wallet) => {
-    if (!wallet) {
-      linked = false;
-      render();
-      onChange(null);
-      return;
-    }
-    const proof = wallet.connectItems?.tonProof;
-    if (proof && 'proof' in proof) void link(wallet, proof.proof);
-  });
+  // The TON Connect window is an ordinary element; an open <dialog> (the profile)
+  // sits in the browser's top layer above anything, so it would cover the window.
+  // Step our dialogs aside while it is open and bring them back when it closes.
+  function openWalletWindow() {
+    const hidden = [...document.querySelectorAll('dialog[open]')];
+    hidden.forEach((dialog) => dialog.close());
+    const stop = ui.onModalStateChange((state) => {
+      if (state?.status !== 'closed') return;
+      stop();
+      setTimeout(() => hidden.forEach((dialog) => { if (!dialog.open) dialog.showModal(); }), 0);
+    });
+    return ui.openModal().catch((error) => {
+      stop();
+      hidden.forEach((dialog) => { if (!dialog.open) dialog.showModal(); });
+      throw error;
+    });
+  }
 
-  async function connect(then = null) {
-    afterLink = then;
+  function load() {
+    ready ??= (async () => {
+      const { TonConnectUI } = await import(TON_CONNECT_URL);
+      ui = new TonConnectUI({ manifestUrl: `${location.origin}/tonconnect-manifest.json` });
+      ui.onStatusChange((wallet) => {
+        const proof = wallet?.connectItems?.tonProof;
+        if (mode && proof && 'proof' in proof) void link(wallet, proof.proof);
+      });
+      await ui.connectionRestored;
+      return ui;
+    })().catch((error) => {
+      ready = null;
+      throw error;
+    });
+    return ready;
+  }
+
+  // Opens the wallet list; the wallet signs the challenge while connecting.
+  async function connect(nextMode) {
     try {
-      // A connected wallet without a confirmed link has to prove itself again.
+      await load();
+      // A connected wallet must prove itself again for this session.
       if (ui.wallet) await ui.disconnect();
-      await prepareProof();
-      await ui.openModal();
+      ui.setConnectRequestParameters({ state: 'loading' });
+      const { payload } = await api('/api/wallet/challenge');
+      ui.setConnectRequestParameters({ state: 'ready', value: { tonProof: payload } });
+      mode = nextMode;
+      await openWalletWindow();
     } catch (error) {
-      afterLink = null;
+      mode = null;
+      ui?.setConnectRequestParameters(null);
       showToast(error.message || 'Не удалось открыть подключение кошелька.');
     }
   }
 
-  async function disconnect() {
-    try { await api('/api/wallet/unlink'); }
-    catch { /* The local disconnect below still ends the session on this device. */ }
-    await ui.disconnect().catch(() => {});
-    $('accountModal').close();
-  }
-
-  $('accountButton').addEventListener('click', () => {
-    if (linked) $('accountModal').showModal();
-    else void connect();
-  });
-  $('closeAccount').addEventListener('click', () => $('accountModal').close());
-  $('accountDisconnect').addEventListener('click', () => { void disconnect(); });
-
-  await ui.connectionRestored;
-  linked = Boolean(ui.wallet);
-  render();
-
   return {
-    isLinked: () => linked,
-    connect,
-    // The server no longer knows this wallet for the session: prove it again.
-    reconnect: (then) => { linked = false; render(); return connect(then); },
-    sendTransaction: (transaction) => ui.sendTransaction(transaction),
+    signIn: () => connect('signin'),
+    link: () => connect('link'),
+    // For a top-up: a wallet connected in this browser, connecting one first
+    // (the TON Connect window, no proof needed: the payment is named by its
+    // comment). True once connected; false when the player closed the window.
+    async ensureWallet() {
+      try { await load(); } catch { return false; }
+      if (ui.wallet) return true;
+      mode = null;
+      ui.setConnectRequestParameters(null);
+      return new Promise((resolve) => {
+        let done = false, timer = null;
+        const stops = [];
+        const finish = (value) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          stops.forEach((stop) => { try { stop(); } catch { /* already gone */ } });
+          resolve(value);
+        };
+        stops.push(ui.onStatusChange((wallet) => { if (wallet) finish(true); }, () => finish(false)));
+        stops.push(ui.onModalStateChange((state) => {
+          if (state?.status !== 'closed' || ui.wallet) return;
+          // Closed without a wallet; after picking one, give its app two minutes to answer.
+          if (state.closeReason === 'wallet-selected') timer ??= setTimeout(() => finish(Boolean(ui.wallet)), 120000);
+          else finish(false);
+        }));
+        openWalletWindow().catch(() => finish(false));
+      });
+    },
+    // The connected wallet's address (raw 0:<hex>), for a USDT top-up's jetton transfer.
+    address: () => ui?.wallet?.account?.address ?? null,
+    send: (transaction) => ui.sendTransaction(transaction),
+    async disconnect() {
+      if (ready) await load().then((loaded) => loaded.wallet && loaded.disconnect()).catch(() => {});
+    },
   };
 }

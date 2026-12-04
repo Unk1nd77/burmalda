@@ -79,19 +79,29 @@ async function withSupabase(handler, run) {
 }
 
 test('a valid wallet proof links the wallet with the player JWT', async () => {
-  await withSupabase(() => Response.json({ wallet: 'w', grain_balance: 7 }), async (calls) => {
+  const profile = { signed_in: true, nickname: 'Игрок-AB12', ton_balance: '0', grain_balance: 7, identities: [{ provider: 'ton', label: null }], created: false, returning: true };
+  await withSupabase(() => Response.json(profile), async (calls) => {
     const wallet = makeWallet();
     const payload = await challenge();
     assert.ok(payload.length <= 128, 'ton_proof payload must fit the TON Connect limit');
 
     const response = await post('/api/wallet/link', { ...wallet.account, proof: signProof(wallet, payload) });
     assert.equal(response.status, 200);
-    assert.deepEqual(await response.json(), { wallet: 'w', grain_balance: 7 });
+    assert.deepEqual(await response.json(), profile);
 
     assert.equal(calls.length, 1);
     assert.match(calls[0].url, /\/rpc\/link_wallet$/);
     assert.equal(calls[0].headers.authorization, bearer('user-1'));
-    assert.deepEqual(calls[0].body, { p_wallet: wallet.address.toRawString(), p_gateway_secret: env.SAND_WORKER_SECRET });
+    assert.deepEqual(calls[0].body, { p_wallet: wallet.address.toRawString(), p_link: false, p_gateway_secret: env.SAND_WORKER_SECRET });
+
+    // Linking to the current profile is asked for explicitly; a refusal keeps its code.
+    const linkPayload = await challenge();
+    await withSupabase(() => Response.json({ code: 'PT409', message: 'This sign-in method belongs to another profile', hint: 'IDENTITY_TAKEN' }, { status: 409 }), async (refusals) => {
+      const refused = await post('/api/wallet/link', { ...wallet.account, proof: signProof(wallet, linkPayload), link: true });
+      assert.equal(refused.status, 409);
+      assert.equal((await refused.json()).code, 'IDENTITY_TAKEN');
+      assert.equal(refusals[0].body.p_link, true);
+    });
   });
 });
 
@@ -129,7 +139,7 @@ test('forged or misdirected wallet proofs never reach the database', async () =>
   });
 });
 
-test('wallet endpoints require a session and a configured gateway; unlink reaches the database', async () => {
+test('wallet endpoints require a session and a configured gateway; unlink is gone', async () => {
   await withSupabase(() => Response.json({ wallet: null }), async (calls) => {
     let response = await worker.fetch(new Request(`https://${HOST}/api/wallet/challenge`, {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
@@ -142,10 +152,10 @@ test('wallet endpoints require a session and a configured gateway; unlink reache
     assert.equal(response.status, 503);
     assert.equal(calls.length, 0);
 
+    // Leaving a profile is /api/account/logout now; a wallet is never unlinked from its profile.
     response = await post('/api/wallet/unlink', {});
-    assert.equal(response.status, 200);
-    assert.match(calls[0].url, /\/rpc\/unlink_wallet$/);
-    assert.deepEqual(calls[0].body, { p_gateway_secret: env.SAND_WORKER_SECRET });
+    assert.equal(response.status, 404);
+    assert.equal(calls.length, 0);
   });
 });
 

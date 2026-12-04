@@ -18,9 +18,12 @@ tests/      automated tests
 scripts/    repository checks
 ```
 
-`wrangler.jsonc` публикует `site/` и до запуска запускает Worker первым для всех
-запросов (`run_worker_first: true`) — иначе статика на закрытом домене отдавалась
-бы в обход заглушки.
+`wrangler.jsonc` публикует `site/`. Worker запускается первым только для самой
+страницы (`/`, `/index.html`, `/index`), `/api/*` и `/tonconnect-manifest.json`;
+`not_found_handling: "none"` отправляет в Worker и любой адрес, которого нет среди
+файлов, — поэтому на закрытом домене любая страница показывает заглушку, а
+существующие файлы (скрипты, мемы, `site/vendor`) отдаются без вызова Worker.
+Библиотеки в `site/vendor/` собирает `npm run vendor` (deploy-скрипты делают это сами).
 
 ## Закрытый домен до запуска
 
@@ -35,8 +38,10 @@ scripts/    repository checks
 Чтобы открыть домен:
 
 1. убрать проверку `CLOSED_HOSTNAME` и заглушку из `worker/index.js`;
-2. вернуть `"run_worker_first": ["/api/*"]` в `wrangler.jsonc`, чтобы статика
-   снова отдавалась без вызова Worker;
+2. по желанию вернуть `"not_found_handling": "single-page-application"` и
+   `"run_worker_first": ["/api/*", "/tonconnect-manifest.json"]` в `wrangler.jsonc`
+   (тогда HTML пойдёт без Worker — перенести заголовки CSP из
+   `worker/security-headers.js` в `site/_headers`);
 3. удалить тест закрытого домена из `tests/worker.test.mjs`;
 4. решить, оставлять ли `workers_dev: true`.
 
@@ -133,7 +138,7 @@ toncenter и зачисляет песчинки по комментарию.
   пустой, чекаут отвечает `503 PAYMENTS_NOT_CONFIGURED`, а сканер ничего не делает.
   Кошелёк должен быть активирован (хотя бы одна исходящая транзакция), иначе
   входящие переводы могут возвращаться отправителю;
-- `GRAIN_PRICE_NANOTON` — цена одной песчинки в нанотонах (`10000000` = 0,01 TON);
+- `GRAIN_PRICE_NANOTON` — цена одной песчинки в нанотонах (`8000000` = 0,008 TON; равна цене в базе, миграция 020);
 - необязательный секрет `TONCENTER_API_KEY` — без него toncenter ограничивает
   частоту запросов, одного запроса в минуту это не касается.
 

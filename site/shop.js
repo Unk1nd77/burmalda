@@ -1,114 +1,111 @@
-// Grain purchases: balance of purchased grains and the TON payment dialog.
-// The balance itself lives in the database; this module only reads it.
+// Buying grains: straight from the profile's balance (TON, migration 027).
+// Not enough money closes the shop, plays the "out of grains" meme and offers a top-up.
+import { formatTon, nano } from './ton.js';
+
 const $ = (id) => document.getElementById(id);
-const PACKS = [10, 50, 100];
-const POLL_MS = 5000;
-const TRANSFER_VALID_SECONDS = 600;
 
-export function createShop({ client, account, showToast, onBalance }) {
-  let balance = null, pollTimer = null, busy = false;
+export const grainsWord = (count) => {
+  const n10 = count % 10, n100 = count % 100;
+  return n10 === 1 && n100 !== 11 ? 'песчинка' : n10 >= 2 && n10 <= 4 && (n100 < 10 || n100 >= 20) ? 'песчинки' : 'песчинок';
+};
 
-  const setBalance = (value) => {
-    if (!Number.isInteger(value) || value < 0) return;
-    const grew = balance != null && value > balance;
-    balance = value;
-    onBalance(balance);
-    if (grew && $('shopModal').open) {
-      showToast(`Оплата получена · песчинок на балансе: ${balance}`);
-      close();
-    }
-  };
+// «286 БРОСКОВ»: throws left to the round's end, as the jar's counter says it.
+export function throwsLeftText(left) {
+  const n10 = left % 10, n100 = left % 100;
+  const word = n10 === 1 && n100 !== 11 ? 'БРОСОК' : n10 >= 2 && n10 <= 4 && (n100 < 10 || n100 >= 20) ? 'БРОСКА' : 'БРОСКОВ';
+  return `${left} ${word}`;
+}
 
-  async function refresh() {
-    try {
-      const { data, error } = await client.rpc('get_my_grain_balance');
-      if (!error) setBalance(data);
-    } catch { /* Balance stays unknown; the server still enforces it on throw. */ }
-    return balance;
-  }
+export function createShop({ api, profile, config, say, signal }) {
+  const price = nano(config.grain_price_nanoton) ?? 8000000n;
+  // A purchase whose answer was lost keeps its request id, so pressing the
+  // same pack again repeats it instead of paying twice.
+  const pending = new Map();
+  let busy = false;
 
-  function stopPolling() {
-    clearInterval(pollTimer);
-    pollTimer = null;
-  }
-
-  function showStep(waiting) {
-    $('shopPacks').hidden = waiting;
-    $('shopPayment').hidden = !waiting;
-  }
-
-  function close() {
-    stopPolling();
-    if ($('shopModal').open) $('shopModal').close();
-  }
+  const close = () => { if ($('shopModal').open) $('shopModal').close(); };
 
   function open() {
-    // Grains belong to a wallet, so buying starts with connecting one.
-    if (!account?.isLinked()) {
-      if (account) void account.connect(open);
-      else showToast('Подключение кошелька недоступно. Обновите страницу.');
+    // Without a profile every way to money leads to the profile, where signing in happens.
+    if (!profile.signedIn()) {
+      profile.open();
       return;
     }
-    showStep(false);
+    $('shopBalance').textContent = formatTon(profile.balance());
+    $('shopStatus').textContent = '';
     if (!$('shopModal').open) $('shopModal').showModal();
+  }
+
+  function notEnough(grains, cost, balance) {
+    close();
+    signal('empty');
+    const missing = cost > balance ? cost - balance : 0n;
+    $('lowText').textContent = `${grains} ${grainsWord(grains)} стоят ${formatTon(cost)} TON, а на балансе ${formatTon(balance)} TON. ` +
+      `Не хватает ${formatTon(missing, { max: 9 })} TON.`;
+    if (!$('lowModal').open) $('lowModal').showModal();
   }
 
   async function buy(grains) {
     if (busy) return;
     busy = true;
-    try {
-      const { data: sessionData } = await client.auth.getSession();
-      const accessToken = sessionData?.session?.access_token;
-      if (!accessToken) throw new Error('Сессия не готова. Обновите страницу.');
-      const response = await fetch('/api/checkout', {
-        method: 'POST',
-        headers: { authorization: `Bearer ${accessToken}`, 'content-type': 'application/json' },
-        body: JSON.stringify({ grains }),
-        signal: AbortSignal.timeout(15000),
-      });
-      const payment = await response.json().catch(() => null);
-      if (payment?.code === 'WALLET_REQUIRED') {
-        close();
-        void account.reconnect(open);
+    const cost = price * BigInt(grains);
+    if (profile.balance() < cost && !pending.has(grains)) {
+      // Looks short here: ask the server once before saying so (audit H4).
+      await profile.refreshBalances();
+      if (profile.balance() < cost) {
+        busy = false;
+        notEnough(grains, cost, profile.balance());
         return;
       }
-      if (!response.ok || !payment?.address) {
-        throw new Error(payment?.code === 'PAYMENTS_NOT_CONFIGURED'
-          ? 'Оплата пока не настроена.' : payment?.message || 'Не удалось создать платёж.');
-      }
-
-      // The wallet shows the transfer with the amount and comment already filled in.
-      try {
-        await account.sendTransaction({
-          validUntil: Math.floor(Date.now() / 1000) + TRANSFER_VALID_SECONDS,
-          messages: [{ address: payment.address, amount: payment.amount_nanoton, payload: payment.payload }],
-        });
-      } catch {
-        throw new Error('Перевод не подтверждён в кошельке.');
-      }
-
-      $('shopSummary').textContent = `${payment.grains} песчинок · ${payment.amount_ton} TON`;
-      showStep(true);
-      stopPolling();
-      pollTimer = setInterval(refresh, POLL_MS);
+    }
+    $('shopStatus').textContent = 'Покупаем…';
+    const requestId = pending.get(grains) ?? crypto.randomUUID();
+    pending.set(grains, requestId);
+    try {
+      const result = await api('/api/account/buy', { request_id: requestId, grains });
+      pending.delete(grains);
+      profile.setBalances(result);
+      $('shopBalance').textContent = formatTon(profile.balance());
+      $('shopStatus').textContent = `Готово: +${result.grains} ${grainsWord(result.grains)}, списано ${formatTon(result.cost)} TON`;
+      // the chat line of the prototype: «Вы купили 10 песчинок за 0,08 TON (тест)»
+      say(`Вы купили ${result.grains} ${grainsWord(result.grains)} за ${formatTon(result.cost)} TON${config.test_coins === true ? ' (тест)' : ''}`);
+      signal('topup');
+      setTimeout(close, 700);
     } catch (error) {
-      showToast(error.message || 'Не удалось создать платёж.');
+      if (!error.ambiguous) pending.delete(grains);
+      if (error.code === 'INSUFFICIENT_BALANCE') {
+        const balance = nano(error.payload?.ton_balance) ?? profile.balance();
+        profile.setBalances({ ton_balance: balance.toString() });
+        notEnough(grains, nano(error.payload?.cost_nanoton) ?? cost, balance);
+      } else if (error.code === 'SIGN_IN_REQUIRED') {
+        close();
+        void profile.refresh().then(() => profile.open());
+      } else {
+        $('shopStatus').textContent = error.message || 'Покупка не прошла.';
+      }
     } finally {
       busy = false;
     }
   }
 
-  for (const grains of PACKS) {
+  for (const grains of config.packs ?? [10, 50, 100]) {
     const button = document.createElement('button');
     button.type = 'button';
-    button.className = 'shop-pack';
-    button.textContent = `${grains} песчинок`;
+    button.className = 'pack';
+    button.dataset.grains = String(grains);
+    const big = document.createElement('b'), unit = document.createElement('span'), cost = document.createElement('em');
+    big.textContent = String(grains);
+    unit.textContent = grainsWord(grains);
+    cost.textContent = `${formatTon(price * BigInt(grains))} TON`;
+    button.append(big, unit, cost);
     button.addEventListener('click', () => { void buy(grains); });
     $('shopPacks').append(button);
   }
-  $('buyButton').addEventListener('click', open);
+  $('shopPrice').textContent = `Песчинка стоит ${formatTon(price, { max: 9 })} TON и сразу списывается с баланса.`;
+  // #buyButton is wired in app.js, from the first second (audit2 L3).
   $('closeShop').addEventListener('click', close);
-  $('shopModal').addEventListener('close', stopPolling);
+  $('closeLow').addEventListener('click', () => $('lowModal').close());
+  $('lowTopup').addEventListener('click', () => { $('lowModal').close(); profile.open(); });
 
-  return { open, refresh, setBalance, balance: () => balance };
+  return { open };
 }

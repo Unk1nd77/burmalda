@@ -1,12 +1,18 @@
 import { timingMark } from './timing.js';
 
-// Contract: 001_initial + 002_privacy_hardening + 008_authoritative_throw_cooldown + 010_paid_throws.
+// Contract: 001_initial + 008_authoritative_throw_cooldown + 010_paid_throws + 016_round_snapshot.
 // This module never writes tables directly.
 export const ROUND_CAPACITY = 500;
+// Rows of the newest grains one snapshot carries (the feed shows 9; the rest
+// lets a reconnect animate a short burst). Own grains come as numbers (`mine`).
+export const FEED_LIMIT = 20;
+// Safety-net polling (audit H2): rare while Realtime is healthy, often only
+// while it is down, never in a background tab (one refresh on return).
+export const POLL_LIVE_MS = 60000;
+export const POLL_DOWN_MS = 5000;
 export const potCents = (round) => Number.isInteger(round.pot_cents)
   ? round.pot_cents : round.grain_count * round.price_cents;
 
-const roundFields = 'id,status,grain_count,price_cents,winner_grain,started_at,ended_at';
 const realtimeGrainSelect = ['id', 'round_id', 'number', 'nickname', 'created_at'];
 const grainKey = (roundId, number) => `${roundId}:${number}`;
 const validGrainNumber = (number) => Number.isInteger(number) && number > 0 && number <= ROUND_CAPACITY;
@@ -57,6 +63,9 @@ export class GameStore {
     onConnection = () => {},
     throwRequest = null,
     cooldownStorage = null,
+    visibility = globalThis.document ?? null,
+    pollLiveMs = POLL_LIVE_MS,
+    pollDownMs = POLL_DOWN_MS,
   } = {}) {
     this.client = client;
     this.storage = storage;
@@ -79,6 +88,15 @@ export class GameStore {
     this.confirmedOwnKeys = new Set();
     this.confirmedRounds = new Map();
     this.disposed = false;
+    // A tab in the background does not poll; coming back reads once and polls again.
+    this.visibility = visibility;
+    this.pollLiveMs = pollLiveMs;
+    this.pollDownMs = pollDownMs;
+    this.onVisibilityChange = () => {
+      if (this.disposed) return;
+      if (!this.isHidden() && this.snapshot) this.scheduleRefresh(0);
+      this.schedulePoll();
+    };
   }
 
   async start() {
@@ -136,12 +154,34 @@ export class GameStore {
           // Initial state is loaded by initialize(). Only reconnect needs an
           // immediate backfill for events that may have been missed offline.
           if (this.realtime && !wasRealtime && this.snapshot) this.scheduleRefresh(0);
+          if (this.realtime !== wasRealtime) this.schedulePoll();
         });
+      this.visibility?.addEventListener?.('visibilitychange', this.onVisibilityChange);
     }
 
-    this.pollTimer ??= setInterval(() => this.scheduleRefresh(), 5000);
+    if (!this.pollTimer) this.schedulePoll();
     await this.refresh();
     return this.snapshot;
+  }
+
+  isHidden() {
+    return this.visibility?.hidden === true;
+  }
+
+  pollIntervalMs() {
+    return this.realtime === true ? this.pollLiveMs : this.pollDownMs;
+  }
+
+  // One timer, re-armed after every tick and whenever Realtime or visibility changes.
+  schedulePoll() {
+    clearTimeout(this.pollTimer);
+    this.pollTimer = null;
+    if (this.disposed || this.isHidden()) return;
+    this.pollTimer = setTimeout(() => {
+      this.pollTimer = null;
+      this.scheduleRefresh(0);
+      this.schedulePoll();
+    }, this.pollIntervalMs());
   }
 
   highestKnownGrainNumber() {
@@ -179,9 +219,15 @@ export class GameStore {
     }, delay);
   }
 
+  // `mine`: numbers of this session's grains in the shown round — the server's list
+  // from the last snapshot plus own rows confirmed since (never unconfirmed ones).
   publish(snapshot) {
-    this.snapshot = snapshot;
-    this.onSnapshot(snapshot);
+    const mine = new Set((snapshot.mine ?? []).filter(validGrainNumber));
+    for (const grain of snapshot.grains) {
+      if (grain.is_mine === true && grain.round_id === snapshot.round.id) mine.add(grain.number);
+    }
+    this.snapshot = { ...snapshot, mine: [...mine].sort((a, b) => b - a) };
+    this.onSnapshot(this.snapshot);
   }
 
   rememberConfirmedRound(round) {
@@ -378,56 +424,31 @@ export class GameStore {
     return { applied, gap };
   }
 
+  // One RPC = one SELECT = one consistent picture (016_round_snapshot), so there is
+  // nothing to cross-check and nothing to retry. Answers { snapshot } or
+  // { stale } when the answer must not be shown: the watched round changed
+  // meanwhile ('watch': read again), or this tab already confirmed a newer state
+  // through Realtime/RPC ('behind': keep it — that is not a lost connection).
   async readSnapshot() {
-    const getActive = () => result(this.client.from('rounds').select(roundFields)
-      .eq('status', 'open').order('id', { ascending: false }).limit(1).maybeSingle());
-    const getPrevious = () => result(this.client.from('rounds').select(roundFields)
-      .eq('status', 'tipped').order('id', { ascending: false }).limit(1).maybeSingle());
-    const getRound = (id) => result(this.client.from('rounds').select(roundFields).eq('id', id).maybeSingle());
-    const getGrains = (id) => result(this.client.rpc('list_public_grains', { p_round_id: id }));
-
-    for (let attempt = 0; attempt < 4; attempt++) {
-      const revision = this.revision;
-      const watchedId = this.watchId;
-      let active, previous, round, grains;
-
-      if (watchedId != null) {
-        [active, previous, round, grains] = await Promise.all([
-          getActive(), getPrevious(), getRound(watchedId), getGrains(watchedId),
-        ]);
-        if (!active) throw new Error('В базе нет открытого раунда.');
-        if (!round) {
-          this.watchId = null;
-          this.revision++;
-          continue;
-        }
-      } else {
-        [active, previous] = await Promise.all([getActive(), getPrevious()]);
-        if (!active) throw new Error('В базе нет открытого раунда.');
-        round = active;
-        grains = await getGrains(round.id);
-      }
-
-      const [verified, verifiedActive] = await Promise.all([
-        getRound(round.id),
-        active.id === round.id ? Promise.resolve(null) : getRound(active.id),
-      ]);
-      const finalActive = active.id === round.id ? verified : verifiedActive;
-
-      if (revision !== this.revision || !verified || !finalActive ||
-          !sameRound(round, verified) || !sameRound(active, finalActive) ||
-          grains.length !== verified.grain_count ||
-          this.isBelowConfirmedFloor(verified) || this.isBelowConfirmedFloor(finalActive)) {
-        continue;
-      }
-
-      for (const grain of grains) {
-        if (grain.is_mine === true) this.confirmedOwnKeys.add(grainKey(grain.round_id, grain.number));
-      }
-      return { active: finalActive, round: verified, grains, previous };
+    const watchedId = this.watchId;
+    const data = await result(this.client.rpc('get_round_snapshot', {
+      p_round_id: watchedId ?? null, p_feed_limit: FEED_LIMIT,
+    }));
+    if (!data?.active) throw new Error('В базе нет открытого раунда.');
+    const { active, round } = data;
+    if (!round?.id || !Number.isInteger(round.grain_count) || !Array.isArray(data.grains)) {
+      throw new Error('Неожиданный ответ базы.');
     }
+    if (watchedId !== this.watchId) return { stale: 'watch' };
+    if (this.isBelowConfirmedFloor(round) || this.isBelowConfirmedFloor(active)) return { stale: 'behind' };
 
-    throw new Error('Раунд обновляется. Повторяем синхронизацию.');
+    const grains = data.grains.filter((grain) => grain?.round_id === round.id && validGrainNumber(grain.number));
+    const mine = (Array.isArray(data.mine) ? data.mine : []).filter(validGrainNumber);
+    for (const number of mine) this.confirmedOwnKeys.add(grainKey(round.id, number));
+    for (const grain of grains) {
+      if (grain.is_mine === true) this.confirmedOwnKeys.add(grainKey(grain.round_id, grain.number));
+    }
+    return { snapshot: { active, round, grains, previous: data.previous ?? null, mine } };
   }
 
   refresh() {
@@ -443,9 +464,9 @@ export class GameStore {
         do {
           this.dirty = false;
           timingMark('reconcile.start');
-          let snapshot;
+          let read;
           try {
-            snapshot = await this.readSnapshot();
+            read = await this.readSnapshot();
           } finally {
             timingMark('reconcile.end');
           }
@@ -454,11 +475,16 @@ export class GameStore {
             this.dirty = true;
             break;
           }
-
-          this.watchId = snapshot.round.id;
-          this.publish(snapshot);
-          this.onConnection(this.realtime ? 'live' : 'polling');
           passes++;
+          // The database answered, so the connection is fine either way.
+          if (read.stale !== 'watch') this.onConnection(this.realtime ? 'live' : 'polling');
+          if (read.stale) {
+            if (read.stale === 'watch') this.dirty = true;
+            continue;
+          }
+
+          this.watchId = read.snapshot.round.id;
+          this.publish(read.snapshot);
         } while (this.dirty && passes < 2 && !this.inFlight && !this.disposed);
 
         return this.snapshot;
@@ -625,7 +651,7 @@ export class GameStore {
     if (!applied.applied) this.revision++;
     timingMark('throw.ui-applied');
     // The RPC does not return row metadata. Normally Realtime supplies it;
-    // recover once if that INSERT event is missing instead of waiting 5 seconds.
+    // recover once if that INSERT event is missing instead of waiting for the next poll.
     this.armRealtimeGapWatch();
 
     return { ...data };
@@ -638,7 +664,8 @@ export class GameStore {
 
   dispose() {
     this.disposed = true;
-    clearInterval(this.pollTimer);
+    clearTimeout(this.pollTimer);
+    this.visibility?.removeEventListener?.('visibilitychange', this.onVisibilityChange);
     clearTimeout(this.refreshTimer);
     clearTimeout(this.realtimeGapTimer);
     this.deferredRealtimeGrains.clear();

@@ -14,7 +14,7 @@
     }
   ],
 
-  // Scans the TON wallet for incoming grain payments.
+  // Scans the TON wallet for incoming top-ups of player balances (and, on the dev site, runs the test bots).
   "triggers": {
     "crons": ["* * * * *"]
   },
@@ -25,7 +25,29 @@
     // Payments stay off (503) until TON_WALLET_ADDRESS is set.
     "PAYMENT_PROVIDER": "ton",
     "TON_WALLET_ADDRESS": "UQBa_1fOykt0_waF-ltqo1dGIMfEaVoXx9EQl4m2uIvDlGHc",
-    "GRAIN_PRICE_NANOTON": "10000000"
+    // Money is TON (migration 027); amounts in nanoTON (1 TON = 1000000000). Players may top up in
+    // TON or in USDT (TON network): USDT is credited as TON at the last known TON/USD rate.
+    // These are what the page SHOWS; the database's own (sand_private.settings, 027) are what
+    // count — keep them equal (npm run check:site checks it).
+    // The grain price: 0.008 TON (a jar of 500 = 4 TON, the winner 3.6 TON).
+    "GRAIN_PRICE_NANOTON": "8000000",
+    // Smallest top-up: 0.5 TON (a USDT top-up must be worth that at the rate).
+    "TOPUP_MIN_NANOTON": "500000000",
+    // Smallest withdrawal of winnings: 0.1 TON (the network fee 0.01 TON is taken from it).
+    // Withdrawals and round payouts are requests the owner confirms at /admin with the game wallet.
+    "WITHDRAW_MIN_NANOTON": "100000000",
+    // The owner's rate: 1 Telegram Star = 1 grain = 0.008 TON on the balance.
+    // Telegram Stars top-ups still stay OFF until TELEGRAM_BOT_TOKEN and
+    // TELEGRAM_WEBHOOK_SECRET (secrets) are set. More than 100000000 (0.1 TON per star) keeps Stars off.
+    "STAR_PRICE_NANOTON": "8000000",
+    // TEST COINS — REMOVE AT LAUNCH (with supabase/maintenance/wipe_test_money.sql).
+    // "on": the profile top-up credits test TON at once, like the prototype (POST /api/test-coins, migration 022),
+    // and only on *.workers.dev — never on burmalda.fans.
+    "TEST_COINS": "off",
+    // TEST BOTS — REMOVE AT LAUNCH (together with TEST_COINS). While TEST_COINS is "on", the every-minute
+    // cron makes this many throws of the prototype's fake viewers (lexa_ton, marina.k, …): real grains of
+    // real test profiles, bought with test coins (worker/bots.js, migration 024). "0" turns them off; 20 at most.
+    "BOT_THROWS_PER_MIN": "0"
   },
 
   "ratelimits": [
@@ -39,11 +61,17 @@
     }
   ],
 
+  // Static files are served without invoking the Worker (audit M6: every call
+  // used to be a billed Worker request). The Worker still runs first for the
+  // API, the TON Connect manifest and the page itself, and — with
+  // not_found_handling "none" — for every path that is not a file, so the closed
+  // custom domain keeps showing its maintenance page (worker/index.js).
+  // site/_headers sets caching for memes and vendor libraries.
   "assets": {
     "directory": "./site",
     "binding": "ASSETS",
-    "not_found_handling": "single-page-application",
-    "run_worker_first": true
+    "not_found_handling": "none",
+    "run_worker_first": ["/", "/index.html", "/index", "/api/*", "/tonconnect-manifest.json", "/admin", "/admin/*", "/sb/*"]
   },
 
   "previews": {

@@ -11,6 +11,9 @@ export class CellularSand {
     this.phase=new Uint8Array(MAX_GRAINS);
     this.next=new Int32Array(MAX_GRAINS);this.rows=new Int32Array(NY);
     this.positions=new Float32Array(MAX_GRAINS*3);
+    // 1 = grain on the outside of a dense pile (see writePositions).
+    // Render-only: the sand backing is drawn behind surface grains only.
+    this.shell=new Uint8Array(MAX_GRAINS);
     this.target=new Int16Array(MAX_GRAINS*3);
     this.count=0;this.escaped=0;this.tick=0;this.pose=jarPose(0);this.overflow=false;
   }
@@ -143,10 +146,19 @@ export class CellularSand {
     this.tick++;this.writePositions();
   }
   writePositions() {
+    const g=this.grid,sy=NX,sz=NX*NY;
     for(let i=0;i<this.count;i++) {
-      this.positions[i*3]=OX+(this.x[i]+.5)*CELL;
-      this.positions[i*3+1]=FLOOR+(this.y[i]+.5)*CELL;
-      this.positions[i*3+2]=OZ+(this.z[i]+.5)*CELL;
+      const x=this.x[i],y=this.y[i],z=this.z[i],k=key(x,y,z);
+      this.positions[i*3]=OX+(x+.5)*CELL;
+      this.positions[i*3+1]=FLOOR+(y+.5)*CELL;
+      this.positions[i*3+2]=OZ+(z+.5)*CELL;
+      if(x<1||x>=NX-1||y<1||y>=NY-1||z<1||z>=NZ-1){this.shell[i]=0;continue;}
+      const below=g[k-sy]?1:0,above=g[k+sy]?1:0;
+      const near=(g[k-1]?1:0)+(g[k+1]?1:0)+below+above+(g[k-sz]?1:0)+(g[k+sz]?1:0);
+      // Only the outside of a dense pile gets a backing: most neighbours
+      // taken and at least two layers thick. Lone grains, small clusters and
+      // a thin scatter on the floor stay small grains with nothing behind.
+      this.shell[i]=near>=4&&near<6&&(below||above)?1:0;
     }
   }
 }

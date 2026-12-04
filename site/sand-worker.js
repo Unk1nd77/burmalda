@@ -10,6 +10,7 @@ self.onmessage=({data})=>{
     for(let n=0;n<data.steps;n++) simulation.step(start+(data.angle-start)*(n+1)/data.steps);
   }
   const positions=simulation.positions.slice(0,simulation.count*3);
-  self.postMessage({generation,positions,count:simulation.count,escaped:simulation.escaped,
-    overflow:simulation.overflow,angle:simulation.pose.angle,type:data.type},[positions.buffer]);
+  const shell=simulation.shell.slice(0,simulation.count);
+  self.postMessage({generation,positions,shell,count:simulation.count,escaped:simulation.escaped,
+    overflow:simulation.overflow,angle:simulation.pose.angle,type:data.type},[positions.buffer,shell.buffer]);
 };
