@@ -22,7 +22,6 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
-sand-jar-mvp/
 .wrangler/
 test-results/
 playwright-report/
