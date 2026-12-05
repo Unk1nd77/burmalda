@@ -294,7 +294,7 @@ export function createProfile({ client, api, config, say, signal, onChange }) {
     $('profileAccount').hidden = !signedIn();
     if (!signedIn()) return;
     $('profileAvatarBig').textContent = letter(profile.nickname);
-    $('profileBalance').textContent = formatUsdt(balance());
+    $('profileBalance').textContent = formatTon(balance());
     if (document.activeElement !== $('nickInput')) $('nickInput').value = profile.nickname;
     renderLinks();
     renderWithdrawals();
