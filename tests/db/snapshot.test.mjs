@@ -37,7 +37,10 @@ test('one call: open round, newest 20 grains in the public projection, my number
   assert.equal(data.round.id, 1);
   assert.equal(data.round.status, 'open');
   assert.equal(data.round.grain_count, 30);
-  assert.equal(data.round.grain_price_nanoton, 8000000); // empty when 020 ran: moved to 0.008
+  // 0.008 TON a grain: moved there by 020 (empty round), to USDT by 026 and back to TON by 027
+  // (026 renamed grain_price_nanoton → grain_price and added the round's currency).
+  assert.equal(data.round.grain_price, 8000000);
+  assert.equal(data.round.currency, 'TON');
   assert.equal(data.previous, null);
   assert.deepEqual(data.grains.map((g) => g.number), Array.from({ length: 20 }, (_, n) => 30 - n));
   for (const grain of data.grains) assert.deepEqual(Object.keys(grain).sort(), GRAIN_KEYS);

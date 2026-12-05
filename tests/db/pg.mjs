@@ -17,6 +17,8 @@ const CANDIDATE_BINS = [
 ].filter(Boolean);
 
 export const SECRET = 'local-test-gateway-secret';
+// USD per 1 TON that the harness sets before 026 and 027 (a test value).
+export const TEST_TON_USD_RATE = 2;
 
 export function findPostgres() {
   return CANDIDATE_BINS.find((dir) => ['initdb', 'pg_ctl', 'psql'].every((tool) => existsSync(join(dir, tool)))) ?? null;
@@ -77,8 +79,27 @@ COMMIT;`);
     try { return { data: JSON.parse(value) }; } catch { return { data: value }; }
   };
 
+  // 026 and 027 refuse to run until the owner has set their rates by hand, in
+  // the same SQL editor tab, right before applying (see the head of each
+  // migration). The harness does the same with fixed TEST rates (not market
+  // data): 1 TON = 2 USD at the switch to USDT (026) and at the switch back to
+  // TON (027), so a TON amount goes TON → USDT → TON unchanged (2 × 0.5) and
+  // the tests can compare balances across the switches exactly. 027 also asks
+  // which pending USDT withdrawals were already paid in TON: none ('[]').
+  const beforeMigration = {
+    '026': `ALTER TABLE sand_private.settings ADD COLUMN IF NOT EXISTS ton_usd_switch_rate numeric;
+UPDATE sand_private.settings SET ton_usd_switch_rate = ${TEST_TON_USD_RATE} WHERE id = 1;`,
+    '027': `ALTER TABLE sand_private.settings ADD COLUMN IF NOT EXISTS ton_usd_switchback_rate numeric;
+ALTER TABLE sand_private.settings ADD COLUMN IF NOT EXISTS switchback_paid_in_ton jsonb;
+UPDATE sand_private.settings SET ton_usd_switchback_rate = ${TEST_TON_USD_RATE}, switchback_paid_in_ton = '[]' WHERE id = 1;`,
+  };
+
   const migrate = async (files) => {
-    for (const file of files) await exec(readFileSync(file, 'utf8'));
+    for (const file of files) {
+      const setup = beforeMigration[/(\d{3})_[^/]*\.sql$/.exec(file)?.[1]];
+      if (setup) await exec(setup);
+      await exec(readFileSync(file, 'utf8'));
+    }
   };
 
   const stop = () => {
