@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { backend, url } from './backend.mjs';
+import { backend, storageKey, url } from './backend.mjs';
 
 const immediateUiBudgetMs = process.env.CI ? 250 : 100;
 // The winner never waits for the physics longer than WINNER_CAP_MS (8 s, app.js; audit M4).
@@ -17,7 +17,7 @@ test('lost response keeps the UUID; retry after reload is idempotent', async ({ 
   await page.reload();
   await expect(page.locator('#throwButton')).toContainText('ПОВТОРИТЬ');
   await page.locator('#throwButton').click();
-  await expect(page.locator('#toast')).toContainText('повтор без второго');
+  await expect(page.locator('#activityList li.sys').last()).toContainText('повтор без второго');
   expect(db.rpcCalls).toEqual([id, id]);
   expect(db.grains).toHaveLength(1);
 });
@@ -29,7 +29,7 @@ test('IP throttle gives actionable feedback and does not animate or confirm', as
     headers: { 'retry-after': '60' }, json: { code: 'RATE_LIMITED', message: 'Слишком много запросов с этой сети. Подождите минуту.' } }));
   await page.goto('/?intro=0');
   await page.locator('#throwButton').click();
-  await expect(page.locator('#toast')).toContainText('Подождите минуту');
+  await expect(page.locator('#activityList li.sys').last()).toContainText('Подождите минуту');
   await expect(page.locator('#grainCount')).toHaveAttribute('data-count', '0');
   await expect(page.locator('#throwButton')).toBeDisabled();
   await expect(page.locator('#throwButton').locator('strong')).toContainText(/ПОДОЖДИТЕ 60 С|ПОДОЖДИТЕ 59 С/);
@@ -51,7 +51,8 @@ test('missing key: safe disabled UI without signup or fabricated game', async ({
   // missing-key condition explicitly instead of depending on repository configuration.
   await context.route('**/supabase-config.js', (route) => route.fulfill({
     contentType: 'text/javascript',
-    body: `export const SUPABASE_URL = '${url}'; export const SUPABASE_PUBLISHABLE_KEY = 'replace-me...';`,
+    body: `export const SUPABASE_URL = '${url}'; export const SUPABASE_PUBLISHABLE_KEY = 'replace-me...';` +
+      ` export const SUPABASE_BROWSER_URL = '${url}'; export const SUPABASE_STORAGE_KEY = '${storageKey}';`,
   }));
   await context.route(url + '/**', (route) => {
     supabaseRequests++;
@@ -90,7 +91,7 @@ test('real SDK: two visitors, Realtime, reload, failed RPC, idempotent retry and
   expect(db.signIns).toBe(2);
   db.failNext = true;
   await page.locator('#throwButton').click();
-  await expect(page.locator('#toast')).toContainText('2 секунды');
+  await expect(page.locator('#activityList li.sys').last()).toContainText('2 секунды');
   await expect(page.locator('#grainCount')).toHaveAttribute('data-count', '1');
   db.loseNext = true;
   await page.locator('#throwButton').click();
@@ -98,7 +99,7 @@ test('real SDK: two visitors, Realtime, reload, failed RPC, idempotent retry and
   await page.reload();
   await expect(page.locator('#throwButton')).toContainText('ПОВТОРИТЬ');
   await page.locator('#throwButton').click();
-  await expect(page.locator('#toast')).toContainText('повтор без второго');
+  await expect(page.locator('#activityList li.sys').last()).toContainText('повтор без второго');
   expect(db.rpcCalls.at(-1)).toBe(db.rpcCalls.at(-2));
   expect(db.grains.length).toBe(2);
   const foreign = db.add(); db.broadcast(foreign);
@@ -120,7 +121,7 @@ test('server cooldown metadata drives the displayed countdown instead of a fixed
   db.failNext = true;
   await page.locator('#throwButton').click();
 
-  await expect(page.locator('#toast')).toContainText('8 секунд');
+  await expect(page.locator('#activityList li.sys').last()).toContainText('8 секунд');
   await expect(page.locator('#throwButton')).toBeDisabled();
   await expect(page.locator('#throwButton').locator('strong')).toContainText(/ПОДОЖДИТЕ [78] С/);
   expect(db.rpcCalls.length).toBe(1);
@@ -377,7 +378,7 @@ test('final throw keeps old round and DB winner visible before joining new round
   await expect(page.locator('#grainCount')).toHaveAttribute('data-count', '499');
   await page.locator('#throwButton').click();
   await expect(page.locator('#grainCount')).toHaveAttribute('data-count', '500');
-  await expect(page.locator('#potValue')).toHaveText('4,00 TON');
+  await expect(page.locator('#potValue')).toHaveText('4 TON');
   await expect(page.locator('#statusLabel')).toHaveText('РАУНД ЗАВЕРШЁН');
   await expect(page.locator('#winnerOverlay')).toHaveClass(/show/, { timeout: finalOverlayTimeoutMs });
   await expect(page.locator('#winnerWho')).toContainText('Песчинка №123');
@@ -385,7 +386,7 @@ test('final throw keeps old round and DB winner visible before joining new round
   await page.locator('#nextRoundButton').click();
   await expect(page.locator('#roundNumber')).toHaveText('0002');
   await expect(page.locator('#grainCount')).toHaveAttribute('data-count', '0');
-  await expect(page.locator('#potValue')).toHaveText('0,00 TON');
+  await expect(page.locator('#potValue')).toHaveText('0 TON');
   await expect(page.locator('#throwButton')).toBeEnabled();
   await page.screenshot({ path: 'test-results/new-round.png', animations: 'disabled' });
   expect(errors).toEqual([]);
@@ -413,7 +414,7 @@ test('a guest throws nothing and sees the meme; Купить opens the profile w
   // Nothing is thrown: the "out of grains" meme and a hint instead.
   await expect(page.locator('#throwButton')).toBeEnabled();
   await page.locator('#throwButton').click();
-  await expect(page.locator('#toast')).toContainText('Песчинки кончились');
+  await expect(page.locator('#activityList li.sys').last()).toContainText('Песчинки кончились');
   expect(db.grains).toHaveLength(0);
   expect(await signals(page)).toEqual(['empty']);
 
@@ -423,7 +424,7 @@ test('a guest throws nothing and sees the meme; Купить opens the profile w
   await expect(page.locator('#shopModal')).toBeHidden();
   await expect(page.locator('#profileLogin')).toBeVisible();
   await expect(page.locator('#profileAccount')).toBeHidden();
-  for (const name of ['Через Telegram', 'Через TON-кошелёк', 'Через Google']) {
+  for (const name of ['Через Telegram', 'Через кошелёк', 'Через Google']) {
     await expect(page.getByRole('button', { name })).toBeVisible();
   }
   await page.locator('#closeProfile').click();
@@ -443,7 +444,7 @@ test('sign in with a wallet, top up 0,5 TON, buy 10 grains and throw one', async
   await expect(page.locator('#throwPrice')).toHaveText('песчинки кончились');
 
   await page.locator('#profileButton').click();
-  await page.getByRole('button', { name: 'Через TON-кошелёк' }).click();
+  await page.getByRole('button', { name: 'Через кошелёк' }).click();
   // The wallet's proof of the server challenge goes to the Worker; the same dialog turns into the profile.
   await expect(page.locator('#profileAccount')).toBeVisible();
   expect(db.walletLinks).toHaveLength(1);
@@ -452,24 +453,24 @@ test('sign in with a wallet, top up 0,5 TON, buy 10 grains and throw one', async
   await expect(page.locator('#profileAvatar')).toHaveText('И');
   await expect(page.locator('#balanceChip')).toHaveText('0 TON');
   await expect(page.locator('#profileBalance')).toHaveText('0');
-  await expect(page.locator('#loginLinks')).toContainText('TON-кошелёкпривязан');
+  await expect(page.locator('#loginLinks')).toContainText('Кошелёкпривязан');
   await expect(page.locator('#loginLinks button')).toHaveCount(2);
   expect(await signals(page)).toEqual([]); // a brand-new profile, not a return
 
   // Top-up: TON amounts 0,5 / 1 / 5, the transfer is filled in for the player.
   await expect(page.locator('#topupAmounts .pack')).toHaveCount(3);
-  await expect(page.locator('#rateNote')).toContainText('Минимум 0,5 TON');
+  await expect(page.locator('#rateNote')).toContainText('TON с подключённого кошелька, от 0,5 TON');
   await page.locator('#topupAmounts .pack').first().click();
   await expect(page.locator('#topupButton')).toHaveText('ПОПОЛНИТЬ НА 0,5 TON');
   await page.locator('#topupButton').click();
-  await expect(page.locator('#topupStatus')).toContainText('Перевод отправлен');
+  await expect(page.locator('#topupStatus')).toContainText('Перевод ушёл');
   expect(db.topups).toEqual([{ paymentId: db.topups[0].paymentId, amount: '500000000' }]);
   expect(db.transfers).toHaveLength(1);
   expect(db.transfers[0].messages).toEqual([{ address: 'UQTestWalletAddress', amount: '500000000', payload: `payload-${db.topups[0].paymentId}` }]);
 
   // The wallet scan credits the balance on the server; the open dialog polls it every 5 s.
   db.ton = 500000000;
-  await expect(page.locator('#toast')).toContainText('Баланс пополнен на 0,5 TON', { timeout: 15000 });
+  await expect(page.locator('#activityList li.sys').last()).toContainText('Баланс пополнен на 0,5 TON', { timeout: 15000 });
   await expect(page.locator('#profileModal')).toBeHidden();
   await expect(page.locator('#balanceChip')).toHaveText('0,5 TON');
   expect(await signals(page)).toEqual(['topup']);
@@ -488,7 +489,7 @@ test('sign in with a wallet, top up 0,5 TON, buy 10 grains and throw one', async
   expect(await signals(page)).toEqual(['topup', 'topup']);
 
   await page.locator('#throwButton').click();
-  await expect(page.locator('#toast')).toContainText('Песчинка #1 подтверждена');
+  await expect(page.locator('#activityList li.mine').last()).toHaveText('вы закинули №1'); // 7ff6d25: the throw is a chat row
   await expect(page.locator('#throwPrice')).toHaveText('осталось 9');
   expect(db.grains).toHaveLength(1);
 });
@@ -541,23 +542,24 @@ test('a rejected wallet proof or a rejected transfer leaves nothing signed in or
   await expect(page.locator('#throwPrice')).toHaveText('песчинки кончились');
 
   await page.locator('#profileButton').click();
-  await page.getByRole('button', { name: 'Через TON-кошелёк' }).click();
-  await expect(page.locator('#toast')).toContainText('Wallet proof rejected');
+  await page.getByRole('button', { name: 'Через кошелёк' }).click();
+  await expect(page.locator('#activityList li.sys').last()).toContainText('Wallet proof rejected');
   await expect(page.locator('#profileLogin')).toBeVisible();
   await expect(page.locator('#profileNick')).toHaveText('Войти');
 
   db.rejectLink = false;
-  await page.getByRole('button', { name: 'Через TON-кошелёк' }).click();
+  await page.getByRole('button', { name: 'Через кошелёк' }).click();
   await expect(page.locator('#profileAccount')).toBeVisible();
   await page.evaluate(() => { window.__tonReject = true; });
   await page.locator('#topupAmounts .pack').nth(1).click();
   await page.locator('#topupButton').click();
-  await expect(page.locator('#topupStatus')).toHaveText('Перевод не подтверждён в кошельке.');
-  await expect(page.locator('#topupButton')).toHaveText('ВЫБЕРИТЕ СУММУ');
+  await expect(page.locator('#topupStatus')).toHaveText('Перевод не подтверждён в кошельке. Деньги не ушли.');
+  // The picked amount stays, so the player can try again at once (restoreTopup).
+  await expect(page.locator('#topupButton')).toHaveText('ПОПОЛНИТЬ НА 1 TON');
   expect(db.transfers).toHaveLength(0);
 });
 
-test('without a connected wallet the top-up shows the address and the comment to send by hand', async ({ page, context }) => {
+test('without a connected wallet the top-up connects it first, then the wallet opens with the amount filled in', async ({ page, context }) => {
   const db = backend(); // signed in (e.g. through Telegram on another device): no TON Connect wallet here
   await db.mount(context);
   await page.goto('/?intro=0');
@@ -565,13 +567,13 @@ test('without a connected wallet the top-up shows the address and the comment to
   await page.locator('#topupAmounts .pack').nth(2).click();
   await expect(page.locator('#topupButton')).toHaveText('ПОПОЛНИТЬ НА 5 TON');
   await page.locator('#topupButton').click();
+  await expect(page.locator('#topupStatus')).toContainText('Перевод ушёл');
+  // 025: nothing to copy by hand — the transfer went through the wallet with everything filled in.
+  await expect(page.locator('#manualTransfer')).toHaveCount(0);
   const { paymentId } = db.topups[0];
-  await expect(page.locator('#manualTransfer')).toBeVisible();
-  await expect(page.locator('#manualAmount')).toHaveText('5');
-  await expect(page.locator('#manualAddress')).toHaveText('UQTestWalletAddress');
-  await expect(page.locator('#manualComment')).toHaveText(paymentId);
-  await expect(page.locator('#manualLink')).toHaveAttribute('href', `ton://transfer/UQTestWalletAddress?amount=5000000000&text=${paymentId}`);
-  expect(db.transfers).toHaveLength(0);
+  expect(db.topups).toEqual([{ paymentId, amount: '5000000000' }]);
+  expect(db.transfers).toHaveLength(1);
+  expect(db.transfers[0].messages).toEqual([{ address: 'UQTestWalletAddress', amount: '5000000000', payload: `payload-${paymentId}` }]);
 });
 
 test('server-side "no grains" answer opens the shop instead of retrying', async ({ page, context }) => {
@@ -582,7 +584,7 @@ test('server-side "no grains" answer opens the shop instead of retrying', async 
   await expect(page.locator('#throwPrice')).toHaveText('осталось 1');
   db.balance = 0; // Spent in another tab: the page still believes it has one.
   await page.locator('#throwButton').click();
-  await expect(page.locator('#toast')).toContainText('Песчинки закончились');
+  await expect(page.locator('#activityList li.sys').last()).toContainText('Песчинки закончились');
   await expect(page.locator('#shopModal')).toBeVisible();
   await expect(page.locator('#throwPrice')).toHaveText('песчинки кончились');
   expect(db.grains).toHaveLength(0);
@@ -598,8 +600,8 @@ test('signing back in to an existing profile plays the returning meme; the profi
   await db.mount(context);
   await page.goto('/?intro=0');
   await page.locator('#profileButton').click();
-  await page.getByRole('button', { name: 'Через TON-кошелёк' }).click();
-  await expect(page.locator('#toast')).toContainText('Вы вошли как Игрок-ТЕСТ');
+  await page.getByRole('button', { name: 'Через кошелёк' }).click();
+  await expect(page.locator('#activityList li.sys').last()).toContainText('Вы вошли через Кошелёк как Игрок-ТЕСТ');
   await expect(page.locator('#balanceChip')).toHaveText('1,25 TON');
   await expect(page.locator('#throwPrice')).toHaveText('осталось 7');
   expect(await signals(page)).toEqual(['login']);
@@ -627,9 +629,9 @@ test('Telegram, Google and Stars say clearly that they are not configured yet', 
   await page.goto('/?intro=0');
   await page.locator('#profileButton').click();
   await page.getByRole('button', { name: 'Через Telegram' }).click();
-  await expect(page.locator('#toast')).toHaveText('Вход через Telegram пока не настроен.');
+  await expect(page.locator('#activityList li.sys').last()).toHaveText('Вход через Telegram пока не настроен.');
   await page.getByRole('button', { name: 'Через Google' }).click();
-  await expect(page.locator('#toast')).toHaveText('Вход через Google пока не настроен.');
+  await expect(page.locator('#activityList li.sys').last()).toHaveText('Вход через Google пока не настроен.');
   await expect(page.locator('#profileLogin')).toBeVisible();
 
   db.guest = false;
@@ -653,18 +655,18 @@ test('a top-up that lands after the dialog was closed still shows up; an empty-l
   await page.locator('#balanceChip').click();
   await page.locator('#topupAmounts .pack').first().click();
   await page.locator('#topupButton').click();
-  await expect(page.locator('#manualTransfer')).toBeVisible();
+  await expect(page.locator('#topupStatus')).toContainText('Перевод ушёл');
   await page.locator('#closeProfile').click(); // the player closes it while the transfer is on its way
 
   db.ton = 500000000;
-  await expect(page.locator('#toast')).toContainText('Баланс пополнен на 0,5 TON', { timeout: 20000 });
+  await expect(page.locator('#activityList li.sys').last()).toContainText('Баланс пополнен на 0,5 TON', { timeout: 20000 });
   await expect(page.locator('#balanceChip')).toHaveText('0,5 TON');
   expect(await signals(page)).toEqual(['topup']);
 
   // Grains bought on another device: this page still shows none, but asks before saying "кончились".
   db.balance = 3;
   await page.locator('#throwButton').click();
-  await expect(page.locator('#toast')).toContainText('Песчинка #1 подтверждена');
+  await expect(page.locator('#activityList li.mine').last()).toHaveText('вы закинули №1'); // 7ff6d25: the throw is a chat row
   await expect(page.locator('#throwPrice')).toHaveText('осталось 2');
   expect(await signals(page)).toEqual(['topup', 'throw']);
 });
@@ -719,7 +721,7 @@ test('Telegram sign-in sends the widget data to the Worker; Google goes to Supab
 
   // Closed the Telegram window: nothing happens.
   await page.getByRole('button', { name: 'Через Telegram' }).click();
-  await expect(page.locator('#toast')).toHaveText('Вход через Telegram отменён.');
+  await expect(page.locator('#activityList li.sys').last()).toHaveText('Вход через Telegram отменён.');
   expect(db.telegramLogins).toHaveLength(0);
 
   const telegramUser = { id: 987654321, first_name: 'Вася', username: 'vasya_ton', auth_date: 1760000000, hash: 'a'.repeat(64) };
@@ -750,7 +752,7 @@ test('Stars top-up: 1 star = 1 grain, packs in grains, an invoice link to Telegr
   await db.mount(context);
   await page.goto('/?intro=0');
   await page.locator('#balanceChip').click();
-  await expect(page.locator('#rateNote')).toHaveText('Пополнение с TON-кошелька пока не настроено.');
+  await expect(page.locator('#rateNote')).toHaveText('Пополнение с кошелька пока не настроено.');
   await page.locator('#methodStars').click();
   await expect(page.locator('#topupAmounts .pack')).toHaveText(['10песчинок10 ⭐', '50песчинок50 ⭐', '100песчинок100 ⭐']);
   await expect(page.locator('#rateNote')).toHaveText('1 ⭐ = 1 песчинка (0,008 TON). Звёзды списываются в Telegram, баланс пополняется в TON.');
@@ -763,7 +765,7 @@ test('Stars top-up: 1 star = 1 grain, packs in grains, an invoice link to Telegr
   await expect(page.locator('#starsInvoice')).toHaveAttribute('href', `https://t.me/$invoice-${paymentId}`);
 
   db.ton = 400000000; // the webhook credited 50 × 0.008 TON
-  await expect(page.locator('#toast')).toContainText('Баланс пополнен на 0,4 TON', { timeout: 15000 });
+  await expect(page.locator('#activityList li.sys').last()).toContainText('Баланс пополнен на 0,4 TON', { timeout: 15000 });
   await expect(page.locator('#balanceChip')).toHaveText('0,4 TON');
   expect(await signals(page)).toEqual(['topup']);
 });

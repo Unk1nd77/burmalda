@@ -218,8 +218,13 @@ test('M8: the vendored TON Connect UI opens its wallet list under the CSP', asyn
   const db = backend();
   await db.mount(context);
   await context.unroute('**/vendor/tonconnect-ui.js'); // the real library this time, not the test stand-in
-  const violations = [];
-  page.on('console', (message) => { if (/Content Security Policy|Refused to/i.test(message.text())) violations.push(message.text()); });
+  // Every CSP violation, from the browser's own event (with its directive and source).
+  await page.addInitScript(() => {
+    window.__csp = [];
+    document.addEventListener('securitypolicyviolation', (e) => window.__csp.push({
+      directive: e.violatedDirective, blocked: e.blockedURI, sample: e.sample, source: e.sourceFile, line: e.lineNumber,
+    }));
+  });
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
   await page.goto('/?intro=0');
@@ -232,6 +237,13 @@ test('M8: the vendored TON Connect UI opens its wallet list under the CSP', asyn
   });
   await expect(page.locator('tc-root, #tc-widget-root').first()).toBeAttached({ timeout: 10000 });
   await page.waitForTimeout(1500);
+  // The one known and harmless case: TON Connect UI sets an empty ontouchstart="" on <body>
+  // (an iOS :active trick); the CSP blocks that empty handler and nothing is lost. Any other
+  // violation — a blocked script, style, connection or another inline handler — still fails.
+  const violations = await page.evaluate(() => {
+    const emptyTouch = document.body.getAttribute('ontouchstart') === '';
+    return window.__csp.filter((v) => !(emptyTouch && v.directive === 'script-src-attr' && v.blocked === 'inline' && v.sample === ''));
+  });
   expect(violations).toEqual([]);
   expect(errors).toEqual([]);
 });
