@@ -39,6 +39,22 @@ test('L3: «Войти» answers at once while the game loads — «Загруж
   await expect(page.locator('#activityList li.sys').last()).toHaveText('Вход через Telegram пока не настроен.');
 });
 
+test('L3: a signed-in player who opens the profile while it loads gets the whole account view — the top-up amounts too', async ({ page, context }) => {
+  await guarded(context);
+  const db = backend();
+  await db.mount(context);
+  await slowSignup(context, 1500);
+  await page.goto('/?intro=0');
+  await page.locator('#profileButton').click();
+  await expect(page.locator('#profileLoading')).toHaveText('Загружаем профиль…');
+  // The dialog was already open when the profile arrived: it is still a fresh account view.
+  await expect(page.locator('#profileAccount')).toBeVisible({ timeout: 15000 });
+  await expect(page.locator('#topupAmounts button')).toHaveCount(3);
+  await expect(page.locator('#topupButton')).toHaveText('ВВЕДИТЕ СУММУ');
+  await page.locator('#topupAmounts button').first().click();
+  await expect(page.locator('#topupButton')).toBeEnabled();
+});
+
 test('L3: «Купить» pressed while loading opens the shop once the profile is known; closing the dialog cancels it', async ({ page, context }) => {
   await guarded(context);
   const db = backend();

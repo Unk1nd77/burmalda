@@ -454,7 +454,9 @@ function openPending() {
   openWhenReady = null;
   if (!what || !$('profileModal').open) return;
   if (what === 'shop' && profile.signedIn()) { $('profileModal').close(); shop.open(); }
-  else profile.open();
+  // The dialog is already open (with «Загружаем профиль…»), so this is its first account view:
+  // without `fresh` it came up with no top-up amounts and no balance or withdrawals read.
+  else profile.open({ fresh: true });
 }
 $('profileButton').addEventListener('click', () => openSoon('profile'));
 $('balanceChip').addEventListener('click', () => openSoon('profile'));
