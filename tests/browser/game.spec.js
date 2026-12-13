@@ -141,6 +141,11 @@ test('RPC 400ms updates core immediately; Realtime 700ms enriches metadata witho
   await db.mount(context);
   await page.goto('/?debugTiming=1&intro=0');
   await expect(page.locator('#throwButton')).toBeEnabled();
+  // The start-up reads must be over before the throw: when Realtime connects after the first
+  // snapshot the store reads once more (backfill), and a read a throw cuts short is rightly
+  // repeated after it — that is not the «normal sequential» case this test is about.
+  await expect(page.locator('#connectionStatus')).toHaveText('Подключено · Realtime');
+  await expect.poll(() => Date.now() - (db.restRequests.at(-1)?.at ?? 0)).toBeGreaterThan(500);
   db.delays.rpc = 400;
   db.delays.realtime = 700;
   db.delays.reconciliation = 1500;
