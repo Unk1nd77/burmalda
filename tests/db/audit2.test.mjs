@@ -28,8 +28,9 @@ const telegram = (user, id, link = false, hash = loginHash(), label = `@user${id
 const buy = (user, requestId, grains) => db.as(user, `public.buy_grains(${q(requestId)}, ${grains}, ${q(SECRET)})`);
 const topup = (user, amount, paymentId = randomUUID()) => db.as(user,
   `public.create_topup(${q(paymentId)}, 'ton', ${amount}, NULL, ${q(SECRET)})`).then((r) => ({ ...r, paymentId }));
+// opts.min: the Worker's minimum, p_min_nanoton (named: since 026 the 4th parameter is the USDT one).
 const confirm = (transfers, opts = {}) => db.as(null,
-  `public.confirm_ton_transfers(${q(JSON.stringify(transfers))}::jsonb, NULL, ${q(SECRET)}${opts.min ? `, ${opts.min}` : ''})`, opts);
+  `public.confirm_ton_transfers(${q(JSON.stringify(transfers))}::jsonb, NULL, ${q(SECRET)}${opts.min ? `, p_min_nanoton => ${opts.min}` : ''})`, opts);
 const starsTopup = (user, stars, credit, paymentId = randomUUID()) => db.as(user,
   `public.create_topup(${q(paymentId)}, 'stars', ${stars}, ${credit}, ${q(SECRET)})`).then((r) => ({ ...r, paymentId }));
 const starsCheck = (id, stars) => db.as(null, `public.check_stars_payment(${q(id)}, ${stars}, ${q(SECRET)})`);
@@ -42,12 +43,17 @@ const signOutOthers = (user) => db.as(user, `public.sign_out_other_sessions(${q(
 const accountOf = async (user) => db.exec(`SELECT COALESCE(account_id::text, '') FROM sand_private.account_sessions WHERE user_id = '${user}'`);
 // Pretends this session signed in `minutes` ago (the link window is 10 minutes).
 const age = (user, minutes) => db.exec(`UPDATE sand_private.account_sessions SET linked_at = now() - interval '${minutes} minutes' WHERE user_id = '${user}'`);
+// The books balance per currency (026): each balance is the sum of the ledger rows of its currency.
 const ledgerConsistent = async () => db.exec(`
   SELECT count(*) FROM (
     SELECT a.id FROM sand_private.accounts a LEFT JOIN sand_private.ton_ledger l ON l.account_id = a.id
-    GROUP BY a.id, a.ton_balance HAVING a.ton_balance <> COALESCE(sum(l.amount), 0)
+    GROUP BY a.id, a.ton_balance, a.usdt_balance
+    HAVING a.ton_balance <> COALESCE(sum(l.amount) FILTER (WHERE l.currency = 'TON'), 0)
+        OR a.usdt_balance <> COALESCE(sum(l.amount) FILTER (WHERE l.currency = 'USDT'), 0)
   ) broken`);
 
+// Since 027 a top-up transfer is credited only from the database's minimum (settings.topup_min_nanoton,
+// 0.5 TON) up, whatever the Worker passes: every fund() below is at least that.
 async function fund(user, nanoton) {
   const { paymentId, error } = await topup(user, 500000000);
   assert.equal(error, undefined);
@@ -72,7 +78,7 @@ test('H1: a thrown grain keeps the profile that paid for it — after another si
   const session = await newUser();
   await linkWallet(session, nextWallet());
   const payer = await accountOf(session);
-  await fund(session, 100000000n);
+  await fund(session, 500000000n);
   assert.equal((await buy(session, randomUUID(), 10)).error, undefined);
   const thrown = await throwGrain(session);
   assert.equal(thrown.error, undefined, JSON.stringify(thrown.error));
@@ -90,8 +96,8 @@ test('H1: a thrown grain keeps the profile that paid for it — after another si
   // A replayed throw records nothing twice; every grain thrown has exactly one owner.
   const requestId = randomUUID();
   await linkWallet(session, nextWallet());
-  await fund(session, 20000000n);
-  await buy(session, randomUUID(), 2);
+  await fund(session, 500000000n);
+  assert.equal((await buy(session, randomUUID(), 2)).error, undefined);
   const first = await throwGrain(session, requestId);
   const again = await throwGrain(session, requestId);
   assert.equal(again.data.replayed, true);
@@ -112,7 +118,7 @@ test('H1: the owners table is private — not in Realtime, not readable by anon/
 test('M1: a Stars invoice is good for an hour — an older one is refused at pre-checkout; one already paid is still credited', { skip }, async () => {
   const user = await newUser();
   await linkWallet(user, nextWallet());
-  const { paymentId, error } = await starsTopup(user, 125, 500000000);
+  const { paymentId, error } = await starsTopup(user, 125, 1000000000); // 0.008 TON a star (027)
   assert.equal(error, undefined);
   assert.deepEqual((await starsCheck(paymentId, 125)).data, { ok: true });
   await db.exec(`UPDATE sand_private.payments SET created_at = now() - interval '61 minutes' WHERE id = '${paymentId}'`);
@@ -121,7 +127,7 @@ test('M1: a Stars invoice is good for an hour — an older one is refused at pre
   assert.deepEqual((await starsCheck(paymentId, 125)).data, { ok: false });
   // Telegram already took the stars (it asked before the hour ran out): they are credited.
   assert.deepEqual((await starsPaid(paymentId, `charge-${paymentId}`, 125)).data, { found: true, applied: true });
-  assert.equal((await balanceOf(user)).ton_balance, '500000000');
+  assert.equal((await balanceOf(user)).ton_balance, '1000000000');
 });
 
 test('L1: a transfer below the 0.5 TON minimum waits for a person instead of being credited', { skip }, async () => {
@@ -132,21 +138,29 @@ test('L1: a transfer below the 0.5 TON minimum waits for a person instead of bei
   assert.equal(result.data.applied, 0);
   assert.equal((await balanceOf(user)).ton_balance, '0');
   assert.equal(await db.exec(`SELECT status FROM sand_private.ton_transfers WHERE tx_hash = 'dust-${paymentId}'`), 'ignored');
-  // The Worker's own minimum (TOPUP_MIN_NANOTON) is what counts; exactly the minimum is credited.
+  // Since 027 the database's minimum (settings.topup_min_nanoton, 0.5 TON) is the floor: a Worker
+  // passing a lower one does not lower it, a higher one raises it; exactly the minimum is credited.
   const { paymentId: second } = await topup(user, 500000000);
-  assert.equal((await confirm([{ payment_id: second, tx_hash: `min-${second}`, value: '200000000' }], { min: 200000000 })).data.applied, 1);
-  assert.equal((await balanceOf(user)).ton_balance, '200000000');
+  assert.equal((await confirm([{ payment_id: second, tx_hash: `low-${second}`, value: '200000000' }], { min: 200000000 })).data.applied, 0);
+  assert.equal(await db.exec(`SELECT status || ' ' || note FROM sand_private.ton_transfers WHERE tx_hash = 'low-${second}'`), 'ignored below minimum 500000000 nanoTON (200000000)');
+  assert.equal((await confirm([{ payment_id: second, tx_hash: `high-${second}`, value: '500000000' }], { min: 600000000 })).data.applied, 0);
+  assert.equal((await balanceOf(user)).ton_balance, '0');
+  assert.equal((await confirm([{ payment_id: second, tx_hash: `min-${second}`, value: '500000000' }], { min: 1 })).data.applied, 1);
+  assert.equal((await balanceOf(user)).ton_balance, '500000000');
 });
 
 test('M2: one grain price, in the database — buying charges it, the pot counts it, new rounds take a changed one', { skip }, async () => {
   const user = await newUser();
   await linkWallet(user, nextWallet());
-  await fund(user, 120000000n);
+  await fund(user, 500000000n);
   const bought = await buy(user, randomUUID(), 10);
-  assert.equal(bought.data.grain_price_nanoton, '8000000'); // 0.008 TON (020)
+  // 0.008 TON (020, again in 027); 026 renamed the «_nanoton» fields and added the currency.
+  assert.equal(bought.data.grain_price, '8000000');
+  assert.equal(bought.data.currency, 'TON');
   const thrown = await throwGrain(user);
-  const paidPerGrain = BigInt(bought.data.cost_nanoton) / 10n;
-  const potPerGrain = BigInt(thrown.data.pot_nanoton) / BigInt(thrown.data.grain_number);
+  assert.equal(thrown.data.currency, 'TON');
+  const paidPerGrain = BigInt(bought.data.cost) / 10n;
+  const potPerGrain = BigInt(thrown.data.pot) / BigInt(thrown.data.grain_number);
   assert.equal(potPerGrain, paidPerGrain);
 
   // A Worker cannot pass a price any more (the old 4-argument call is gone).
@@ -157,10 +171,10 @@ test('M2: one grain price, in the database — buying charges it, the pot counts
   const open = await db.exec("SELECT id FROM public.rounds WHERE status = 'open'");
   await db.exec('UPDATE sand_private.settings SET grain_price_nanoton = 20000000');
   try {
-    assert.equal((await buy(user, randomUUID(), 1)).data.cost_nanoton, '20000000');
-    assert.equal(await db.exec(`SELECT grain_price_nanoton FROM public.rounds WHERE id = ${open}`), '8000000');
+    assert.equal((await buy(user, randomUUID(), 1)).data.cost, '20000000');
+    assert.equal(await db.exec(`SELECT grain_price FROM public.rounds WHERE id = ${open}`), '8000000');
     assert.equal(await db.exec(`BEGIN; UPDATE public.rounds SET status = 'tipped', winner_grain = 1, grain_count = GREATEST(grain_count, 1), ended_at = now() WHERE id = ${open};
-      INSERT INTO public.rounds DEFAULT VALUES RETURNING grain_price_nanoton; ROLLBACK;`), '20000000');
+      INSERT INTO public.rounds DEFAULT VALUES RETURNING currency || ' ' || grain_price; ROLLBACK;`), 'TON 20000000');
   } finally {
     await db.exec('UPDATE sand_private.settings SET grain_price_nanoton = 8000000');
   }
@@ -170,10 +184,15 @@ test('M2: one grain price, in the database — buying charges it, the pot counts
 test('L4: the database refuses a Stars rate above 0.1 TON per star', { skip }, async () => {
   const user = await newUser();
   await linkWallet(user, nextWallet());
-  // 125 stars at 4 TON per star (a typo for 0.004) would be 500 TON.
+  // Since 027 the rate is the database's (settings.star_price_nanoton, 0.008 TON): the Worker's credit
+  // must equal stars × that, so neither a typo (4 TON a star = 500 TON) nor the old 0.1 cap passes.
   assert.equal((await starsTopup(user, 125, 500000000000)).error?.hint, 'INVALID_AMOUNT');
-  assert.equal((await starsTopup(user, 125, 12500000001)).error?.hint, 'INVALID_AMOUNT');
-  assert.equal((await starsTopup(user, 125, 12500000000)).error, undefined); // exactly 0.1 TON per star
+  assert.equal((await starsTopup(user, 125, 12500000000)).error?.hint, 'INVALID_AMOUNT');
+  assert.equal((await starsTopup(user, 125, 1000000001)).error?.hint, 'INVALID_AMOUNT');
+  assert.equal((await starsTopup(user, 125, 1000000000)).error, undefined);
+  // And the setting itself cannot go above 0.1 TON per star.
+  assert.equal((await db.run('UPDATE sand_private.settings SET star_price_nanoton = 100000001;')).ok, false);
+  assert.equal(await db.exec('SELECT star_price_nanoton FROM sand_private.settings'), '8000000');
 });
 
 test('L7: a session hopping between profiles gets at most 20 unpaid top-ups an hour in all', { skip }, async () => {
@@ -209,25 +228,26 @@ test('HOLDS: request id reused by another profile is refused, nothing charged', 
   const b = await newUser();
   await linkWallet(a, nextWallet());
   await linkWallet(b, nextWallet());
-  await fund(a, 100000000n);
-  await fund(b, 100000000n);
+  await fund(a, 500000000n);
+  await fund(b, 500000000n);
   const rid = randomUUID();
   assert.equal((await buy(a, rid, 10)).error, undefined);
   assert.equal((await buy(b, rid, 10)).error?.hint, 'REQUEST_ID_REUSED');
-  assert.equal((await balanceOf(b)).ton_balance, '100000000');
+  assert.equal((await balanceOf(b)).ton_balance, '500000000');
   assert.equal((await balanceOf(b)).grain_balance, 0);
 });
 
 test('HOLDS: two different Stars charges for one payment at the same moment credit once', { skip }, async () => {
   const user = await newUser();
   await linkWallet(user, nextWallet());
-  const { paymentId } = await starsTopup(user, 250, 1000000000);
+  const { paymentId, error } = await starsTopup(user, 250, 2000000000);
+  assert.equal(error, undefined);
   const results = await Promise.all([
     starsPaid(paymentId, 'charge-A', 250, { after: 'SELECT pg_sleep(0.3);' }),
     starsPaid(paymentId, 'charge-B', 250, { after: 'SELECT pg_sleep(0.3);' }),
   ]);
   assert.deepEqual(results.map((r) => r.data.applied).sort(), [false, true]);
-  assert.equal((await balanceOf(user)).ton_balance, '1000000000');
+  assert.equal((await balanceOf(user)).ton_balance, '2000000000');
 });
 
 test('HOLDS: one TON transaction hash naming two payments (two scans racing) is credited once', { skip }, async () => {
@@ -253,7 +273,9 @@ test('HOLDS: a huge transfer cannot overflow a balance; the second one is parked
     { payment_id: paymentId, tx_hash: 'huge-1', value: '9000000000000000000', lt: '1' },
     { payment_id: paymentId, tx_hash: 'huge-2', value: '9000000000000000000', lt: '2' },
   ]);
-  assert.deepEqual(result.data, { applied: 1, failed: 1 });
+  // The rest of the 026/027 scan report: nothing else happened in this batch.
+  assert.deepEqual(result.data, { applied: 1, failed: 1, by_sender: 0, rate_refused: false, ton_usd_rate: null,
+    foreign_jettons: 0, withdrawals_sent: 0, refunded: 0, swapped: 0, unsettled: [] });
   assert.equal((await balanceOf(user)).ton_balance, '9000000000000000000');
   assert.equal(await ledgerConsistent(), '0');
   for (const bad of ['-1', '0', '1.5']) {
@@ -285,7 +307,7 @@ test('HOLDS: linking a wallet / Telegram that already has its own profile is ref
   const victim = await newUser();
   const victimWallet = nextWallet();
   await linkWallet(victim, victimWallet);
-  await fund(victim, 300000000n);
+  await fund(victim, 500000000n);
   await telegram(victim, '424242', true);
   const attacker = await newUser();
   await linkWallet(attacker, nextWallet());
@@ -437,8 +459,8 @@ test('M3 + M4: a Google or Telegram name never becomes a nickname — the feed s
   assert.match(fromTelegram.data.nickname, /^Игрок-[0-9A-F]{4}$/);
   users.push(tg);
   for (const user of users) {
-    await fund(user, 10000000n);
-    await buy(user, randomUUID(), 1);
+    await fund(user, 500000000n);
+    assert.equal((await buy(user, randomUUID(), 1)).error, undefined);
     assert.equal((await throwGrain(user)).error, undefined);
   }
   const viewer = await newUser();

@@ -4,6 +4,7 @@
 import { randomUUID } from 'node:crypto';
 
 export const url = 'https://owxsetpqaonywaiwsnrb.supabase.co';
+export const storageKey = `sb-${new URL(url).hostname.split('.')[0]}-auth-token`;
 export const openRound = (id = 1) => ({ id, status: 'open', grain_count: 0, price_cents: 25, grain_price_nanoton: 8000000, commission_percent: 10, winner_grain: null, started_at: new Date().toISOString(), ended_at: null });
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -101,7 +102,9 @@ export function backend() {
 
   state.mount = async (context) => {
     await context.route('**/supabase-config.js', (route) => route.fulfill({ contentType: 'text/javascript', body:
-      `export const SUPABASE_URL = '${url}'; export const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_local_test_only';` }));
+      `export const SUPABASE_URL = '${url}'; export const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_local_test_only';` +
+      // Same names as site/supabase-config.js. The browser address stays the direct one: the routes below catch it.
+      ` export const SUPABASE_BROWSER_URL = '${url}'; export const SUPABASE_STORAGE_KEY = '${storageKey}';` }));
     // The real Supabase SDK is served from site/vendor (npm run vendor) like in production.
 
     // Stand-in for @tonconnect/ui: "connecting" picks window.__tonWallet at once
@@ -113,12 +116,16 @@ export function backend() {
         constructor(options) {
           this.manifestUrl = options.manifestUrl;
           this.listeners = [];
+          this.modalListeners = [];
           this.request = null;
           this.wallet = JSON.parse(localStorage.getItem(KEY) || 'null');
           this.connectionRestored = Promise.resolve(Boolean(this.wallet));
           window.__ton = this;
         }
-        onStatusChange(listener) { this.listeners.push(listener); }
+        // As in @tonconnect/ui: both subscriptions return their unsubscribe.
+        onStatusChange(listener) { this.listeners.push(listener); return () => { this.listeners = this.listeners.filter((l) => l !== listener); }; }
+        onModalStateChange(listener) { this.modalListeners.push(listener); return () => { this.modalListeners = this.modalListeners.filter((l) => l !== listener); }; }
+        emitModal(state) { for (const listener of [...this.modalListeners]) listener(state); }
         setConnectRequestParameters(request) { this.request = request; }
         emit(extra = {}) { for (const listener of this.listeners) listener(this.wallet ? { ...this.wallet, ...extra } : null); }
         async openModal() {
@@ -126,6 +133,7 @@ export function backend() {
           this.wallet = { account: { address, chain: '-239', publicKey: 'cd'.repeat(32), walletStateInit: 'state-init' } };
           localStorage.setItem(KEY, JSON.stringify(this.wallet));
           this.emit({ connectItems: { tonProof: { name: 'ton_proof', proof: { timestamp: 1, domain: { lengthBytes: 9, value: location.host }, payload: this.request?.value?.tonProof, signature: 'sig' } } } });
+          this.emitModal({ status: 'closed', closeReason: 'wallet-selected' });
         }
         async disconnect() { this.wallet = null; localStorage.removeItem(KEY); this.emit(); }
         async sendTransaction(transaction) {
@@ -207,11 +215,12 @@ export function backend() {
       const done = state.buys.get(requestId);
       if (done) return walletReply(route, { ...done, replayed: true });
       if (state.ton < cost) {
-        return walletReply(route, { code: 'INSUFFICIENT_TON', message: 'Не хватает TON на балансе.', ton_balance: String(state.ton), cost_nanoton: String(cost) }, 402);
+        // worker/account.js: INSUFFICIENT_BALANCE with the numbers from buy_grains (027).
+        return walletReply(route, { code: 'INSUFFICIENT_BALANCE', message: 'Не хватает денег на балансе.', ton_balance: String(state.ton), cost_nanoton: String(cost) }, 402);
       }
       state.ton -= cost;
       state.balance += grains;
-      const result = { replayed: false, grains, cost_nanoton: String(cost), ton_balance: String(state.ton), grain_balance: state.balance };
+      const result = { replayed: false, grains, cost: String(cost), ton_balance: String(state.ton), grain_balance: state.balance };  // buy_grains (027)
       state.buys.set(requestId, result);
       return walletReply(route, result);
     });
@@ -219,10 +228,10 @@ export function backend() {
       const { amount_nanoton: amount } = route.request().postDataJSON();
       const paymentId = randomUUID();
       state.topups.push({ paymentId, amount });
+      // worker/account.js (025): only the message the wallet sends — nothing to copy by hand.
       return walletReply(route, {
-        payment_id: paymentId, provider: 'ton', address: 'UQTestWalletAddress', amount_nanoton: amount,
-        amount_ton: String(Number(amount) / 1e9), comment: paymentId, payload: `payload-${paymentId}`,
-        pay_url: `ton://transfer/UQTestWalletAddress?amount=${amount}&text=${paymentId}`,
+        payment_id: paymentId, currency: 'ton',
+        message: { address: 'UQTestWalletAddress', amount_nanoton: amount, payload: `payload-${paymentId}` },
       }, 201);
     });
 
@@ -231,12 +240,13 @@ export function backend() {
       withdrawable_nanoton: String(state.withdrawable), ton_balance: String(state.ton), wallet: state.withdrawWallet,
       items: [...state.withdrawItems].reverse(), min_nanoton: '100000000',
     });
-    // 021: «+1 TON (тест)» (the page shows it only when /api/config says test_coins: true).
+    // Test mode (/api/config says test_coins: true): the top-up credits the picked amount at once.
     await context.route('**/api/test-coins', (route) => {
-      const { request_id: requestId } = route.request().postDataJSON() ?? {};
+      // 022: the picked amount (amount_nanoton), as worker/test-coins.js takes it.
+      const { request_id: requestId, amount_nanoton: amount = '1000000000' } = route.request().postDataJSON() ?? {};
       state.testCoins.push(requestId);
-      state.ton += 1000000000;
-      return walletReply(route, { replayed: false, credited_nanoton: '1000000000', ton_balance: String(state.ton) }, 201);
+      state.ton += Number(amount);
+      return walletReply(route, { replayed: false, credited_nanoton: amount, ton_balance: String(state.ton) }, 201);
     });
     await context.route('**/api/account/withdrawals', (route) => walletReply(route, withdrawState()));
     await context.route('**/api/account/withdraw', (route) => {
@@ -248,7 +258,10 @@ export function backend() {
       }
       state.withdrawable -= Number(amount);
       state.ton -= Number(amount);
-      const withdrawal = { id: requestId, amount_nanoton: amount, destination: state.withdrawWallet, status: 'requested', created_at: new Date().toISOString() };
+      // The shape of 027's withdrawal JSON: amount, the network fee and what goes to the wallet.
+      const fee = 10000000;
+      const withdrawal = { id: requestId, kind: 'withdrawal', round_id: null, currency: 'TON', amount, amount_to_send: String(Number(amount) - fee),
+        fee: String(fee), destination: state.withdrawWallet, status: 'requested', created_at: new Date().toISOString() };
       state.withdrawItems.push(withdrawal);
       return walletReply(route, { ...withdrawState(), replayed: false, withdrawal }, 201);
     });
@@ -355,14 +368,15 @@ export function backend() {
         await delayedSelect();
         const { p_round_id: roundId = null, p_feed_limit: limit = 20 } = request.postDataJSON() ?? {};
         const userId = authUser(request);
-        // 021: the previous round says who won it (the winning grain's nickname) and what the winner got.
+        // 021: the previous round says who won it (the winning grain's nickname) and what the winner got;
+        // since 026 the field is «prize» (get_round_snapshot), as site/app.js reads it.
         const lastWinner = (round, user) => {
           if (!round) return null;
           const grain = state.grains.find((g) => g.round_id === round.id && g.number === round.winner_grain);
           const pot = BigInt(round.grain_count) * BigInt(round.grain_price_nanoton ?? 8000000);
           return {
             ...round, winner_nickname: round.winner_nickname ?? grain?.nickname ?? null, winner_is_mine: grain ? grain.user_id === user : false,
-            prize_nanoton: round.prize_nanoton ?? String(pot - pot * BigInt(round.commission_percent ?? 10) / 100n),
+            prize: round.prize ?? String(pot - pot * BigInt(round.commission_percent ?? 10) / 100n),
           };
         };
         const latest = (status) => state.rounds.filter((r) => r.status === status).sort((a, b) => b.id - a.id)[0] ?? null;

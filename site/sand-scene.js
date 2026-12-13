@@ -212,7 +212,11 @@ export class SandScene {
       this.camera.position.lerpVectors(this.startCamera,new THREE.Vector3(.5,3.7,9.5),blend);
       this.controls.target.set(0,-.25,0);
     }
-    this.controls.update();this.renderer.render(this.scene,this.camera);
+    this.controls.update();
+    // Behind the slot-machine gate the canvas is invisible (html.gated): frames drawn there are never
+    // shown, and the browser runs the whole queue of them at once when the gate opens — the page froze
+    // for seconds without a fast video card. The physics keeps going; drawing starts with the first visible frame.
+    if(!document.documentElement.classList.contains('gated'))this.renderer.render(this.scene,this.camera);
     requestAnimationFrame(this.frame);
   }
 }

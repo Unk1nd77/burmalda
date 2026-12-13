@@ -30,8 +30,8 @@ test('winner: the banner shows the prize (the pot minus the commission) and says
   await page.locator('#throwButton').click();
   await expect(page.locator('#winnerOverlay')).toHaveClass(/show/, { timeout: 15000 });
   await expect(page.locator('#winnerWho')).toContainText('Песчинка №123');
-  await expect(page.locator('#winnerPot')).toHaveText('+3,60 TON');            // 90 % of 500 × 0.008 TON
-  await expect(page.locator('#winnerCopy')).toHaveText('Раунд #1 · хозяин песчинки #123 получает 90% банка (4,00 TON) на баланс. Результат из базы данных.');
+  await expect(page.locator('#winnerPot')).toHaveText('+3,6 TON');            // 90 % of 500 × 0.008 TON
+  await expect(page.locator('#winnerCopy')).toHaveText('Раунд #1 · хозяин песчинки #123 получает 90% банка (4 TON) на баланс. Результат из базы данных.');
   await expect(page.locator('body')).not.toContainText('забирает банк');
   expect(leaks).toEqual([]);
 });
@@ -55,8 +55,8 @@ test('winner: a round with another commission shows its own share, and my own wi
   await page.locator('#throwButton').click();
   await expect(page.locator('#winnerOverlay')).toHaveClass(/show/, { timeout: 15000 });
   await expect(page.locator('#winnerWho')).toHaveText(/^Песчинка №\d+ — ваша$/);
-  await expect(page.locator('#winnerPot')).toHaveText('+3,20 TON');            // 80 % of 4 TON
-  await expect(page.locator('#winnerCopy')).toHaveText('Раунд #1 · вам — 80% банка (4,00 TON) на баланс. Вывести можно в профиле.');
+  await expect(page.locator('#winnerPot')).toHaveText('+3,2 TON');            // 80 % of 4 TON
+  await expect(page.locator('#winnerCopy')).toHaveText('Раунд #1 · вам — 80% банка (4 TON) на баланс. Вывести можно в профиле.');
   expect(leaks).toEqual([]);
 });
 
@@ -75,7 +75,7 @@ test('«Вывести»: shows what may be withdrawn, sends a request for the a
   await page.getByRole('button', { name: 'Вывести', exact: true }).click();
   await expect(page.locator('#withdrawBox')).toBeVisible();
   await expect(page.locator('#withdrawAmount')).toHaveValue('3,6');
-  await expect(page.locator('#withdrawNote')).toContainText('На кошелёк UQBTv_…CQqR, от 0,1 до 3,6 TON');
+  await expect(page.locator('#withdrawNote')).toContainText('TON на кошелёк UQBTv_…CQqR, от 0,1 до 3,6 TON');
 
   // More than the winnings: refused on the page, nothing sent.
   await page.locator('#withdrawAmount').fill('4');
@@ -88,7 +88,7 @@ test('«Вывести»: shows what may be withdrawn, sends a request for the a
 
   await page.locator('#withdrawAmount').fill('2');
   await page.getByRole('button', { name: 'Отправить заявку' }).click();
-  await expect(page.locator('#withdrawStatus')).toHaveText('Заявка принята: 2 TON. Отправим вручную на ваш кошелёк.');
+  await expect(page.locator('#withdrawStatus')).toHaveText('Заявка принята: 2 TON, к получению 1,99 TON (комиссия сети 0,01 TON). Отправим на ваш кошелёк.');
   expect(db.withdrawRequests).toHaveLength(1);
   expect(db.withdrawRequests[0].amount).toBe('2000000000');
   expect(db.withdrawRequests[0].requestId).toMatch(/^[0-9a-f-]{36}$/);
@@ -126,7 +126,7 @@ test('«Вывести» without winnings or without a TON wallet explains what 
   await page.locator('#profileButton').click();
   await expect(page.locator('#withdrawable')).toHaveText('1');
   await page.getByRole('button', { name: 'Вывести', exact: true }).click();
-  await expect(page.locator('#withdrawStatus')).toHaveText('Выводим только на TON-кошелёк профиля. Привяжите его ниже, в «Способах входа».');
+  await expect(page.locator('#withdrawStatus')).toHaveText('Выигрыш выводим только на кошелёк профиля. Привяжите его ниже, в «Способах входа».');
   await expect(page.locator('#withdrawBox')).toBeHidden();
   expect(db.withdrawRequests).toEqual([]);
   expect(leaks).toEqual([]);

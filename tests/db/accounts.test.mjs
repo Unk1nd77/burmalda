@@ -3,7 +3,7 @@
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { SECRET, findPostgres, migrationFiles, startDatabase, stubFile } from './pg.mjs';
+import { SECRET, TEST_TON_USD_RATE, findPostgres, migrationFiles, startDatabase, stubFile } from './pg.mjs';
 
 const skip = findPostgres() ? false : 'no local Postgres (set PG_BIN to its bin directory)';
 const WALLET_OLD = `0:${'1a'.repeat(32)}`;
@@ -28,17 +28,26 @@ const buy = (user, requestId, grains, opts) => db.as(user,
   `public.buy_grains(${q(requestId)}, ${grains === null ? 'NULL' : grains}, ${q(SECRET)})`, opts);
 const topup = (user, amount, paymentId = randomUUID()) => db.as(user,
   `public.create_topup(${q(paymentId)}, 'ton', ${amount}, NULL, ${q(SECRET)})`).then((result) => ({ ...result, paymentId }));
-// opts.min: the smallest top-up transfer credited (018; the Worker sends TOPUP_MIN_NANOTON, 0.5 TON by default).
+// opts.min: the Worker's smallest top-up transfer credited (p_min_nanoton, named: since 026 the 4th
+// parameter is the USDT minimum). Since 027 it can only raise the database's own (0.5 TON).
 const confirm = (transfers, opts = {}) => db.as(null,
-  `public.confirm_ton_transfers(${q(JSON.stringify(transfers))}::jsonb, ${opts.state ? `${q(JSON.stringify(opts.state))}::jsonb` : 'NULL'}, ${q(SECRET)}${opts.min ? `, ${opts.min}` : ''})`, opts);
+  `public.confirm_ton_transfers(${q(JSON.stringify(transfers))}::jsonb, ${opts.state ? `${q(JSON.stringify(opts.state))}::jsonb` : 'NULL'}, ${q(SECRET)}${opts.min ? `, p_min_nanoton => ${opts.min}` : ''})`, opts);
+// What confirm_ton_transfers returns since 026/027 besides applied/failed, for a scan with no
+// sender match, USDT, outgoing message or rate in it.
+const scanNothingElse = { by_sender: 0, rate_refused: false, ton_usd_rate: null, foreign_jettons: 0, withdrawals_sent: 0, refunded: 0, swapped: 0, unsettled: [] };
 const balanceOf = async (user) => (await db.as(user, 'public.get_my_balances()')).data;
+// The books balance per currency (026): each balance is the sum of the ledger rows of its currency.
 const ledgerConsistent = async () => db.exec(`
   SELECT count(*) FROM (
     SELECT a.id FROM sand_private.accounts a LEFT JOIN sand_private.ton_ledger l ON l.account_id = a.id
-    GROUP BY a.id, a.ton_balance HAVING a.ton_balance <> COALESCE(sum(l.amount), 0)
+    GROUP BY a.id, a.ton_balance, a.usdt_balance
+    HAVING a.ton_balance <> COALESCE(sum(l.amount) FILTER (WHERE l.currency = 'TON'), 0)
+        OR a.usdt_balance <> COALESCE(sum(l.amount) FILTER (WHERE l.currency = 'USDT'), 0)
   ) broken`);
 
 // Tops a session's profile up through the real path: a top-up payment, then the wallet scan confirming it.
+// Since 027 the database's own minimum (settings.topup_min_nanoton, 0.5 TON) holds for both the
+// payment and the credited transfer, whatever the Worker passes: fund at least that.
 async function fund(user, nanoton) {
   const { paymentId, error } = await topup(user, nanoton);
   assert.equal(error, undefined);
@@ -165,7 +174,8 @@ test('two scans confirming the same transfer at once credit it once', { skip }, 
 test('top-up amounts are validated', { skip }, async () => {
   const user = await newUser('topupvalid');
   await linkWallet(user, `0:${'d3'.repeat(32)}`);
-  for (const amount of ['0', '-1', '0.5', '10000000000001', 'NULL']) {
+  // 499999999: below the database's minimum top-up (027: settings.topup_min_nanoton, 0.5 TON).
+  for (const amount of ['0', '-1', '0.5', '499999999', '10000000000001', 'NULL']) {
     assert.equal((await topup(user, amount)).error?.hint, 'INVALID_AMOUNT', amount);
   }
   assert.equal((await db.as(user, `public.create_topup(gen_random_uuid(), 'paypal', 1, NULL, ${q(SECRET)})`)).error?.hint, 'INVALID_PROVIDER');
@@ -180,10 +190,11 @@ test('buying grains spends the balance once per request id', { skip }, async () 
 
   const first = await buy(user, requestId, 10);
   // 0.008 TON a grain (020).
-  assert.deepEqual(first.data, { replayed: false, grains: 10, cost_nanoton: '80000000', grain_price_nanoton: '8000000', ton_balance: '920000000', grain_balance: 10 });
+  // 026/027: the cost and the price carry their currency instead of a «_nanoton» suffix.
+  assert.deepEqual(first.data, { replayed: false, grains: 10, currency: 'TON', cost: '80000000', grain_price: '8000000', ton_balance: '920000000', grain_balance: 10 });
   // The same request again — even claiming another size — is the first purchase, not a new one.
   const repeat = await buy(user, requestId, 100);
-  assert.deepEqual(repeat.data, { replayed: true, grains: 10, cost_nanoton: '80000000', ton_balance: '920000000', grain_balance: 10 });
+  assert.deepEqual(repeat.data, { replayed: true, grains: 10, currency: 'TON', cost: '80000000', ton_balance: '920000000', grain_balance: 10 });
 
   const bigger = await buy(user, randomUUID(), 50);
   assert.equal(bigger.data.ton_balance, '520000000');
@@ -201,14 +212,14 @@ test('buying grains spends the balance once per request id', { skip }, async () 
 test('not enough TON: 402 with the numbers, nothing charged, nothing credited', { skip }, async () => {
   const user = await newUser('poor');
   await linkWallet(user, `0:${'e3'.repeat(32)}`);
-  await fund(user, 40000000n); // 0.04 TON = 5 grains at 0.008
-  const { error } = await buy(user, randomUUID(), 10);
+  await fund(user, 504000000n); // 0.504 TON = 63 grains at 0.008 (a top-up is at least 0.5 TON since 027)
+  const { error } = await buy(user, randomUUID(), 64);
   assert.equal(error.code, 'PT402');
-  assert.equal(error.hint, 'INSUFFICIENT_TON');
-  assert.deepEqual(JSON.parse(error.detail), { ton_balance: '40000000', cost_nanoton: '80000000' });
-  assert.deepEqual(await balanceOf(user), { signed_in: true, ton_balance: '40000000', grain_balance: 0 });
+  assert.equal(error.hint, 'INSUFFICIENT_BALANCE'); // INSUFFICIENT_TON before 026
+  assert.deepEqual(JSON.parse(error.detail), { ton_balance: '504000000', cost_nanoton: '512000000' });
+  assert.deepEqual(await balanceOf(user), { signed_in: true, ton_balance: '504000000', grain_balance: 0 });
   // Exactly the balance is fine and leaves zero.
-  assert.equal((await buy(user, randomUUID(), 5)).data.ton_balance, '0');
+  assert.equal((await buy(user, randomUUID(), 63)).data.ton_balance, '0');
 });
 
 test('bad sizes, prices and request ids are refused', { skip }, async () => {
@@ -228,16 +239,16 @@ test('bad sizes, prices and request ids are refused', { skip }, async () => {
 test('two buys at once that together exceed the balance: one succeeds, one is refused', { skip }, async () => {
   const user = await newUser('racer');
   await linkWallet(user, `0:${'f1'.repeat(32)}`);
-  await fund(user, 120000000n); // enough for 15 grains
+  await fund(user, 600000000n); // enough for 75 grains; two buys of 40 need 80
   const results = await Promise.all([
-    buy(user, randomUUID(), 10, { after: 'SELECT pg_sleep(0.3);' }),
-    buy(user, randomUUID(), 10, { after: 'SELECT pg_sleep(0.3);' }),
+    buy(user, randomUUID(), 40, { after: 'SELECT pg_sleep(0.3);' }),
+    buy(user, randomUUID(), 40, { after: 'SELECT pg_sleep(0.3);' }),
   ]);
   const ok = results.filter((result) => result.data);
   const refused = results.filter((result) => result.error);
   assert.equal(ok.length, 1);
-  assert.equal(refused[0].error.hint, 'INSUFFICIENT_TON');
-  assert.deepEqual(await balanceOf(user), { signed_in: true, ton_balance: '40000000', grain_balance: 10 });
+  assert.equal(refused[0].error.hint, 'INSUFFICIENT_BALANCE');
+  assert.deepEqual(await balanceOf(user), { signed_in: true, ton_balance: '280000000', grain_balance: 40 });
 });
 
 test('the same buy sent twice at once is charged once', { skip }, async () => {
@@ -258,8 +269,8 @@ test('throws spend the profile grains from any of its sessions; leaving keeps ev
   const laptop = await newUser('laptop');
   const wallet = `0:${'f3'.repeat(32)}`;
   await linkWallet(phone, wallet);
-  await fund(phone, 20000000n);
-  await buy(phone, randomUUID(), 2);
+  await fund(phone, 500000000n);
+  assert.equal((await buy(phone, randomUUID(), 2)).error, undefined);
   await linkWallet(laptop, wallet);
 
   const thrown = await db.as(laptop, `public.throw_grain(${q(randomUUID())}, ${q(SECRET)})`);
@@ -298,7 +309,7 @@ test('dust with someone\'s payment id no longer swallows the real transfer; each
   assert.equal(result.data.applied, 2);
   assert.equal((await balanceOf(user)).ton_balance, '1100000000');
   assert.equal(await db.exec("SELECT string_agg(reference, ',' ORDER BY id) FROM sand_private.ton_ledger WHERE reference IN ('tx:tx-real', 'tx:tx-dust', 'tx:tx-second')"), 'tx:tx-real,tx:tx-second');
-  assert.equal(await db.exec("SELECT status || ' ' || note FROM sand_private.ton_transfers WHERE tx_hash = 'tx-dust'"), 'ignored below minimum 500000000');
+  assert.equal(await db.exec("SELECT status || ' ' || note FROM sand_private.ton_transfers WHERE tx_hash = 'tx-dust'"), 'ignored below minimum 500000000 nanoTON (1)');
   assert.equal(await db.exec(`SELECT status FROM sand_private.payments WHERE id = '${paymentId}'`), 'paid');
 });
 
@@ -318,7 +329,7 @@ test('a transfer naming no payment is recorded as unmatched; a bad one is failed
     { payment_id: randomUUID(), tx_hash: 'tx-nobody', value: '7', lt: '2' },
     { payment_id: paymentId, tx_hash: 'tx-good', value: '500000000', lt: '3' },
   ]);
-  assert.deepEqual(result.data, { applied: 1, failed: 1 });
+  assert.deepEqual(result.data, { ...scanNothingElse, applied: 1, failed: 1 });
   assert.equal((await balanceOf(user)).ton_balance, '500000000');
   assert.equal(await db.exec("SELECT string_agg(tx_hash || '=' || status, ',' ORDER BY tx_hash) FROM sand_private.ton_transfers WHERE tx_hash IN ('tx-broken', 'tx-nobody', 'tx-good')"),
     'tx-broken=failed,tx-good=credited,tx-nobody=unmatched');
@@ -327,14 +338,24 @@ test('a transfer naming no payment is recorded as unmatched; a bad one is failed
 });
 
 test('the scan position is saved with the credits and read back', { skip }, async () => {
-  assert.deepEqual((await db.as(null, `public.get_ton_scan_state(${q(SECRET)})`)).data, {});
+  // Since 026 the scan state also carries the game's USDT jetton wallet and the last TON/USD rate
+  // (from settings, not from the saved state); the saved position is everything else.
+  const scanState = async () => {
+    const { usdt_wallet, usdt_wallet_owner, ton_usd_rate, ton_usd_rate_at, ...saved } = (await db.as(null, `public.get_ton_scan_state(${q(SECRET)})`)).data;
+    assert.equal(ton_usd_rate, String(TEST_TON_USD_RATE));
+    assert.ok(ton_usd_rate_at);
+    assert.equal(usdt_wallet, null);
+    assert.equal(usdt_wallet_owner, null);
+    return saved;
+  };
+  assert.deepEqual(await scanState(), {});
   const state = { done_lt: '123', gaps: [{ from_lt: '90', from_hash: 'h', until_lt: '50' }] };
-  assert.deepEqual((await confirm([], { state })).data, { applied: 0, failed: 0 });
-  assert.deepEqual((await db.as(null, `public.get_ton_scan_state(${q(SECRET)})`)).data, state);
+  assert.deepEqual((await confirm([], { state })).data, { ...scanNothingElse, applied: 0, failed: 0 });
+  assert.deepEqual(await scanState(), state);
   // A failed call saves nothing.
   const failed = await db.as(null, `public.confirm_ton_transfers('[]', '{"done_lt":"999"}'::jsonb, 'wrong')`);
   assert.ok(failed.error);
-  assert.equal((await db.as(null, `public.get_ton_scan_state(${q(SECRET)})`)).data.done_lt, '123');
+  assert.equal((await scanState()).done_lt, '123');
 });
 
 test('nickname: stored for the profile, checked again by the database, shown on the next grains', { skip }, async () => {
@@ -350,15 +371,15 @@ test('nickname: stored for the profile, checked again by the database, shown on 
   assert.equal((await db.as(user, "public.set_nickname('Вася', 'wrong')")).error?.code, '42501');
 
   assert.equal((await setNick('Тёмный_Лорд')).data.nickname, 'Тёмный_Лорд');
-  await fund(user, 10000000n);
-  await buy(user, randomUUID(), 1);
+  await fund(user, 500000000n);
+  assert.equal((await buy(user, randomUUID(), 1)).error, undefined);
   const thrown = await db.as(user, `public.throw_grain(${q(randomUUID())}, ${q(SECRET)})`);
   assert.equal(await db.exec(`SELECT nickname FROM public.grains WHERE round_id = ${thrown.data.round_id} AND number = ${thrown.data.grain_number}`), 'Тёмный_Лорд');
-  // The pot in nanoTON comes from the round's own grain price (a round open
-  // before 020 keeps 0.01 TON; rounds after it are 0.008).
-  const roundPrice = BigInt(await db.exec(`SELECT grain_price_nanoton FROM public.rounds WHERE id = ${thrown.data.round_id}`));
-  assert.ok([10000000n, 8000000n].includes(roundPrice), String(roundPrice));
-  assert.equal(thrown.data.pot_nanoton, String(BigInt(thrown.data.grain_number) * roundPrice));
+  // The pot comes from the round's own grain price, in the round's currency (026 renamed
+  // grain_price_nanoton → grain_price; 027 made the open round TON at 0.008 again).
+  assert.equal(await db.exec(`SELECT currency || ' ' || grain_price FROM public.rounds WHERE id = ${thrown.data.round_id}`), 'TON 8000000');
+  assert.equal(thrown.data.currency, 'TON');
+  assert.equal(thrown.data.pot, String(BigInt(thrown.data.grain_number) * 8000000n));
 });
 
 // Each Login Widget hash signs in once (017, audit2 L9): a fresh one per call.
@@ -381,11 +402,11 @@ test('Telegram: one profile per Telegram account, returns from other sessions, l
   // A wallet profile links Telegram: both ways lead to the same balance.
   const w = await newUser('tgWallet');
   await linkWallet(w, `0:${'c1'.repeat(32)}`);
-  await fund(w, 30000000n);
+  await fund(w, 530000000n);
   const linked = await telegram(w, '222', true);
   assert.deepEqual(linked.data.identities.map((identity) => identity.provider), ['telegram', 'ton']);
   const phone = await newUser('tgPhone');
-  assert.equal((await telegram(phone, '222')).data.ton_balance, '30000000');
+  assert.equal((await telegram(phone, '222')).data.ton_balance, '530000000');
 
   // Linking a Telegram account that has its own profile is refused.
   assert.equal((await telegram(w, '111', true)).error?.hint, 'IDENTITY_TAKEN');
@@ -437,9 +458,10 @@ const starsPaid = (paymentId, charge, stars, opts) => db.as(null,
 test('Stars: credited once per payment and per charge, only at the invoiced amount', { skip }, async () => {
   const user = await newUser('stars');
   await linkWallet(user, `0:${'d9'.repeat(32)}`);
-  const { paymentId, error } = await starsTopup(user, 125, 500000000);
+  // 1 star = 1 grain = 0.008 TON (027: settings.star_price_nanoton); the credit must be exactly that.
+  const { paymentId, error } = await starsTopup(user, 125, 1000000000);
   assert.equal(error, undefined);
-  for (const [stars, credit] of [[0, 1], [125, 'NULL'], [100001, 1], [125, 0], [1.5, 1]]) {
+  for (const [stars, credit] of [[0, 1], [125, 'NULL'], [100001, 1], [125, 0], [1.5, 1], [125, 500000000], [125, 1000000001]]) {
     assert.equal((await starsTopup(user, stars, credit)).error?.hint, 'INVALID_AMOUNT', `${stars}/${credit}`);
   }
 
@@ -454,12 +476,12 @@ test('Stars: credited once per payment and per charge, only at the invoiced amou
   assert.deepEqual((await starsPaid(paymentId, 'charge-2', 125)).data, { found: true, applied: false, replayed: false });
   assert.deepEqual((await starsPaid(randomUUID(), 'charge-3', 125)).data, { found: false, applied: false });
   assert.deepEqual((await check(paymentId, 125)).data, { ok: false }); // paid: no second checkout
-  assert.equal((await balanceOf(user)).ton_balance, '500000000');
+  assert.equal((await balanceOf(user)).ton_balance, '1000000000');
 
   // A charge id already used for another payment credits nothing new.
-  const { paymentId: other } = await starsTopup(user, 125, 500000000);
+  const { paymentId: other } = await starsTopup(user, 125, 1000000000);
   assert.deepEqual((await starsPaid(other, 'charge-1', 125)).data, { found: true, applied: false, replayed: false });
-  assert.equal((await balanceOf(user)).ton_balance, '500000000');
+  assert.equal((await balanceOf(user)).ton_balance, '1000000000');
   assert.equal(await ledgerConsistent(), '0');
   assert.equal((await db.as(null, `public.confirm_stars_payment(${q(other)}, 'c', 125, 'wrong')`)).error?.code, '42501');
 });
@@ -467,11 +489,12 @@ test('Stars: credited once per payment and per charge, only at the invoiced amou
 test('Stars: the same update delivered twice at once credits once', { skip }, async () => {
   const user = await newUser('starsRace');
   await linkWallet(user, `0:${'da'.repeat(32)}`);
-  const { paymentId } = await starsTopup(user, 250, 1000000000);
+  const { paymentId, error } = await starsTopup(user, 250, 2000000000);
+  assert.equal(error, undefined);
   const results = await Promise.all([
     starsPaid(paymentId, 'charge-race', 250, { after: 'SELECT pg_sleep(0.3);' }),
     starsPaid(paymentId, 'charge-race', 250, { after: 'SELECT pg_sleep(0.3);' }),
   ]);
   assert.deepEqual(results.map((result) => result.data.applied).sort(), [false, true]);
-  assert.equal((await balanceOf(user)).ton_balance, '1000000000');
+  assert.equal((await balanceOf(user)).ton_balance, '2000000000');
 });
