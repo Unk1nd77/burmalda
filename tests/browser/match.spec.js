@@ -32,7 +32,7 @@ test('chat: throws stacked from the bottom, yours as «вы», the last winner o
   await expect(page.locator('#grainCount')).toHaveAttribute('data-count', '3');
   const texts = () => page.locator('#activityList li').allTextContents();
   await expect.poll(texts).toEqual(['lexa_ton закинул №1', 'lexa_ton закинул №2', 'lexa_ton закинул №3',
-    'В прошлом раунде vovan228 забрал 3,60 TON']);
+    'В прошлом раунде vovan228 забрал 3,6 TON']);
   await expect(page.locator('#activityList li.sys')).toHaveCSS('background-color', 'rgb(255, 198, 41)');
   // No tabs, no «Прошлый занос» box.
   await expect(page.locator('[role="tab"], #myTab, .previous')).toHaveCount(0);
@@ -42,7 +42,7 @@ test('chat: throws stacked from the bottom, yours as «вы», the last winner o
   await expect(page.locator('#activityList li.mine b')).toHaveCSS('color', 'rgb(255, 198, 41)');
   db.broadcast(Object.assign(db.add('someone'), { nickname: 'marina.k' }));
   await expect.poll(texts).toEqual(['lexa_ton закинул №1', 'lexa_ton закинул №2', 'lexa_ton закинул №3',
-    'В прошлом раунде vovan228 забрал 3,60 TON', 'вы закинули №4', 'marina.k закинул №5']);
+    'В прошлом раунде vovan228 забрал 3,6 TON', 'вы закинули №4', 'marina.k закинул №5']);
   // Others' names are coloured from the prototype's palette; a name is the same colour on every row.
   const colors = await page.locator('#activityList li.throw:not(.mine) b').evaluateAll((items) => items.map((b) => getComputedStyle(b).color));
   expect(new Set(colors.slice(0, 3)).size).toBe(1);
@@ -54,7 +54,7 @@ test('chat: at most 12 rows — the plate is pushed out by later throws', async 
   const db = twoRounds(0);
   await db.mount(context);
   await page.goto('/?intro=0');
-  await expect(page.locator('#activityList li')).toHaveText(['В прошлом раунде vovan228 забрал 3,60 TON']);
+  await expect(page.locator('#activityList li')).toHaveText(['В прошлом раунде vovan228 забрал 3,6 TON']);
   for (let n = 0; n < 12; n++) db.broadcast(db.add('someone'));
   await expect(page.locator('#grainCount')).toHaveAttribute('data-count', '12');
   await expect(page.locator('#activityList li')).toHaveCount(12);
@@ -95,26 +95,26 @@ test('header: «? Войти» and «Звук» only; the rules are in the foote
   await expect(page.locator('#howModal')).toContainText('КАК ЭТО РАБОТАЕТ');
 });
 
-test('test coins: «+1 TON (тест)» only when the Worker says so; it adds 1 TON to the balance', async ({ page, context }) => {
+test('test coins: the top-up credits the picked amount at once only when the Worker says so', async ({ page, context }) => {
   const leaks = await guarded(context);
   const db = backend();
   await db.mount(context);
   await page.goto('/?intro=0');
   await page.locator('#profileButton').click();
   await expect(page.locator('#profileBalance')).toHaveText('0');
-  await expect(page.locator('#testCoinsButton')).toBeHidden();
+  await expect(page.locator('#testLoginNote')).toBeHidden();
 
   db.config = {
     grain_price_nanoton: '8000000', packs: [10, 50, 100], login: { ton: true, telegram: null },
-    topup: { ton: { min_nanoton: '500000000', amounts_nanoton: ['500000000'] }, stars: null }, test_coins: true,
+    topup: { ton: { min_nanoton: '500000000', amounts_nanoton: ['1000000000'] }, stars: null }, test_coins: true,
   };
   await page.reload();
   await page.locator('#profileButton').click();
-  await expect(page.locator('#testCoinsButton')).toHaveText('+1 TON (тест)');
-  await page.locator('#testCoinsButton').click();
-  await expect(page.locator('#profileBalance')).toHaveText('1');
+  await page.locator('#topupAmounts button').first().click();
+  await page.locator('#topupButton').click();
+  await expect(page.locator('#topupStatus')).toHaveText('Готово: +1 TON');
+  await expect(page.locator('#activityList li.sys').last()).toHaveText('Баланс пополнен на 1 TON (тест)');
   await expect(page.locator('#tonBalance')).toHaveText('1');
-  await expect(page.locator('#testCoinsStatus')).toContainText('+1 TON тестовых');
   expect(db.testCoins).toHaveLength(1);
   expect(leaks).toEqual([]);
 });

@@ -36,7 +36,23 @@ test('L3: «Войти» answers at once while the game loads — «Загруж
   await expect(page.getByRole('button', { name: 'Через Telegram' })).toBeVisible({ timeout: 15000 });
   await expect(page.locator('#profileLoading')).toBeHidden({ timeout: 15000 });
   await page.getByRole('button', { name: 'Через Telegram' }).click();
-  await expect(page.locator('#toast')).toHaveText('Вход через Telegram пока не настроен.');
+  await expect(page.locator('#activityList li.sys').last()).toHaveText('Вход через Telegram пока не настроен.');
+});
+
+test('L3: a signed-in player who opens the profile while it loads gets the whole account view — the top-up amounts too', async ({ page, context }) => {
+  await guarded(context);
+  const db = backend();
+  await db.mount(context);
+  await slowSignup(context, 1500);
+  await page.goto('/?intro=0');
+  await page.locator('#profileButton').click();
+  await expect(page.locator('#profileLoading')).toHaveText('Загружаем профиль…');
+  // The dialog was already open when the profile arrived: it is still a fresh account view.
+  await expect(page.locator('#profileAccount')).toBeVisible({ timeout: 15000 });
+  await expect(page.locator('#topupAmounts button')).toHaveCount(3);
+  await expect(page.locator('#topupButton')).toHaveText('ВВЕДИТЕ СУММУ');
+  await page.locator('#topupAmounts button').first().click();
+  await expect(page.locator('#topupButton')).toBeEnabled();
 });
 
 test('L3: «Купить» pressed while loading opens the shop once the profile is known; closing the dialog cancels it', async ({ page, context }) => {
@@ -175,7 +191,7 @@ test('H2: linking a new method long after signing in asks to sign in again, befo
   await page.locator('#profileButton').click();
   await page.locator('#loginLinks button[data-link="telegram"]').click();
   await expect(page.locator('#linksStatus')).toContainText('войдите заново');
-  await expect(page.locator('#toast')).toHaveText('Сначала войдите заново.');
+  await expect(page.locator('#activityList li.sys').last()).toHaveText('Сначала войдите заново.');
   expect(db.telegramLogins).toEqual([]);
   expect(await page.evaluate(() => window.__telegramOptions ?? null)).toBe(null);
 });
@@ -194,7 +210,7 @@ test('L2: only a page coming back from Google asks the server to finish a Google
   await page.reload();
   await expect(page.locator('#linksStatus')).toContainText('войдите заново');
   expect(db.profileBodies.at(-1)).toEqual({ google: true });
-  await expect(page.locator('#toast')).toHaveText('Google не привязался.');
+  await expect(page.locator('#activityList li.sys').last()).toHaveText('Google не привязался.');
   // The flag is used once: the next load is an ordinary one.
   await page.reload();
   await expect(page.locator('#profileNick')).toHaveText('Игрок-ТЕСТ');
